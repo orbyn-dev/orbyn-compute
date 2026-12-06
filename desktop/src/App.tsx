@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Icon, type IconName } from "./components/Icon";
 import { endBoot } from "./lib/bootSplash";
 import { bridge, isTauriRuntime, type ComputeBridge } from "./lib/bridge";
@@ -75,6 +75,16 @@ function isEditableTarget(target: EventTarget | null): boolean {
   return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(el.isContentEditable);
 }
 
+function resetScrollTop(el: Element | null): void {
+  if (!el) return;
+  const target = el as HTMLElement;
+  if (typeof target.scrollTo === "function") {
+    target.scrollTo({ top: 0 });
+  } else {
+    target.scrollTop = 0;
+  }
+}
+
 export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
   const [tab, setTab] = useState<NavTab>("machine");
   const [daemon, setDaemon] = useState<DaemonStatusView | null>(null);
@@ -94,13 +104,14 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
   const daemonSeqRef = useRef(0);
   const dragCleanupRef = useRef<(() => void) | null>(null);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const sheet = sheetRef.current;
     if (!sheet) return;
-    if (typeof sheet.scrollTo === "function") {
-      sheet.scrollTo({ top: 0 });
-    } else {
-      sheet.scrollTop = 0;
+    resetScrollTop(sheet);
+    for (const scroller of sheet.querySelectorAll(
+      ":scope > .pad, :scope > .split > .l, :scope > .split > .r",
+    )) {
+      resetScrollTop(scroller);
     }
   }, [tab]);
 

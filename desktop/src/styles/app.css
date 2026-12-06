@@ -8,6 +8,8 @@ html,
 body,
 #root {
   height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
 }
 
 :root {
@@ -169,8 +171,10 @@ button.search kbd {
 
 /* App Shell */
 .app {
-  position: relative;
-  height: 100dvh;
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  overscroll-behavior: none;
   display: grid;
   grid-template-columns: var(--side-w, var(--sp-224)) minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
@@ -272,6 +276,7 @@ button.search kbd {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .grp {
@@ -479,8 +484,7 @@ button.search kbd {
   border-top: var(--bw) solid var(--line);
   min-width: 0;
   min-height: 0;
-  overflow: auto;
-  scrollbar-gutter: stable;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
 }
@@ -557,6 +561,20 @@ button.search kbd {
   display: flex;
   flex-direction: column;
   gap: var(--sp-16);
+  min-height: 0;
+}
+
+.sheet > .pad {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+
+.sheet > .empty {
+  overflow-y: auto;
+  overscroll-behavior: contain;
   min-height: 0;
 }
 
@@ -964,6 +982,7 @@ input[type="range"].range {
   gap: var(--sp-2);
   min-width: 0;
   overflow: auto;
+  overscroll-behavior: contain;
 }
 
 .split > .l .nav {
@@ -981,6 +1000,7 @@ input[type="range"].range {
   display: flex;
   flex-direction: column;
   overflow: auto;
+  overscroll-behavior: contain;
   scrollbar-gutter: stable;
 }
 
@@ -1090,24 +1110,52 @@ input[type="range"].range {
   border-top: var(--bw) solid var(--line);
   background: var(--raise);
   padding: var(--sp-12) var(--sp-14);
+}
+
+.budget-editor {
   display: flex;
-  flex-wrap: wrap;
-  align-items: flex-end;
+  flex-direction: column;
   gap: var(--sp-12);
 }
 
-.budget-drawer label {
+.budget-editor-fields {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: var(--sp-12);
+}
+
+.budget-editor-fields label {
   display: flex;
   flex-direction: column;
   gap: var(--sp-4);
   font-size: var(--fs-11-5);
   color: var(--t2);
+  min-width: 0;
+}
+
+.budget-editor-fields .field,
+.budget-editor-fields select.field {
+  width: 100%;
+  height: var(--sp-30);
+  border: var(--bw) solid var(--line);
+  border-radius: var(--r-8);
+  padding: 0 var(--sp-10);
+  background: var(--main);
+  color: var(--t1);
+  font-size: var(--fs-12-5);
+}
+
+.budget-editor-foot {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-8);
+  flex-wrap: wrap;
 }
 
 .inline-note {
-  font-size: var(--fs-12);
+  margin-left: auto;
+  font-size: var(--fs-11-5);
   color: var(--t3);
-  align-self: center;
 }
 
 .table-wrap {
@@ -1122,7 +1170,7 @@ input[type="range"].range {
 }
 
 .fleet-table {
-  min-width: 820px;
+  min-width: 740px;
 }
 
 .shards-table {

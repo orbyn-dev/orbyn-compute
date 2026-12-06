@@ -74,6 +74,24 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
           budget: { ...online.active_budget, max_cpu_cores: 16, free_cpu_cores: 12 },
         },
         {
+          device_id: "0cbda9ba-0176-4a3f-9d12-111122223333",
+          name: "mac-local",
+          role: "both",
+          status: "ready",
+          capabilities: {
+            ...online.capabilities,
+            os: "macos",
+            arch: "aarch64",
+            cpu_usage_percent: 40,
+            memory_used_bytes: 16 * GIB,
+            total_memory_bytes: 24 * GIB,
+            gpu_devices: ["Apple M6"],
+            total_vram_bytes: 0,
+            active_lease_count: 0,
+          },
+          budget: { ...online.active_budget, max_cpu_cores: 4, free_cpu_cores: 4 },
+        },
+        {
           device_id: "dev_laptop_02",
           name: "mac-air",
           role: "client",
@@ -92,29 +110,62 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     rerender(<FleetView daemon={online} bridgeApi={bridgeOnline} />);
 
     expect(await screen.findByText("linux-srv")).toBeInTheDocument();
+    expect(screen.getByText("mac-local")).toBeInTheDocument();
     expect(screen.getByText("mac-air")).toBeInTheDocument();
     expect(screen.getByText("Local-only")).toBeInTheDocument();
     expect(screen.getByText("Live")).toBeInTheDocument();
-    expect(screen.getByText("65%")).toBeInTheDocument();
-    expect(screen.getByText("24 GiB / 64 GiB")).toBeInTheDocument();
-    expect(screen.getByText(/NVIDIA RTX 4090 · 72%/)).toBeInTheDocument();
-    expect(screen.getByText(/8 GiB \/ 24 GiB VRAM/)).toBeInTheDocument();
-    expect(screen.getByText("3 active leases")).toBeInTheDocument();
+
+    // 6 clean columns, no Role column and no noisy secondary metadata.
+    const table = screen.getByRole("table");
+    const headers = within(table)
+      .getAllByRole("columnheader")
+      .map((th) => th.textContent);
+    expect(headers).toEqual(["Device", "Status", "CPU", "Memory", "GPU", "Controls"]);
+    expect(within(table).getByRole("columnheader", { name: "Controls" })).toHaveClass("col-right");
+
+    expect(within(table).queryByText("Shared")).not.toBeInTheDocument();
+    expect(within(table).queryByText("Container")).not.toBeInTheDocument();
+    expect(within(table).queryByText("Unified Memory")).not.toBeInTheDocument();
+    expect(within(table).queryByText(/0 active/)).not.toBeInTheDocument();
+    expect(within(table).queryByText(/cores \(/)).not.toBeInTheDocument();
+    expect(within(table).queryByText(/550e8400/)).not.toBeInTheDocument();
+    expect(within(table).queryByText(/0cbda9ba/)).not.toBeInTheDocument();
+
+    // Full device_id stays available on title for hover inspection.
+    expect(screen.getByTitle("550e8400-e29b-41d4-a716-446655440001")).toBeInTheDocument();
+    expect(screen.getByTitle("0cbda9ba-0176-4a3f-9d12-111122223333")).toBeInTheDocument();
+
+    // Live CPU, Memory, GPU, VRAM, and non-zero active leases render cleanly.
+    const linuxRow = screen.getByTitle("550e8400-e29b-41d4-a716-446655440001").closest("tr")!;
+    const macLocalRow = screen.getByTitle("0cbda9ba-0176-4a3f-9d12-111122223333").closest("tr")!;
+
+    expect(within(linuxRow).getByText("65%")).toBeInTheDocument();
+    expect(within(linuxRow).getByText("24 GiB / 64 GiB")).toBeInTheDocument();
+    expect(within(linuxRow).getByText("38%")).toBeInTheDocument();
+    expect(within(linuxRow).getByText(/NVIDIA RTX 4090 · 72%/)).toBeInTheDocument();
+    expect(within(linuxRow).getByText(/8 GiB \/ 24 GiB VRAM/)).toBeInTheDocument();
+    expect(within(linuxRow).getByText("3 active")).toBeInTheDocument();
+
+    expect(within(macLocalRow).getByText("40%")).toBeInTheDocument();
+    expect(within(macLocalRow).getByText("16 GiB / 24 GiB")).toBeInTheDocument();
+    expect(within(macLocalRow).getByText("67%")).toBeInTheDocument();
+    expect(within(macLocalRow).getByText("Apple M6")).toBeInTheDocument();
     expect(screen.getByRole("progressbar", { name: "CPU usage linux-srv" })).toHaveAttribute(
       "aria-valuenow",
       "65",
     );
 
-    const table = screen.getByRole("table");
-    expect(within(table).getByRole("columnheader", { name: "Controls" })).toHaveClass("col-right");
-
-    await userEvent.click(screen.getByRole("button", { name: "Pause" }));
+    await userEvent.click(within(linuxRow).getByRole("button", { name: "Pause" }));
     expect(bridgeOnline.remoteControlNode).toHaveBeenCalledWith(
       "550e8400-e29b-41d4-a716-446655440001",
       "pause",
     );
 
-    await userEvent.click(screen.getByRole("button", { name: "Budget" }));
+    await userEvent.click(within(linuxRow).getByRole("button", { name: "Budget" }));
+    const drawerCell = table.querySelector("tr.drawer-row td");
+    expect(drawerCell).toHaveAttribute("colspan", "6");
+    expect(drawerCell?.querySelector(".budget-editor-fields")).not.toBeNull();
+    expect(drawerCell?.querySelector(".budget-editor-foot")).not.toBeNull();
     fireEvent.change(screen.getByLabelText("CPU cores"), { target: { value: "8" } });
     fireEvent.change(screen.getByLabelText("RAM (GiB)"), { target: { value: "4" } });
     await userEvent.click(screen.getByRole("button", { name: "Apply Remote Budget" }));
@@ -457,6 +508,7 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     expect(screen.getByRole("heading", { level: 1, name: "Settings" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { level: 2, name: "Account" })).toBeInTheDocument();
     expect(scrollToSpy).toHaveBeenLastCalledWith({ top: 0 });
+    expect((sheet!.querySelector(":scope > .split > .r") as HTMLElement).scrollTop).toBe(0);
 
     // Enter a filter in Settings, switch to Jobs & Logs, then back to Settings to verify state resets.
     const findInput = screen.getByLabelText("Find a setting");
@@ -470,6 +522,7 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     await userEvent.click(screen.getByRole("button", { name: /^Fleet$/i }));
     expect(await screen.findByRole("heading", { level: 1, name: "Fleet" })).toBeInTheDocument();
     expect(scrollToSpy).toHaveBeenLastCalledWith({ top: 0 });
+    expect((sheet!.querySelector(":scope > .pad") as HTMLElement).scrollTop).toBe(0);
 
     await userEvent.click(screen.getByRole("button", { name: /^Settings$/i }));
     expect(screen.getByLabelText("Find a setting")).toHaveValue("");

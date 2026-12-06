@@ -1,0 +1,48 @@
+export type { ActiveLeaseRef } from "../../../crates/compute-contracts/bindings/ActiveLeaseRef";
+export type { AuthStatusView } from "../../../crates/compute-contracts/bindings/AuthStatusView";
+export type { CacheStatusView } from "../../../crates/compute-contracts/bindings/CacheStatusView";
+export type { DaemonStatusView } from "../../../crates/compute-contracts/bindings/DaemonStatusView";
+export type { DeviceRole } from "../../../crates/compute-contracts/bindings/DeviceRole";
+export type { JobKind } from "../../../crates/compute-contracts/bindings/JobKind";
+export type { JobPriority } from "../../../crates/compute-contracts/bindings/JobPriority";
+export type { JobState } from "../../../crates/compute-contracts/bindings/JobState";
+export type { JobStatusResponse } from "../../../crates/compute-contracts/bindings/JobStatusResponse";
+export type { NodeBudget } from "../../../crates/compute-contracts/bindings/NodeBudget";
+export type { NodeCapabilities } from "../../../crates/compute-contracts/bindings/NodeCapabilities";
+export type { NodeCeiling } from "../../../crates/compute-contracts/bindings/NodeCeiling";
+export type { NodeControlAction } from "../../../crates/compute-contracts/bindings/NodeControlAction";
+export type { NodeListResponse } from "../../../crates/compute-contracts/bindings/NodeListResponse";
+export type { NodePolicyFile } from "../../../crates/compute-contracts/bindings/NodePolicyFile";
+export type { NodeStatus } from "../../../crates/compute-contracts/bindings/NodeStatus";
+export type { PolitenessMode } from "../../../crates/compute-contracts/bindings/PolitenessMode";
+export type { RegisteredNode } from "../../../crates/compute-contracts/bindings/RegisteredNode";
+export type { SandboxKind } from "../../../crates/compute-contracts/bindings/SandboxKind";
+export type { ShardState } from "../../../crates/compute-contracts/bindings/ShardState";
+export type { ShardStatusView } from "../../../crates/compute-contracts/bindings/ShardStatusView";
+
+import type { CacheStatusView } from "../../../crates/compute-contracts/bindings/CacheStatusView";
+
+export interface PruneCacheResult {
+  reclaimed_bytes: number;
+  cache: CacheStatusView;
+}
+
+export interface DecryptedLogEntry {
+  shard_id: string;
+  lease_id: number;
+  seq: number;
+  text: string;
+}
+
+export interface DecryptedLogsPage {
+  job_id: string;
+  entries: DecryptedLogEntry[];
+  next_cursor?: number | null;
+  has_more: boolean;
+}
+
+export interface McpConfigSnippet {
+  command: string;
+  args: string[];
+  json: string;
+}

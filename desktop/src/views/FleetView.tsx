@@ -4,9 +4,6 @@ import { bridge, type ComputeBridge } from "../lib/bridge";
 import {
   formatBytes,
   nodeStatusTone,
-  politenessLabel,
-  roleLabel,
-  sandboxLabel,
   shortId,
   statusLabel,
 } from "../lib/format";
@@ -252,21 +249,19 @@ export function FleetView({
                 <table className="data-table fleet-table">
                   <colgroup>
                     <col />
-                    <col style={{ width: "72px" }} />
-                    <col style={{ width: "96px" }} />
+                    <col style={{ width: "88px" }} />
+                    <col style={{ width: "106px" }} />
+                    <col style={{ width: "134px" }} />
                     <col />
-                    <col />
-                    <col />
-                    <col style={{ width: "244px" }} />
+                    <col style={{ width: "248px" }} />
                   </colgroup>
                   <thead>
                     <tr>
                       <th>Device</th>
-                      <th>Role</th>
                       <th>Status</th>
                       <th>CPU</th>
                       <th>Memory</th>
-                      <th>GPU &amp; Leases</th>
+                      <th>GPU</th>
                       <th className="col-right">Controls</th>
                     </tr>
                   </thead>
@@ -294,20 +289,18 @@ export function FleetView({
                       const gpuSummary =
                         gpus.length > 0
                           ? `${gpus[0]}${gpus.length > 1 ? ` +${gpus.length - 1}` : ""}`
-                          : "No GPU";
+                          : null;
                       return (
                         <Fragment key={node.device_id}>
                           <tr className="data-row">
-                            <td>
-                              <div className="truncate" style={{ fontWeight: 500 }} title={displayName}>
+                            <td title={node.device_id}>
+                              <div className="truncate" style={{ fontWeight: 500 }}>
                                 {displayName}
                               </div>
                               <div className="mono t3 truncate">
-                                {shortId(node.device_id, 14)} · {node.capabilities.os}/
-                                {node.capabilities.arch}
+                                {node.capabilities.os}/{node.capabilities.arch}
                               </div>
                             </td>
-                            <td>{roleLabel(node.role)}</td>
                             <td>
                               <span className={`pillx ${tone === "neutral" ? "" : tone}`}>
                                 {statusLabel(node.status)}
@@ -315,7 +308,7 @@ export function FleetView({
                             </td>
                             <td className="num">
                               {cpuPct !== undefined ? (
-                                <div className="meter-row" style={{ marginBottom: "4px" }}>
+                                <div className="meter-row">
                                   <div
                                     className="meter"
                                     role="progressbar"
@@ -328,15 +321,9 @@ export function FleetView({
                                   </div>
                                   <span className="mono">{cpuPct}%</span>
                                 </div>
-                              ) : null}
-                              <div className="truncate" style={{ fontSize: "12px" }}>
-                                {node.budget.free_cpu_cores}/{node.budget.max_cpu_cores} cores (
-                                {node.budget.max_cpu_percent}%)
-                              </div>
-                              <div className="t3 truncate" style={{ fontSize: "11.5px" }}>
-                                {politenessLabel(node.budget.politeness_mode)}
-                                {node.capabilities.disk_pressure ? " · Disk pressure" : ""}
-                              </div>
+                              ) : (
+                                <span className="t3">—</span>
+                              )}
                             </td>
                             <td className="num">
                               {memPct !== undefined && memUsed !== undefined ? (
@@ -344,7 +331,7 @@ export function FleetView({
                                   <div className="truncate" style={{ fontSize: "12px" }}>
                                     {formatBytes(memUsed)} / {formatBytes(memTotal)}
                                   </div>
-                                  <div className="meter-row" style={{ margin: "4px 0" }}>
+                                  <div className="meter-row" style={{ marginTop: "4px" }}>
                                     <div
                                       className="meter"
                                       role="progressbar"
@@ -359,33 +346,29 @@ export function FleetView({
                                   </div>
                                 </>
                               ) : (
-                                <div className="truncate">
-                                  {formatBytes(node.budget.free_memory_bytes)} /{" "}
-                                  {formatBytes(node.budget.max_memory_bytes)}
-                                </div>
+                                <span className="t3">—</span>
                               )}
-                              <div className="t3 truncate" style={{ fontSize: "11.5px" }}>
-                                {sandboxLabel(node.budget.sandbox)}
-                              </div>
                             </td>
                             <td className="num">
-                              <div className="truncate" style={{ fontSize: "12px" }} title={gpus.join(", ")}>
-                                {gpuSummary}
-                                {gpuPct !== undefined ? ` · ${gpuPct}%` : ""}
-                              </div>
-                              {vramTotal > 0 ? (
+                              {gpuSummary ? (
+                                <div className="truncate" style={{ fontSize: "12px" }} title={gpus.join(", ")}>
+                                  {gpuSummary}
+                                  {gpuPct !== undefined ? ` · ${gpuPct}%` : ""}
+                                </div>
+                              ) : (
+                                <span className="t3">—</span>
+                              )}
+                              {vramTotal > 0 && (
                                 <div className="t3 truncate" style={{ fontSize: "11.5px" }}>
                                   {vramUsed !== undefined ? formatBytes(vramUsed) : "—"} /{" "}
                                   {formatBytes(vramTotal)} VRAM
                                 </div>
-                              ) : gpus.length > 0 && node.capabilities.os === "macos" ? (
-                                <div className="t3 truncate" style={{ fontSize: "11.5px" }}>
-                                  Unified Memory
+                              )}
+                              {leaseCount > 0 && (
+                                <div className="t3 mono truncate" style={{ fontSize: "11.5px" }}>
+                                  {leaseCount} active
                                 </div>
-                              ) : null}
-                              <div className="t3 mono truncate" style={{ fontSize: "11.5px" }}>
-                                {leaseCount} active lease{leaseCount === 1 ? "" : "s"}
-                              </div>
+                              )}
                             </td>
                             <td className="col-right">
                               <div className="row-acts">
@@ -442,121 +425,127 @@ export function FleetView({
                           </tr>
                           {isEditing && budgetDraft && (
                             <tr className="drawer-row">
-                              <td colSpan={7}>
+                              <td colSpan={6}>
                                 <div className="budget-drawer">
-                                  <label>
-                                    CPU cores
-                                    <input
-                                      className="field"
-                                      type="number"
-                                      min={1}
-                                      max={Math.max(1, node.capabilities.cpu_cores || 64)}
-                                      value={budgetDraft.max_cpu_cores}
-                                      onChange={(e) => {
-                                        const nextMaxCpu = Math.max(1, Number(e.target.value) || 1);
-                                        setBudgetDraft({
-                                          ...budgetDraft,
-                                          max_cpu_cores: nextMaxCpu,
-                                          free_cpu_cores: nextMaxCpu,
-                                        });
-                                      }}
-                                    />
-                                  </label>
-                                  <label>
-                                    CPU %
-                                    <input
-                                      className="field"
-                                      type="number"
-                                      min={10}
-                                      max={100}
-                                      value={budgetDraft.max_cpu_percent}
-                                      onChange={(e) =>
-                                        setBudgetDraft({
-                                          ...budgetDraft,
-                                          max_cpu_percent: Math.min(
-                                            100,
-                                            Math.max(10, Number(e.target.value) || 10),
-                                          ),
-                                        })
-                                      }
-                                    />
-                                  </label>
-                                  <label>
-                                    RAM (GiB)
-                                    <input
-                                      className="field"
-                                      type="number"
-                                      min={1}
-                                      max={1024}
-                                      value={Math.max(
-                                        1,
-                                        Math.round(budgetDraft.max_memory_bytes / GIB),
-                                      )}
-                                      onChange={(e) => {
-                                        const nextMaxMem =
-                                          Math.max(1, Number(e.target.value) || 1) * GIB;
-                                        setBudgetDraft({
-                                          ...budgetDraft,
-                                          max_memory_bytes: nextMaxMem,
-                                          free_memory_bytes: nextMaxMem,
-                                        });
-                                      }}
-                                    />
-                                  </label>
-                                  <label>
-                                    Mode
-                                    <select
-                                      className="field"
-                                      value={budgetDraft.politeness_mode}
-                                      onChange={(e) =>
-                                        setBudgetDraft({
-                                          ...budgetDraft,
-                                          politeness_mode: e.target.value as PolitenessMode,
-                                        })
-                                      }
-                                    >
-                                      <option value="dedicated">Dedicated</option>
-                                      <option value="shared">Shared</option>
-                                      <option value="idle_only">Idle-only</option>
-                                    </select>
-                                  </label>
-                                  <label>
-                                    Sandbox
-                                    <select
-                                      className="field"
-                                      value={budgetDraft.sandbox}
-                                      onChange={(e) =>
-                                        setBudgetDraft({
-                                          ...budgetDraft,
-                                          sandbox: e.target.value as SandboxKind,
-                                        })
-                                      }
-                                    >
-                                      <option value="container">Container</option>
-                                      <option value="process">Process</option>
-                                    </select>
-                                  </label>
-                                  <button
-                                    type="button"
-                                    className="btn"
-                                    disabled={busy}
-                                    onClick={() => void handleSaveBudget(node.device_id)}
-                                  >
-                                    Apply Remote Budget
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="ghost"
-                                    onClick={() => {
-                                      setEditingId(null);
-                                      setBudgetDraft(null);
-                                    }}
-                                  >
-                                    Cancel
-                                  </button>
-                                  <span className="inline-note">
-                                    Target node clamps requests to its local hard ceiling.
-                                  </span>
+                                  <div className="budget-editor">
+                                    <div className="budget-editor-fields">
+                                      <label>
+                                        <span>CPU cores</span>
+                                        <input
+                                          className="field"
+                                          type="number"
+                                          min={1}
+                                          max={Math.max(1, node.capabilities.cpu_cores || 64)}
+                                          value={budgetDraft.max_cpu_cores}
+                                          onChange={(e) => {
+                                            const nextMaxCpu = Math.max(1, Number(e.target.value) || 1);
+                                            setBudgetDraft({
+                                              ...budgetDraft,
+                                              max_cpu_cores: nextMaxCpu,
+                                              free_cpu_cores: nextMaxCpu,
+                                            });
+                                          }}
+                                        />
+                                      </label>
+                                      <label>
+                                        <span>CPU %</span>
+                                        <input
+                                          className="field"
+                                          type="number"
+                                          min={10}
+                                          max={100}
+                                          value={budgetDraft.max_cpu_percent}
+                                          onChange={(e) =>
+                                            setBudgetDraft({
+                                              ...budgetDraft,
+                                              max_cpu_percent: Math.min(
+                                                100,
+                                                Math.max(10, Number(e.target.value) || 10),
+                                              ),
+                                            })
+                                          }
+                                        />
+                                      </label>
+                                      <label>
+                                        <span>RAM (GiB)</span>
+                                        <input
+                                          className="field"
+                                          type="number"
+                                          min={1}
+                                          max={1024}
+                                          value={Math.max(
+                                            1,
+                                            Math.round(budgetDraft.max_memory_bytes / GIB),
+                                          )}
+                                          onChange={(e) => {
+                                            const nextMaxMem =
+                                              Math.max(1, Number(e.target.value) || 1) * GIB;
+                                            setBudgetDraft({
+                                              ...budgetDraft,
+                                              max_memory_bytes: nextMaxMem,
+                                              free_memory_bytes: nextMaxMem,
+                                            });
+                                          }}
+                                        />
+                                      </label>
+                                      <label>
+                                        <span>Mode</span>
+                                        <select
+                                          className="field"
+                                          value={budgetDraft.politeness_mode}
+                                          onChange={(e) =>
+                                            setBudgetDraft({
+                                              ...budgetDraft,
+                                              politeness_mode: e.target.value as PolitenessMode,
+                                            })
+                                          }
+                                        >
+                                          <option value="dedicated">Dedicated</option>
+                                          <option value="shared">Shared</option>
+                                          <option value="idle_only">Idle-only</option>
+                                        </select>
+                                      </label>
+                                      <label>
+                                        <span>Sandbox</span>
+                                        <select
+                                          className="field"
+                                          value={budgetDraft.sandbox}
+                                          onChange={(e) =>
+                                            setBudgetDraft({
+                                              ...budgetDraft,
+                                              sandbox: e.target.value as SandboxKind,
+                                            })
+                                          }
+                                        >
+                                          <option value="container">Container</option>
+                                          <option value="process">Process</option>
+                                        </select>
+                                      </label>
+                                    </div>
+                                    <div className="budget-editor-foot">
+                                      <button
+                                        type="button"
+                                        className="btn"
+                                        disabled={busy}
+                                        onClick={() => void handleSaveBudget(node.device_id)}
+                                      >
+                                        Apply Remote Budget
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="ghost"
+                                        onClick={() => {
+                                          setEditingId(null);
+                                          setBudgetDraft(null);
+                                        }}
+                                      >
+                                        Cancel
+                                      </button>
+                                      <span className="inline-note">
+                                        Target node clamps requests to its local hard ceiling.
+                                      </span>
+                                    </div>
+                                  </div>
                                 </div>
                               </td>
                             </tr>

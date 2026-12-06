@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <link rel="stylesheet" href="/src/styles/boot.css" />
+    <script>
+      /* Set the theme before first paint so there is no flash. Keep in step with src/lib/theme.ts. */
+      (function () {
+        var t = null;
+        try {
+          t = localStorage.getItem("orbyn-compute.theme");
+        } catch (e) {}
+        if (t !== "light" && t !== "dark" && t !== "dim") {
+          t = "light";
+          if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+            var d = null;
+            try {
+              d = localStorage.getItem("orbyn-compute.dark-theme");
+            } catch (e) {}
+            t = d === "dim" ? "dim" : "dark";
+          }
+        }
+        document.documentElement.setAttribute("data-theme", t);
+      })();
+    </script>
+    <title>Orbyn Compute</title>
+  </head>
+  <body>
+    <div id="boot" role="status" aria-label="Opening Orbyn Compute">
+      <svg class="boot-mark" viewBox="0 0 512 512" aria-hidden="true" focusable="false">
+        <defs>
+          <mask id="boot-knock" maskUnits="userSpaceOnUse" x="-44" y="-44" width="600" height="600">
+            <rect x="-44" y="-44" width="600" height="600" fill="#fff" />
+            <circle cx="256" cy="131.5" r="45" fill="#000" />
+            <circle cx="363.8" cy="318.25" r="45" fill="#000" />
+            <circle cx="148.2" cy="318.25" r="45" fill="#000" />
+          </mask>
+        </defs>
+        <g mask="url(#boot-knock)">
+          <circle cx="256" cy="256" r="124.5" fill="none" stroke="currentColor" stroke-width="29" />
+        </g>
+        <circle cx="256" cy="131.5" r="29" fill="currentColor" />
+        <circle cx="363.8" cy="318.25" r="29" fill="currentColor" />
+        <circle cx="148.2" cy="318.25" r="29" fill="currentColor" />
+      </svg>
+    </div>
+    <script>
+      /* Window starts hidden until first markup/CSS is ready; Rust shell also shows it after fallback timeout. */
+      (function () {
+        document.documentElement.dataset.bootShown = String(Date.now());
+        var internals = window.__TAURI_INTERNALS__;
+        if (!internals || typeof internals.invoke !== "function") return;
+        var background = getComputedStyle(document.documentElement).backgroundColor;
+        internals.invoke("show_window", { background: background }).catch(function () {});
+      })();
+    </script>
+    <div id="root" aria-busy="true"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

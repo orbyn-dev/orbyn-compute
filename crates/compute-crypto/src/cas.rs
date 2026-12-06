@@ -19,6 +19,10 @@ pub enum CasIntegrityError {
     ChunkTooLarge { size: usize, max: usize },
     #[error("chunk size must be between 1 and {MAX_CHUNK_BYTES} bytes, got {0}")]
     InvalidChunkSize(usize),
+    #[error("manifest chunk cannot have zero length")]
+    ZeroLengthChunk,
+    #[error("integer overflow while summing manifest byte sizes")]
+    IntegerOverflow,
     #[error("digest mismatch: expected {expected}, got {actual}")]
     DigestMismatch { expected: String, actual: String },
     #[error("manifest entries are not strictly sorted by path")]
@@ -103,7 +107,12 @@ pub fn decompress_chunk(compressed: &[u8]) -> Result<Vec<u8>, CasIntegrityError>
 }
 
 fn validate_relative_path(path: &str) -> Result<(), CasIntegrityError> {
-    if path.is_empty() || path.starts_with('/') || path.contains('\\') || path.contains('\0') {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.contains('\\')
+        || path.contains(':')
+        || path.contains('\0')
+    {
         return Err(CasIntegrityError::InvalidPath(path.to_string()));
     }
     for segment in path.split('/') {
@@ -180,7 +189,9 @@ pub fn build_merkle_manifest(
         }
 
         let file_size = file.data.len() as u64;
-        total_bytes = total_bytes.saturating_add(file_size);
+        total_bytes = total_bytes
+            .checked_add(file_size)
+            .ok_or(CasIntegrityError::IntegerOverflow)?;
         entries.push(MerkleEntry {
             path: file.path.to_string(),
             executable: file.executable,
@@ -227,13 +238,18 @@ pub fn verify_merkle_manifest(manifest: &MerkleManifest) -> Result<(), CasIntegr
 
         let mut chunk_sum: u64 = 0;
         for chunk in &entry.chunks {
+            if chunk.size_bytes == 0 {
+                return Err(CasIntegrityError::ZeroLengthChunk);
+            }
             if chunk.size_bytes > MAX_CHUNK_BYTES as u64 {
                 return Err(CasIntegrityError::ChunkTooLarge {
                     size: usize::try_from(chunk.size_bytes).unwrap_or(usize::MAX),
                     max: MAX_CHUNK_BYTES,
                 });
             }
-            chunk_sum = chunk_sum.saturating_add(chunk.size_bytes);
+            chunk_sum = chunk_sum
+                .checked_add(chunk.size_bytes)
+                .ok_or(CasIntegrityError::IntegerOverflow)?;
         }
         if chunk_sum != entry.size_bytes {
             return Err(CasIntegrityError::FileSizeMismatch {
@@ -242,7 +258,9 @@ pub fn verify_merkle_manifest(manifest: &MerkleManifest) -> Result<(), CasIntegr
                 actual: chunk_sum,
             });
         }
-        computed_total = computed_total.saturating_add(entry.size_bytes);
+        computed_total = computed_total
+            .checked_add(entry.size_bytes)
+            .ok_or(CasIntegrityError::IntegerOverflow)?;
     }
 
     if computed_total != manifest.total_bytes {
@@ -303,7 +321,9 @@ pub fn verify_file_chunks(entry: &MerkleEntry, chunks: &[&[u8]]) -> Result<(), C
     for (digest, &bytes) in entry.chunks.iter().zip(chunks.iter()) {
         verify_chunk_bytes(digest, bytes)?;
         file_hasher.update(bytes);
-        total_len = total_len.saturating_add(bytes.len() as u64);
+        total_len = total_len
+            .checked_add(bytes.len() as u64)
+            .ok_or(CasIntegrityError::IntegerOverflow)?;
     }
 
     if total_len != entry.size_bytes {
@@ -432,7 +452,17 @@ mod tests {
 
     #[test]
     fn rejects_invalid_or_duplicate_paths() {
-        for bad in ["", "/abs", "../escape", "a/../b", "a\\b", "a//b"] {
+        for bad in [
+            "",
+            "/abs",
+            "../escape",
+            "a/../b",
+            "a\\b",
+            "a//b",
+            "C:foo",
+            "C:/foo",
+            "dir/file.txt:stream",
+        ] {
             assert_eq!(
                 build_merkle_manifest(
                     &[ManifestInputFile {
@@ -493,5 +523,51 @@ mod tests {
         let (m1, _) = build_merkle_manifest(&[f1, f2], MAX_CHUNK_BYTES).expect("m1");
         let (m2, _) = build_merkle_manifest(&[f2, f1], MAX_CHUNK_BYTES).expect("m2");
         assert_eq!(m1, m2);
+    }
+
+    #[test]
+    fn verify_merkle_manifest_rejects_zero_byte_chunk_and_oversized_chunk_entry() {
+        let zero_manifest = MerkleManifest {
+            schema_version: 1,
+            root_blake3_hex: String::new(),
+            total_bytes: 0,
+            entries: vec![MerkleEntry {
+                path: "a.bin".into(),
+                executable: false,
+                size_bytes: 0,
+                file_blake3_hex: blake3::hash(b"").to_hex().to_string(),
+                chunks: vec![CasDigest {
+                    blake3_hex: blake3::hash(b"").to_hex().to_string(),
+                    size_bytes: 0,
+                }],
+            }],
+        };
+        assert_eq!(
+            verify_merkle_manifest(&zero_manifest),
+            Err(CasIntegrityError::ZeroLengthChunk)
+        );
+
+        let oversized_chunk = MerkleManifest {
+            schema_version: 1,
+            root_blake3_hex: String::new(),
+            total_bytes: u64::MAX,
+            entries: vec![MerkleEntry {
+                path: "a.bin".into(),
+                executable: false,
+                size_bytes: u64::MAX,
+                file_blake3_hex: String::new(),
+                chunks: vec![CasDigest {
+                    blake3_hex: "a".into(),
+                    size_bytes: MAX_CHUNK_BYTES as u64 + 1,
+                }],
+            }],
+        };
+        assert_eq!(
+            verify_merkle_manifest(&oversized_chunk),
+            Err(CasIntegrityError::ChunkTooLarge {
+                size: MAX_CHUNK_BYTES + 1,
+                max: MAX_CHUNK_BYTES,
+            })
+        );
     }
 }

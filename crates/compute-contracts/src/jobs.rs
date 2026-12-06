@@ -116,10 +116,10 @@ impl ShardState {
 #[serde(default)]
 #[ts(export)]
 pub struct ShardConstraints {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub os: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub arch: Option<String>,
     pub required_runtimes: Vec<String>,
@@ -133,10 +133,10 @@ pub struct ShardConstraints {
     pub min_storage_bytes: u64,
     pub sandbox: SandboxKind,
     pub network_bridge: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub pinned_node_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub timeout_secs: Option<u64>,
     pub retry_on_exit_codes: Vec<i32>,
@@ -214,11 +214,11 @@ pub struct JobSpec {
     pub failure_policy: FailurePolicy,
     #[ts(type = "number")]
     pub queue_timeout_secs: u64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub manifest_digest: Option<CasDigest>,
     pub wrapped_key_recipients: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub idempotency_key: Option<String>,
     pub shards: Vec<ShardSpec>,

@@ -190,6 +190,36 @@ pub fn validate_budget(
             field: "max_job_timeout_secs",
         });
     }
+    if !budget.gpu_enabled && budget.max_vram_bytes > 0 {
+        return Err(PolicyError::ExceedsCeiling {
+            field: "max_vram_bytes",
+        });
+    }
+    if !budget.gpu_enabled && budget.free_vram_bytes > 0 {
+        return Err(PolicyError::ExceedsCeiling {
+            field: "free_vram_bytes",
+        });
+    }
+    if budget.free_cpu_cores > budget.max_cpu_cores {
+        return Err(PolicyError::ExceedsCeiling {
+            field: "free_cpu_cores",
+        });
+    }
+    if budget.free_memory_bytes > budget.max_memory_bytes {
+        return Err(PolicyError::ExceedsCeiling {
+            field: "free_memory_bytes",
+        });
+    }
+    if budget.free_vram_bytes > budget.max_vram_bytes {
+        return Err(PolicyError::ExceedsCeiling {
+            field: "free_vram_bytes",
+        });
+    }
+    if budget.free_storage_bytes > budget.max_storage_bytes {
+        return Err(PolicyError::ExceedsCeiling {
+            field: "free_storage_bytes",
+        });
+    }
     Ok(())
 }
 
@@ -315,6 +345,79 @@ mod tests {
         assert_eq!(
             clamp_budget(DeviceRole::Node, &ceiling, &req),
             Err(PolicyError::UnsupportedSchemaVersion(99))
+        );
+    }
+
+    #[test]
+    fn validate_budget_rejects_free_exceeding_max_and_vram_when_gpu_disabled() {
+        let mut ceiling = sample_ceiling();
+        ceiling.gpu_enabled = true;
+        ceiling.max_vram_bytes = 8 * GIB;
+
+        let base = clamp_budget(
+            DeviceRole::Node,
+            &ceiling,
+            &NodeBudget {
+                sharing_enabled: true,
+                gpu_enabled: true,
+                max_vram_bytes: 8 * GIB,
+                ..NodeBudget::default()
+            },
+        )
+        .expect("clamp");
+
+        let mut bad_cpu = base.clone();
+        bad_cpu.free_cpu_cores = bad_cpu.max_cpu_cores + 1;
+        assert_eq!(
+            validate_budget(DeviceRole::Node, &ceiling, &bad_cpu),
+            Err(PolicyError::ExceedsCeiling {
+                field: "free_cpu_cores"
+            })
+        );
+
+        let mut bad_mem = base.clone();
+        bad_mem.free_memory_bytes = bad_mem.max_memory_bytes + 1;
+        assert_eq!(
+            validate_budget(DeviceRole::Node, &ceiling, &bad_mem),
+            Err(PolicyError::ExceedsCeiling {
+                field: "free_memory_bytes"
+            })
+        );
+
+        let mut bad_vram = base.clone();
+        bad_vram.free_vram_bytes = bad_vram.max_vram_bytes + 1;
+        assert_eq!(
+            validate_budget(DeviceRole::Node, &ceiling, &bad_vram),
+            Err(PolicyError::ExceedsCeiling {
+                field: "free_vram_bytes"
+            })
+        );
+
+        let mut bad_storage = base.clone();
+        bad_storage.free_storage_bytes = bad_storage.max_storage_bytes + 1;
+        assert_eq!(
+            validate_budget(DeviceRole::Node, &ceiling, &bad_storage),
+            Err(PolicyError::ExceedsCeiling {
+                field: "free_storage_bytes"
+            })
+        );
+
+        let mut vram_without_gpu = base;
+        vram_without_gpu.gpu_enabled = false;
+        assert_eq!(
+            validate_budget(DeviceRole::Node, &ceiling, &vram_without_gpu),
+            Err(PolicyError::ExceedsCeiling {
+                field: "max_vram_bytes"
+            })
+        );
+
+        vram_without_gpu.max_vram_bytes = 0;
+        vram_without_gpu.free_vram_bytes = 1024;
+        assert_eq!(
+            validate_budget(DeviceRole::Node, &ceiling, &vram_without_gpu),
+            Err(PolicyError::ExceedsCeiling {
+                field: "free_vram_bytes"
+            })
         );
     }
 

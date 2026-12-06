@@ -179,8 +179,7 @@ pub fn admit_job(
     let dag = DagPlan::build(&job.shards, &job.edges)?;
 
     let mut shard_states = HashMap::with_capacity(job.shards.len());
-    let mut all_waiting = true;
-    let mut any_waiting = false;
+    let mut any_queued = false;
 
     for shard in &job.shards {
         let capable: Vec<&RegisteredNode> = nodes
@@ -196,7 +195,7 @@ pub fn admit_job(
 
         let any_available = capable.iter().any(|node| node_is_currently_available(node));
         if any_available {
-            all_waiting = false;
+            any_queued = true;
             shard_states.insert(shard.shard_id.clone(), ShardState::Queued);
         } else if job.queue_timeout_secs == 0 {
             let matching_nodes = capable
@@ -211,15 +210,14 @@ pub fn admit_job(
                 .collect();
             return Err(AdmissionError::MatchingNodesOffline { matching_nodes });
         } else {
-            any_waiting = true;
             shard_states.insert(shard.shard_id.clone(), ShardState::WaitingForNode);
         }
     }
 
-    let job_state = if all_waiting || any_waiting {
-        JobState::WaitingForNode
-    } else {
+    let job_state = if any_queued {
         JobState::Queued
+    } else {
+        JobState::WaitingForNode
     };
 
     Ok(AdmissionDecision {
@@ -659,5 +657,54 @@ mod tests {
         )
         .expect("gpu");
         assert_eq!(picked_gpu.device_id, "n-gpu");
+    }
+
+    #[test]
+    fn admit_job_mixed_queued_and_waiting_matches_state_machine_job_state() {
+        let linux_ready = ready_node("n-linux", PolitenessMode::Dedicated);
+        let mut windows_offline = ready_node("n-win", PolitenessMode::Dedicated);
+        windows_offline.capabilities.os = "windows".into();
+        windows_offline.status = NodeStatus::Offline;
+
+        let job = JobSpec {
+            job_id: "job-mixed".into(),
+            account_id: "acct-1".into(),
+            submitter_device_id: "laptop-1".into(),
+            wrapped_key_recipients: vec!["n-linux".into(), "n-win".into()],
+            queue_timeout_secs: 60,
+            shards: vec![
+                ShardSpec {
+                    shard_id: "s-linux".into(),
+                    constraints: ShardConstraints {
+                        os: Some("linux".into()),
+                        ..ShardConstraints::default()
+                    },
+                    ..ShardSpec::default()
+                },
+                ShardSpec {
+                    shard_id: "s-win".into(),
+                    constraints: ShardConstraints {
+                        os: Some("windows".into()),
+                        ..ShardConstraints::default()
+                    },
+                    ..ShardSpec::default()
+                },
+            ],
+            ..JobSpec::default()
+        };
+
+        let decision = admit_job(&job, &[linux_ready, windows_offline]).expect("admit mixed");
+        assert_eq!(decision.job_state, JobState::Queued);
+        assert_eq!(
+            decision.shard_states.get("s-linux"),
+            Some(&ShardState::Queued)
+        );
+        assert_eq!(
+            decision.shard_states.get("s-win"),
+            Some(&ShardState::WaitingForNode)
+        );
+
+        let sm = crate::state::JobStateMachine::new(job, decision.shard_states).expect("sm");
+        assert_eq!(sm.job_state(), decision.job_state);
     }
 }

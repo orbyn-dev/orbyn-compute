@@ -78,4 +78,56 @@ mod tests {
         assert!(SandboxKind::Process.is_permitted_by(SandboxKind::Process));
         assert!(!SandboxKind::Process.is_permitted_by(SandboxKind::Container));
     }
+
+    #[test]
+    fn ts_optional_fields_omit_none_instead_of_serializing_null() {
+        let constraints = ShardConstraints::default();
+        let constraints_val = serde_json::to_value(&constraints).expect("serialize");
+        let obj = constraints_val.as_object().expect("object");
+        for key in ["os", "arch", "pinned_node_id", "timeout_secs"] {
+            assert!(!obj.contains_key(key), "key `{key}` should be omitted");
+        }
+        assert_eq!(
+            serde_json::from_value::<ShardConstraints>(constraints_val).expect("roundtrip"),
+            constraints
+        );
+
+        let job = JobSpec::default();
+        let job_val = serde_json::to_value(&job).expect("serialize");
+        let job_obj = job_val.as_object().expect("object");
+        for key in ["manifest_digest", "idempotency_key"] {
+            assert!(!job_obj.contains_key(key), "key `{key}` should be omitted");
+        }
+        assert_eq!(
+            serde_json::from_value::<JobSpec>(job_val).expect("roundtrip"),
+            job
+        );
+
+        let handle = McpTaskHandle::default();
+        let handle_val = serde_json::to_value(&handle).expect("serialize");
+        let handle_obj = handle_val.as_object().expect("object");
+        for key in [
+            "status_message",
+            "ttl_ms",
+            "poll_interval_ms",
+            "artifacts_manifest",
+        ] {
+            assert!(
+                !handle_obj.contains_key(key),
+                "key `{key}` should be omitted"
+            );
+        }
+        assert_eq!(
+            serde_json::from_value::<McpTaskHandle>(handle_val).expect("roundtrip"),
+            handle
+        );
+
+        let err = ApiError::new("no_capable_node", "none");
+        let err_val = serde_json::to_value(&err).expect("serialize");
+        assert!(!err_val.as_object().expect("object").contains_key("details"));
+        assert_eq!(
+            serde_json::from_value::<ApiError>(err_val).expect("roundtrip"),
+            err
+        );
+    }
 }

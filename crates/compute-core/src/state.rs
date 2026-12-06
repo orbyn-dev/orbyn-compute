@@ -175,14 +175,33 @@ impl JobStateMachine {
         promoted
     }
 
-    /// Fails `WaitingForNode` shards after `queue_timeout_secs` expires.
+    /// Fails `WaitingForNode` shards after `queue_timeout_secs` expires, and propagates
+    /// downstream DAG skips and `FailFast` sibling cancellations.
     pub fn timeout_waiting_shards(&mut self) -> Vec<String> {
+        let mut waiting: Vec<(u32, String)> = self
+            .shards
+            .iter()
+            .filter_map(|(id, rt)| {
+                (rt.state == ShardState::WaitingForNode).then_some((rt.deps_remaining, id.clone()))
+            })
+            .collect();
+        waiting.sort();
+
         let mut failed = Vec::new();
-        for (id, rt) in &mut self.shards {
-            if rt.state == ShardState::WaitingForNode {
-                rt.state = ShardState::Failed;
-                failed.push(id.clone());
+        for (_, id) in waiting {
+            let still_waiting = self
+                .shards
+                .get(&id)
+                .is_some_and(|rt| rt.state == ShardState::WaitingForNode);
+            if !still_waiting {
+                continue;
             }
+            if let Some(rt) = self.shards.get_mut(&id) {
+                rt.state = ShardState::Failed;
+                rt.active_lease_id = None;
+            }
+            failed.push(id.clone());
+            self.apply_failure_policy(&id);
         }
         failed.sort();
         failed
@@ -457,21 +476,32 @@ impl JobStateMachine {
         cancelled
     }
 
-    /// Cancels a single non-terminal shard.
+    /// Cancels a single non-terminal shard and marks its non-terminal DAG dependents `Skipped`.
     pub fn cancel_shard(&mut self, shard_id: &str) -> Result<(), StateError> {
-        let rt = self
-            .shards
-            .get_mut(shard_id)
-            .ok_or_else(|| StateError::UnknownShard(shard_id.into()))?;
-        if rt.state.is_terminal() {
-            return Err(StateError::InvalidShardTransition {
-                shard_id: shard_id.into(),
-                state: rt.state,
-                action: "cancel_shard",
-            });
+        {
+            let rt = self
+                .shards
+                .get_mut(shard_id)
+                .ok_or_else(|| StateError::UnknownShard(shard_id.into()))?;
+            if rt.state.is_terminal() {
+                return Err(StateError::InvalidShardTransition {
+                    shard_id: shard_id.into(),
+                    state: rt.state,
+                    action: "cancel_shard",
+                });
+            }
+            rt.state = ShardState::Cancelled;
+            rt.active_lease_id = None;
         }
-        rt.state = ShardState::Cancelled;
-        rt.active_lease_id = None;
+        for dep_id in self.dag.transitive_dependents(shard_id) {
+            if let Some(rt) = self.shards.get_mut(&dep_id)
+                && !rt.state.is_terminal()
+            {
+                rt.state = ShardState::Skipped;
+                rt.active_lease_id = None;
+                rt.deps_remaining = 0;
+            }
+        }
         Ok(())
     }
 
@@ -564,7 +594,9 @@ pub enum NodeEvent {
     },
     PauseOrDrain,
     Drained,
-    ResumeSharing,
+    ResumeSharing {
+        role: DeviceRole,
+    },
     Disconnect,
     SessionRevoked,
 }
@@ -591,7 +623,9 @@ pub fn transition_node_status(
         }
         (NodeStatus::Ready, NodeEvent::PauseOrDrain) => Ok(NodeStatus::Draining),
         (NodeStatus::Draining, NodeEvent::Drained) => Ok(NodeStatus::Paused),
-        (NodeStatus::Paused, NodeEvent::ResumeSharing) => Ok(NodeStatus::Ready),
+        (NodeStatus::Paused, NodeEvent::ResumeSharing { role }) if role.can_share() => {
+            Ok(NodeStatus::Ready)
+        }
         (
             NodeStatus::Connecting | NodeStatus::Ready | NodeStatus::Paused | NodeStatus::Draining,
             NodeEvent::Disconnect,
@@ -865,10 +899,32 @@ mod tests {
         assert_eq!(s, NodeStatus::Draining);
         let s = transition_node_status(s, NodeEvent::Drained).expect("paused");
         assert_eq!(s, NodeStatus::Paused);
-        let s = transition_node_status(s, NodeEvent::ResumeSharing).expect("resumed");
+        let s = transition_node_status(
+            s,
+            NodeEvent::ResumeSharing {
+                role: DeviceRole::Both,
+            },
+        )
+        .expect("resumed");
         assert_eq!(s, NodeStatus::Ready);
         let s = transition_node_status(s, NodeEvent::SessionRevoked).expect("revoked");
         assert_eq!(s, NodeStatus::Revoked);
+
+        // Client role cannot resume sharing into Ready.
+        assert_eq!(
+            transition_node_status(
+                NodeStatus::Paused,
+                NodeEvent::ResumeSharing {
+                    role: DeviceRole::Client
+                }
+            ),
+            Err(StateError::InvalidNodeTransition {
+                status: NodeStatus::Paused,
+                event: NodeEvent::ResumeSharing {
+                    role: DeviceRole::Client
+                }
+            })
+        );
     }
 
     #[test]
@@ -963,5 +1019,59 @@ mod tests {
             sm.on_lease_lost("s1", l2.lease_id).expect("lost2"),
             ShardState::UnknownOutcome
         );
+    }
+
+    #[test]
+    fn timeout_waiting_shards_propagates_dag_skips_and_fail_fast() {
+        let shards = vec![shard("w"), shard("child"), shard("sib")];
+        let edges = vec![ShardEdge {
+            parent_shard_id: "w".into(),
+            child_shard_id: "child".into(),
+        }];
+        let initial = HashMap::from([
+            ("w".into(), ShardState::WaitingForNode),
+            ("child".into(), ShardState::WaitingForNode),
+            ("sib".into(), ShardState::Queued),
+        ]);
+        let job = JobSpec {
+            job_id: "job-timeout-dag".into(),
+            kind: JobKind::Dag,
+            failure_policy: FailurePolicy::FailFast,
+            shards,
+            edges,
+            ..JobSpec::default()
+        };
+        let mut sm = JobStateMachine::new(job, initial).expect("sm");
+        assert_eq!(sm.timeout_waiting_shards(), vec!["w".to_string()]);
+        assert_eq!(sm.shard_state("w"), Some(ShardState::Failed));
+        assert_eq!(sm.shard_state("child"), Some(ShardState::Skipped));
+        assert_eq!(sm.shard_state("sib"), Some(ShardState::Cancelled));
+        assert_eq!(sm.job_state(), JobState::Failed);
+    }
+
+    #[test]
+    fn cancel_shard_skips_transitive_dag_dependents() {
+        let shards = vec![shard("root"), shard("child"), shard("grand"), shard("sib")];
+        let edges = vec![
+            ShardEdge {
+                parent_shard_id: "root".into(),
+                child_shard_id: "child".into(),
+            },
+            ShardEdge {
+                parent_shard_id: "child".into(),
+                child_shard_id: "grand".into(),
+            },
+        ];
+        let mut sm = machine_with(
+            shards,
+            edges,
+            RetryPolicy::Idempotent,
+            FailurePolicy::ContinueOnError,
+        );
+        sm.cancel_shard("root").expect("cancel root");
+        assert_eq!(sm.shard_state("root"), Some(ShardState::Cancelled));
+        assert_eq!(sm.shard_state("child"), Some(ShardState::Skipped));
+        assert_eq!(sm.shard_state("grand"), Some(ShardState::Skipped));
+        assert_eq!(sm.shard_state("sib"), Some(ShardState::Queued));
     }
 }

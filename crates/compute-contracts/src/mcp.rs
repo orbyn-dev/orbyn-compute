@@ -23,16 +23,16 @@ pub struct McpTaskHandle {
     pub task_id: String,
     pub job_id: String,
     pub status: McpTaskStatus,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub status_message: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub ttl_ms: Option<u64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub poll_interval_ms: Option<u64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub artifacts_manifest: Option<String>,
 }
@@ -47,7 +47,7 @@ pub struct ApiError {
     /// Human-readable summary sentence.
     pub message: String,
     /// Optional structured context items (e.g. matching offline node names/states).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub details: Option<Vec<String>>,
 }

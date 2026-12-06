@@ -11,4 +11,4 @@ import type { WrappedKeyEnvelope } from "./WrappedKeyEnvelope";
 /**
  * `GET /v1/jobs/{id}` response.
  */
-export type JobStatusResponse = { job_id: string, state: JobState, kind: JobKind, priority: JobPriority, retry_policy: RetryPolicy, failure_policy: FailurePolicy, manifest_digest?: CasDigest, sealed_manifest: string, wrapped_keys: Array<WrappedKeyEnvelope>, shards: Array<ShardStatusView>, created_at: string, completed_at?: string, };
+export type JobStatusResponse = { job_id: string, submitter_device_id: string, state: JobState, kind: JobKind, priority: JobPriority, retry_policy: RetryPolicy, failure_policy: FailurePolicy, manifest_digest?: CasDigest, sealed_manifest: string, wrapped_keys: Array<WrappedKeyEnvelope>, shards: Array<ShardStatusView>, created_at: string, completed_at?: string, };

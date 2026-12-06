@@ -291,6 +291,7 @@ pub struct ShardStatusView {
 #[ts(export)]
 pub struct JobStatusResponse {
     pub job_id: String,
+    pub submitter_device_id: String,
     pub state: JobState,
     pub kind: JobKind,
     pub priority: JobPriority,
@@ -313,6 +314,9 @@ pub struct JobStatusResponse {
 #[serde(default)]
 #[ts(export)]
 pub struct SealedLogFrameView {
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub cursor: u64,
     pub shard_id: String,
     #[ts(type = "number")]
     pub lease_id: u64,

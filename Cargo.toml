@@ -14,6 +14,7 @@ compute-contracts = { path = "crates/compute-contracts" }
 compute-core = { path = "crates/compute-core" }
 compute-crypto = { path = "crates/compute-crypto" }
 compute-hub = { path = "crates/compute-hub" }
+compute-mcp = { path = "crates/compute-mcp" }
 compute-node = { path = "crates/compute-node" }
 
 axum = "0.8"

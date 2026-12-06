@@ -42,6 +42,8 @@ const DEFAULT_RECONNECT_MIN_SECS: u64 = 1;
 const DEFAULT_RECONNECT_MAX_SECS: u64 = 60;
 const DEFAULT_JOB_TIMEOUT_SECS: u64 = 1800;
 const MAX_OUTGOING_QUEUE: usize = 4096;
+/// Default TTL for cached Engine trusted-device signing keys.
+pub const DEFAULT_PEER_KEY_CACHE_TTL: Duration = Duration::from_secs(60);
 
 /// Resolves pinned Ed25519 signing public keys for trusted peer devices on this account.
 pub trait PeerKeyResolver: Send + Sync {
@@ -88,13 +90,19 @@ impl PeerKeyResolver for StaticPeerResolver {
     }
 }
 
+struct CachedPeerKeys {
+    keys: HashMap<String, [u8; 32]>,
+    fetched_at: tokio::time::Instant,
+}
+
 /// Caches `Trusted` account device signing keys from the Engine API and drops removed devices on refresh.
 pub struct EnginePeerResolver {
     engine: Arc<dyn EngineAuthClient>,
     session_token: Zeroizing<String>,
     self_device_id: String,
     self_signing_key: [u8; 32],
-    cache: Mutex<Option<HashMap<String, [u8; 32]>>>,
+    ttl: Duration,
+    cache: Mutex<Option<CachedPeerKeys>>,
     refresh_lock: tokio::sync::Mutex<()>,
 }
 
@@ -109,9 +117,17 @@ impl EnginePeerResolver {
             session_token: Zeroizing::new(identity.session_token.clone()),
             self_device_id: identity.device_id.clone(),
             self_signing_key: keys.public().signing,
+            ttl: DEFAULT_PEER_KEY_CACHE_TTL,
             cache: Mutex::new(None),
             refresh_lock: tokio::sync::Mutex::new(()),
         })
+    }
+
+    /// Overrides the peer-key cache TTL (defaults to 60 seconds).
+    #[must_use]
+    pub fn with_ttl(mut self, ttl: Duration) -> Self {
+        self.ttl = ttl;
+        self
     }
 
     /// Replaces the cached trusted device map from the Engine `/v1/devices` response,
@@ -138,7 +154,10 @@ impl EnginePeerResolver {
             .cache
             .lock()
             .map_err(|_| NodeError::Auth("peer key cache lock poisoned".into()))?;
-        *guard = Some(fresh);
+        *guard = Some(CachedPeerKeys {
+            keys: fresh,
+            fetched_at: tokio::time::Instant::now(),
+        });
         Ok(())
     }
 }
@@ -154,8 +173,9 @@ impl PeerKeyResolver for EnginePeerResolver {
                     .cache
                     .lock()
                     .map_err(|_| NodeError::Auth("peer key cache lock poisoned".into()))?;
-                if let Some(map) = guard.as_ref()
-                    && let Some(key) = map.get(submitter_device_id)
+                if let Some(entry) = guard.as_ref()
+                    && entry.fetched_at.elapsed() < self.ttl
+                    && let Some(key) = entry.keys.get(submitter_device_id)
                 {
                     return Ok(*key);
                 }
@@ -167,7 +187,7 @@ impl PeerKeyResolver for EnginePeerResolver {
                 .map_err(|_| NodeError::Auth("peer key cache lock poisoned".into()))?;
             guard
                 .as_ref()
-                .and_then(|map| map.get(submitter_device_id).copied())
+                .and_then(|entry| entry.keys.get(submitter_device_id).copied())
                 .ok_or_else(|| {
                     NodeError::Auth(format!(
                         "submitter device `{submitter_device_id}` is not a trusted device on this account"
@@ -944,8 +964,14 @@ impl WorkerRuntime {
 
         // 1. Verify submitter signing key against pinned trusted devices & unwrap per-job key.
         let device_keys = self.identity.decode_keys()?;
-        let job_key =
-            unwrap_envelope(&device_keys, job, wrapped_key, self.peer_keys.as_ref()).await?;
+        let job_key = unwrap_envelope(
+            &device_keys,
+            &job.job_id,
+            &job.submitter_device_id,
+            wrapped_key,
+            self.peer_keys.as_ref(),
+        )
+        .await?;
 
         // 2. Open and verify MerkleManifest.
         let manifest_digest = job
@@ -1463,18 +1489,19 @@ fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
-async fn unwrap_envelope(
+/// Verifies `envelope.sender_signing_key` against the trusted submitter device key from `peer_keys`
+/// and unwraps the per-job symmetric key.
+pub async fn unwrap_envelope(
     device_keys: &DeviceKeys,
-    job: &JobSpec,
+    job_id: &str,
+    submitter_device_id: &str,
     envelope: &WrappedKeyEnvelope,
     peer_keys: &dyn PeerKeyResolver,
 ) -> Result<JobKey, NodeError> {
-    let pinned_signing = peer_keys
-        .resolve_signing_key(&job.submitter_device_id)
-        .await?;
+    let pinned_signing = peer_keys.resolve_signing_key(submitter_device_id).await?;
 
     let ephemeral_vec = B64
-        .decode(&envelope.ephemeral_public)
+        .decode(envelope.ephemeral_public.trim())
         .map_err(|_| NodeError::InvalidInput("invalid ephemeral_public base64".into()))?;
     let ephemeral: [u8; 32] = ephemeral_vec
         .as_slice()
@@ -1482,12 +1509,12 @@ async fn unwrap_envelope(
         .map_err(|_| NodeError::InvalidInput("ephemeral_public must be 32 bytes".into()))?;
 
     let ct_bytes = B64
-        .decode(&envelope.ciphertext)
+        .decode(envelope.ciphertext.trim())
         .map_err(|_| NodeError::InvalidInput("invalid wrapped ciphertext base64".into()))?;
     let sealed = SealedPayload::from_bytes(&ct_bytes)?;
 
     let sender_vec = B64
-        .decode(&envelope.sender_signing_key)
+        .decode(envelope.sender_signing_key.trim())
         .map_err(|_| NodeError::InvalidInput("invalid sender_signing_key base64".into()))?;
     let sender_signing: [u8; 32] = sender_vec
         .as_slice()
@@ -1496,13 +1523,12 @@ async fn unwrap_envelope(
 
     if !ct_eq_32(&pinned_signing, &sender_signing) {
         return Err(NodeError::Auth(format!(
-            "wrapped key sender_signing_key does not match trusted device `{}`",
-            job.submitter_device_id
+            "wrapped key sender_signing_key does not match trusted device `{submitter_device_id}`"
         )));
     }
 
     let sig_vec = B64
-        .decode(&envelope.signature)
+        .decode(envelope.signature.trim())
         .map_err(|_| NodeError::InvalidInput("invalid wrap signature base64".into()))?;
     let signature: [u8; 64] = sig_vec
         .as_slice()
@@ -1522,7 +1548,7 @@ async fn unwrap_envelope(
         device_keys,
         &sender,
         CONTEXT_WRAP_V1,
-        job.job_id.as_bytes(),
+        job_id.as_bytes(),
         &wrapped,
     )?)
 }
@@ -2415,6 +2441,29 @@ mod tests {
         );
         assert!(resolver.resolve_signing_key("dev-a").await.is_err());
         assert!(resolver.resolve_signing_key("dev-revoked").await.is_err());
+
+        // TTL eviction refreshes even known keys without needing an unknown device ID query.
+        let short_ttl_resolver = EnginePeerResolver::new(engine.clone(), &identity)
+            .expect("ttl resolver")
+            .with_ttl(Duration::from_millis(20));
+        assert_eq!(
+            short_ttl_resolver
+                .resolve_signing_key("dev-b")
+                .await
+                .expect("cached dev-b"),
+            dev_b.public().signing
+        );
+        {
+            let mut guard = engine.devices.lock().expect("lock");
+            guard.clear();
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            short_ttl_resolver
+                .resolve_signing_key("dev-b")
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -2828,6 +2877,7 @@ mod tests {
         let page = LogsPageResponse {
             job_id: "job-art".into(),
             frames: vec![compute_contracts::SealedLogFrameView {
+                cursor: 1,
                 shard_id: "shard-0".into(),
                 lease_id: 1,
                 seq: 1,

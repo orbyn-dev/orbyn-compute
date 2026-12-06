@@ -3,4 +3,4 @@
 /**
  * Sealed log frame entry returned by `GET /v1/jobs/{id}/logs`.
  */
-export type SealedLogFrameView = { shard_id: string, lease_id: number, seq: number, sealed_frame_b64: string, };
+export type SealedLogFrameView = { cursor: number, shard_id: string, lease_id: number, seq: number, sealed_frame_b64: string, };

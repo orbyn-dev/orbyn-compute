@@ -60,8 +60,8 @@ pub enum Commands {
     Cancel { job_id: String },
     /// Run or migrate the self-hosted Compute Hub coordinator.
     Hub(HubArgs),
-    /// MCP server commands (enabled in Unit 3).
-    Mcp(PlaceholderArgs),
+    /// Run the local MCP server (stdio by default, or loopback --http) or print client config.
+    Mcp(McpArgs),
 }
 
 #[derive(Args, Debug)]
@@ -316,9 +316,21 @@ pub struct ArtifactsArgs {
 }
 
 #[derive(Args, Debug)]
-pub struct PlaceholderArgs {
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-    pub args: Vec<String>,
+pub struct McpArgs {
+    #[command(subcommand)]
+    pub action: Option<McpAction>,
+    /// Serve newline-delimited JSON-RPC over stdin/stdout (default).
+    #[arg(long, conflicts_with = "http")]
+    pub stdio: bool,
+    /// Serve HTTP strictly on a loopback address (127.0.0.1:<port> or [::1]:<port>).
+    #[arg(long, value_name = "LOOPBACK_ADDR")]
+    pub http: Option<String>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum McpAction {
+    /// Print ready-to-paste MCP client configuration JSON.
+    PrintConfig,
 }
 
 /// Parses human byte sizes (`1024`, `512MiB`, `16GiB`, `20GB`, `1TiB`).
@@ -443,6 +455,29 @@ mod tests {
             Commands::Node(NodeArgs {
                 action: NodeSubcommand::Init(init),
             }) => assert!(init.if_missing),
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_mcp_subcommands() {
+        let stdio = Cli::try_parse_from(["orbyn-compute", "mcp"]).expect("mcp default");
+        assert!(matches!(stdio.command, Commands::Mcp(_)));
+
+        let http = Cli::try_parse_from(["orbyn-compute", "mcp", "--http", "127.0.0.1:8787"])
+            .expect("http");
+        match http.command {
+            Commands::Mcp(m) => {
+                assert_eq!(m.http.as_deref(), Some("127.0.0.1:8787"));
+                assert!(m.action.is_none());
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let print_cfg =
+            Cli::try_parse_from(["orbyn-compute", "mcp", "print-config"]).expect("print-config");
+        match print_cfg.command {
+            Commands::Mcp(m) => assert!(matches!(m.action, Some(McpAction::PrintConfig))),
             other => panic!("unexpected: {other:?}"),
         }
     }

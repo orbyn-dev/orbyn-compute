@@ -106,7 +106,8 @@ pub fn decompress_chunk(compressed: &[u8]) -> Result<Vec<u8>, CasIntegrityError>
     Ok(out)
 }
 
-fn validate_relative_path(path: &str) -> Result<(), CasIntegrityError> {
+/// Validates that `path` is a safe relative forward-slash path with no traversal segments.
+pub fn validate_relative_path(path: &str) -> Result<(), CasIntegrityError> {
     if path.is_empty()
         || path.starts_with('/')
         || path.contains('\\')

@@ -404,6 +404,7 @@ dependencies = [
  "compute-core",
  "compute-crypto",
  "compute-hub",
+ "compute-mcp",
  "compute-node",
  "serde",
  "serde_json",
@@ -477,6 +478,29 @@ dependencies = [
  "tower-http 0.7.1",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "compute-mcp"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "compute-contracts",
+ "compute-core",
+ "compute-crypto",
+ "compute-hub",
+ "compute-node",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror",
+ "tokio",
+ "tower",
+ "tracing",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]

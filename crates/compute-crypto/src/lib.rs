@@ -17,8 +17,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub use cas::{
     CasIntegrityError, MAX_CHUNK_BYTES, ManifestInputFile, PlainChunk, build_merkle_manifest,
-    chunk_bytes, compress_chunk, decompress_chunk, verify_chunk_bytes, verify_file_chunks,
-    verify_merkle_manifest,
+    chunk_bytes, compress_chunk, decompress_chunk, validate_relative_path, verify_chunk_bytes,
+    verify_file_chunks, verify_merkle_manifest,
 };
 
 /// Length of an XChaCha20-Poly1305 nonce in bytes.

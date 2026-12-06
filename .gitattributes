@@ -1,0 +1,6 @@
+# Shell scripts run on Linux (in containers) and under Git Bash: never CRLF.
+*.sh text eol=lf
+
+# Windows batch scripts always use CRLF.
+*.bat text eol=crlf
+*.cmd text eol=crlf

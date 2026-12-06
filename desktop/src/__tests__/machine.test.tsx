@@ -355,28 +355,37 @@ describe("MachineView role guards, ceiling clamping, and local IPC", () => {
     expect(within(screen.getByLabelText("Live telemetry")).getByText("58%")).toBeInTheDocument();
   });
 
-  it("renders singular 1 core ceiling grammar and non-wrapping slider-val readouts", () => {
+  it("renders singular 1 core ceiling grammar, max concurrent leases slider, and non-wrapping slider-val readouts", async () => {
     const singleCore = makeDaemonStatus({
       ceiling: {
         ...makeDaemonStatus().ceiling,
         max_cpu_cores: 1,
         max_storage_bytes: 20 * GIB,
+        max_concurrent_leases: 4,
       },
       active_budget: {
         ...makeDaemonStatus().active_budget,
         max_cpu_cores: 1,
         free_cpu_cores: 1,
         max_storage_bytes: 20 * GIB,
+        max_concurrent_leases: 2,
       },
     });
+    const bridgeApi = makeMockBridge(singleCore);
     const { container } = render(
-      <MachineView daemon={singleCore} onDaemonChange={vi.fn()} bridgeApi={makeMockBridge(singleCore)} />,
+      <MachineView daemon={singleCore} onDaemonChange={vi.fn()} bridgeApi={bridgeApi} />,
     );
 
     expect(screen.getByText(/1 core \(60%\)/)).toBeInTheDocument();
     expect(screen.getByText(/Up to 1 core allowed by local ceiling\./)).toBeInTheDocument();
     const storageReadout = screen.getByText("20 / 20 GiB");
     expect(storageReadout).toHaveClass("mono", "slider-val");
-    expect(container.querySelectorAll(".slider-val")).toHaveLength(4);
+    expect(container.querySelectorAll(".slider-val")).toHaveLength(5);
+
+    const leasesSlider = screen.getByRole("slider", { name: "Max concurrent leases" });
+    expect(leasesSlider).toHaveAttribute("max", "4");
+    fireEvent.change(leasesSlider, { target: { value: "3" } });
+    await userEvent.click(screen.getByRole("button", { name: "Apply Budget" }));
+    expect(vi.mocked(bridgeApi.updateBudget).mock.calls[0]![0].max_concurrent_leases).toBe(3);
   });
 });

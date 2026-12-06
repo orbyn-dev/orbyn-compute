@@ -17,6 +17,8 @@ const DEFAULT_SWEEP_INTERVAL_MS: u64 = 2_000;
 const DEFAULT_WS_PING_SECS: u64 = 30;
 const DEFAULT_WS_IDLE_SECS: u64 = 90;
 const DEFAULT_SESSION_RECHECK_SECS: u64 = 30;
+const DEFAULT_MAX_QUEUED_JOBS: u32 = 64;
+const MAX_QUEUED_JOBS_LIMIT: u32 = 10_000;
 
 /// Configuration errors raised by [`HubConfig::from_env`] / [`HubConfig::from_lookup`].
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -51,6 +53,7 @@ pub struct HubConfig {
     pub ws_ping_secs: u64,
     pub ws_idle_secs: u64,
     pub session_recheck_secs: u64,
+    pub max_queued_jobs: u32,
 }
 
 impl fmt::Debug for HubConfig {
@@ -76,6 +79,7 @@ impl fmt::Debug for HubConfig {
             .field("ws_ping_secs", &self.ws_ping_secs)
             .field("ws_idle_secs", &self.ws_idle_secs)
             .field("session_recheck_secs", &self.session_recheck_secs)
+            .field("max_queued_jobs", &self.max_queued_jobs)
             .finish()
     }
 }
@@ -179,6 +183,14 @@ impl HubConfig {
             DEFAULT_SESSION_RECHECK_SECS,
             "COMPUTE_SESSION_RECHECK_SECS",
         )?;
+        let max_queued_jobs = parse_u32(
+            non_empty("COMPUTE_MAX_QUEUED_JOBS"),
+            DEFAULT_MAX_QUEUED_JOBS,
+            "COMPUTE_MAX_QUEUED_JOBS",
+        )?;
+        if max_queued_jobs > MAX_QUEUED_JOBS_LIMIT {
+            return Err(ConfigError::InvalidInteger("COMPUTE_MAX_QUEUED_JOBS"));
+        }
 
         Ok(Self {
             database_url,
@@ -198,6 +210,7 @@ impl HubConfig {
             ws_ping_secs,
             ws_idle_secs,
             session_recheck_secs,
+            max_queued_jobs,
         })
     }
 
@@ -279,6 +292,7 @@ mod tests {
         assert_eq!(cfg.lease_ttl_secs, 30);
         assert_eq!(cfg.cas_max_bytes, 50 * 1024 * 1024 * 1024);
         assert_eq!(cfg.cas_ttl_secs, 7 * 24 * 3600);
+        assert_eq!(cfg.max_queued_jobs, 64);
 
         let dbg = format!("{cfg:?}");
         assert!(!dbg.contains("supersecret"));

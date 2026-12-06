@@ -2,11 +2,13 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
   DaemonStatusView,
+  JobPriority,
   JobStatusResponse,
   NodeBudget,
   NodeControlAction,
   NodeListResponse,
   NodePolicyFile,
+  QueueStatusResponse,
   RegisteredNode,
 } from "./types";
 import type { DecryptedLogsPage, McpConfigSnippet, PruneCacheResult } from "./types";
@@ -30,6 +32,10 @@ export interface ComputeBridge {
   getJobStatus: (jobId: string) => Promise<JobStatusResponse>;
   getJobLogs: (jobId: string, after?: number) => Promise<DecryptedLogsPage>;
   cancelJob: (jobId: string) => Promise<void>;
+  getQueueStatus: () => Promise<QueueStatusResponse>;
+  pauseQueue: () => Promise<QueueStatusResponse>;
+  resumeQueue: () => Promise<QueueStatusResponse>;
+  setJobPriority: (jobId: string, priority: JobPriority) => Promise<JobStatusResponse>;
   getMcpConfig: () => Promise<McpConfigSnippet>;
   onPolicyUpdated: (cb: (policy: NodePolicyFile) => void) => Promise<() => void>;
 }
@@ -71,6 +77,7 @@ function buildDemoDaemonStatus(): DaemonStatusView {
       max_sandbox: "container",
       allow_bridge_network: false,
       max_job_timeout_secs: 1800,
+      max_concurrent_leases: 4,
     },
     active_budget: {
       sharing_enabled: true,
@@ -89,6 +96,7 @@ function buildDemoDaemonStatus(): DaemonStatusView {
       free_memory_bytes: 8 * PREVIEW_GIB,
       free_vram_bytes: 0,
       free_storage_bytes: 17 * PREVIEW_GIB,
+      max_concurrent_leases: 2,
     },
     capabilities: {
       os: "macos",
@@ -180,6 +188,7 @@ function buildDemoFleetNodes(local: DaemonStatusView): RegisteredNode[] {
         free_memory_bytes: 48 * PREVIEW_GIB,
         free_vram_bytes: 20 * PREVIEW_GIB,
         free_storage_bytes: 80 * PREVIEW_GIB,
+        max_concurrent_leases: 4,
       },
     },
   ];
@@ -188,6 +197,116 @@ function buildDemoFleetNodes(local: DaemonStatusView): RegisteredNode[] {
 export function previewBridge(): ComputeBridge {
   let daemon = buildDemoDaemonStatus();
   let nodes = buildDemoFleetNodes(daemon);
+  let queuePaused = false;
+  let demoJobs: JobStatusResponse[] = [
+    {
+      job_id: "job_demo_01",
+      submitter_device_id: "0cbda9ba-0176-4a3f-9d12-111122223333",
+      state: "running",
+      kind: "fanout",
+      priority: "interactive",
+      retry_policy: "idempotent",
+      failure_policy: "fail_fast",
+      sealed_manifest: "",
+      wrapped_keys: [],
+      shards: [
+        {
+          shard_id: "crate-core",
+          shard_index: 0,
+          state: "running",
+          attempt: 1,
+          max_attempts: 2,
+          lease_id: 4,
+          assigned_device_id: "0cbda9ba-0176-4a3f-9d12-111122223333",
+        },
+        {
+          shard_id: "crate-hub",
+          shard_index: 1,
+          state: "queued",
+          attempt: 0,
+          max_attempts: 2,
+        },
+      ],
+      created_at: "2026-12-06T06:00:00.000Z",
+    },
+    {
+      job_id: "job_demo_02",
+      submitter_device_id: "0cbda9ba-0176-4a3f-9d12-111122223333",
+      state: "queued",
+      kind: "single",
+      priority: "batch",
+      retry_policy: "idempotent",
+      failure_policy: "fail_fast",
+      sealed_manifest: "",
+      wrapped_keys: [],
+      shards: [
+        {
+          shard_id: "build-release",
+          shard_index: 0,
+          state: "queued",
+          attempt: 0,
+          max_attempts: 2,
+        },
+      ],
+      created_at: "2026-12-06T06:01:00.000Z",
+    },
+    {
+      job_id: "job_demo_03",
+      submitter_device_id: "0cbda9ba-0176-4a3f-9d12-111122223333",
+      state: "queued",
+      kind: "single",
+      priority: "background",
+      retry_policy: "idempotent",
+      failure_policy: "fail_fast",
+      sealed_manifest: "",
+      wrapped_keys: [],
+      shards: [
+        {
+          shard_id: "nightly-bench",
+          shard_index: 0,
+          state: "queued",
+          attempt: 0,
+          max_attempts: 2,
+        },
+      ],
+      created_at: "2026-12-06T06:02:00.000Z",
+    },
+  ];
+
+  const computeQueueStatus = (): QueueStatusResponse => {
+    const activeNodes = nodes.filter(
+      (n) => n.status === "ready" && n.role !== "client" && n.budget.sharing_enabled,
+    );
+    const queuedJobs = demoJobs.filter(
+      (j) => j.state === "queued" || j.state === "waiting_for_node",
+    ).length;
+    const queuedShards = demoJobs
+      .flatMap((j) => j.shards)
+      .filter((s) => s.state === "queued" || s.state === "waiting_for_node").length;
+    const runningShards = demoJobs
+      .flatMap((j) => j.shards)
+      .filter(
+        (s) =>
+          s.state === "leased" ||
+          s.state === "staging" ||
+          s.state === "running" ||
+          s.state === "uploading",
+      ).length;
+    const totalSlots = activeNodes.reduce(
+      (acc, n) => acc + Math.max(1, n.budget.max_concurrent_leases),
+      0,
+    );
+    return {
+      paused: queuePaused,
+      max_queued_jobs: 64,
+      queued_jobs: queuedJobs,
+      queued_shards: queuedShards,
+      running_shards: runningShards,
+      active_nodes: activeNodes.length,
+      total_node_slots: totalSlots,
+      used_node_slots: runningShards,
+    };
+  };
 
   const toPolicy = (): NodePolicyFile => ({
     schema_version: 1,
@@ -254,17 +373,52 @@ export function previewBridge(): ComputeBridge {
     remoteUpdateBudget: async (deviceId, budget) => {
       nodes = nodes.map((n) => (n.device_id === deviceId ? { ...n, budget: { ...budget } } : n));
     },
-    listTrackedJobs: async () => [],
+    listTrackedJobs: async () => structuredClone(demoJobs),
     getJobStatus: async (jobId) => {
-      throw new Error(`Job ${jobId} not found in demo preview`);
+      const found = demoJobs.find((j) => j.job_id === jobId);
+      if (!found) {
+        throw new Error(`Job ${jobId} not found in demo preview`);
+      }
+      return structuredClone(found);
     },
     getJobLogs: async (jobId) => ({
       job_id: jobId,
-      entries: [],
+      entries:
+        jobId === "job_demo_01"
+          ? [
+              {
+                shard_id: "crate-core",
+                lease_id: 4,
+                seq: 1,
+                text: "running cargo test -p compute-core...\n33 passed; 0 failed\n",
+              },
+            ]
+          : [],
       next_cursor: null,
       has_more: false,
     }),
-    cancelJob: async () => undefined,
+    cancelJob: async (jobId) => {
+      demoJobs = demoJobs.map((j) =>
+        j.job_id === jobId ? { ...j, state: "cancelled" } : j,
+      );
+    },
+    getQueueStatus: async () => computeQueueStatus(),
+    pauseQueue: async () => {
+      queuePaused = true;
+      return computeQueueStatus();
+    },
+    resumeQueue: async () => {
+      queuePaused = false;
+      return computeQueueStatus();
+    },
+    setJobPriority: async (jobId, priority) => {
+      demoJobs = demoJobs.map((j) => (j.job_id === jobId ? { ...j, priority } : j));
+      const updated = demoJobs.find((j) => j.job_id === jobId);
+      if (!updated) {
+        throw new Error(`Job ${jobId} not found in demo preview`);
+      }
+      return structuredClone(updated);
+    },
     getMcpConfig: async () => standardMcpConfig(),
     onPolicyUpdated: async () => () => undefined,
   };
@@ -299,6 +453,7 @@ export function previewDaemonStatus(): DaemonStatusView {
       max_sandbox: "container",
       allow_bridge_network: false,
       max_job_timeout_secs: 1800,
+      max_concurrent_leases: 2,
     },
     active_budget: {
       sharing_enabled: false,
@@ -317,6 +472,7 @@ export function previewDaemonStatus(): DaemonStatusView {
       free_memory_bytes: 0,
       free_vram_bytes: 0,
       free_storage_bytes: 0,
+      max_concurrent_leases: 2,
     },
     capabilities: {
       os: "browser",
@@ -422,6 +578,29 @@ export const bridge: ComputeBridge = {
       : invoke<DecryptedLogsPage>("get_job_logs", { jobId, after }),
   cancelJob: (jobId) =>
     isDemoPreview() ? demoBridge().cancelJob(jobId) : invoke<void>("cancel_job", { jobId }),
+  getQueueStatus: async () =>
+    isTauriRuntime()
+      ? invoke<QueueStatusResponse>("get_queue_status")
+      : isDemoPreview()
+        ? demoBridge().getQueueStatus()
+        : {
+            paused: false,
+            max_queued_jobs: 64,
+            queued_jobs: 0,
+            queued_shards: 0,
+            running_shards: 0,
+            active_nodes: 0,
+            total_node_slots: 0,
+            used_node_slots: 0,
+          },
+  pauseQueue: () =>
+    isDemoPreview() ? demoBridge().pauseQueue() : invoke<QueueStatusResponse>("pause_queue"),
+  resumeQueue: () =>
+    isDemoPreview() ? demoBridge().resumeQueue() : invoke<QueueStatusResponse>("resume_queue"),
+  setJobPriority: (jobId, priority) =>
+    isDemoPreview()
+      ? demoBridge().setJobPriority(jobId, priority)
+      : invoke<JobStatusResponse>("set_job_priority", { jobId, priority }),
   getMcpConfig: async () =>
     isTauriRuntime() ? invoke<McpConfigSnippet>("get_mcp_config") : standardMcpConfig(),
   onPolicyUpdated: async (cb) => {

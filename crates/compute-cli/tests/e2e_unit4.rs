@@ -108,6 +108,7 @@ fn make_worker_policy(data_dir: &Path, cpu_cores: u32) -> NodePolicyFile {
         max_sandbox: SandboxKind::Container,
         allow_bridge_network: false,
         max_job_timeout_secs: 600,
+        ..NodeCeiling::default()
     };
     let budget = NodeBudget {
         sharing_enabled: true,
@@ -126,6 +127,7 @@ fn make_worker_policy(data_dir: &Path, cpu_cores: u32) -> NodePolicyFile {
         free_memory_bytes: ram,
         free_vram_bytes: 0,
         free_storage_bytes: 10 * GIB,
+        ..NodeBudget::default()
     };
     NodePolicyFile {
         schema_version: POLICY_SCHEMA_VERSION,
@@ -225,6 +227,7 @@ impl MultiNodeHarness {
             ws_ping_secs: 30,
             ws_idle_secs,
             session_recheck_secs: 30,
+            max_queued_jobs: 64,
         };
 
         let pool: PgPool = compute_hub::connect_pool(&config)

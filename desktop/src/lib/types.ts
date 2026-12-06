@@ -15,10 +15,12 @@ export type { NodeListResponse } from "../../../crates/compute-contracts/binding
 export type { NodePolicyFile } from "../../../crates/compute-contracts/bindings/NodePolicyFile";
 export type { NodeStatus } from "../../../crates/compute-contracts/bindings/NodeStatus";
 export type { PolitenessMode } from "../../../crates/compute-contracts/bindings/PolitenessMode";
+export type { QueueStatusResponse } from "../../../crates/compute-contracts/bindings/QueueStatusResponse";
 export type { RegisteredNode } from "../../../crates/compute-contracts/bindings/RegisteredNode";
 export type { SandboxKind } from "../../../crates/compute-contracts/bindings/SandboxKind";
 export type { ShardState } from "../../../crates/compute-contracts/bindings/ShardState";
 export type { ShardStatusView } from "../../../crates/compute-contracts/bindings/ShardStatusView";
+export type { UpdateJobPriorityRequest } from "../../../crates/compute-contracts/bindings/UpdateJobPriorityRequest";
 
 import type { CacheStatusView } from "../../../crates/compute-contracts/bindings/CacheStatusView";
 

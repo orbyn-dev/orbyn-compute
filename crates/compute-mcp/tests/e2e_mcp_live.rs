@@ -69,6 +69,7 @@ fn make_node_policy(data_dir: &Path) -> NodePolicyFile {
         max_sandbox: SandboxKind::Container,
         allow_bridge_network: false,
         max_job_timeout_secs: 600,
+        ..NodeCeiling::default()
     };
     let budget = NodeBudget {
         sharing_enabled: true,
@@ -87,6 +88,7 @@ fn make_node_policy(data_dir: &Path) -> NodePolicyFile {
         free_memory_bytes: 4 * GIB,
         free_vram_bytes: 0,
         free_storage_bytes: 10 * GIB,
+        ..NodeBudget::default()
     };
     NodePolicyFile {
         schema_version: POLICY_SCHEMA_VERSION,
@@ -218,6 +220,7 @@ async fn live_stdio_mcp_submits_executes_streams_logs_and_downloads_artifacts() 
         ws_ping_secs: 30,
         ws_idle_secs: 90,
         session_recheck_secs: 30,
+        max_queued_jobs: 64,
     };
     let pool: PgPool = compute_hub::connect_pool(&config)
         .await

@@ -129,6 +129,7 @@ fn make_policy(
         max_sandbox,
         allow_bridge_network: false,
         max_job_timeout_secs: 600,
+        ..NodeCeiling::default()
     };
     let budget = NodeBudget {
         sharing_enabled: sharing && role.can_share(),
@@ -147,6 +148,7 @@ fn make_policy(
         free_memory_bytes: 4 * GIB,
         free_vram_bytes: 0,
         free_storage_bytes: 10 * GIB,
+        ..NodeBudget::default()
     };
     NodePolicyFile {
         schema_version: POLICY_SCHEMA_VERSION,
@@ -193,6 +195,7 @@ impl HubFixture {
             ws_ping_secs: 30,
             ws_idle_secs: 90,
             session_recheck_secs: 30,
+            max_queued_jobs: 64,
         };
 
         let pool: PgPool = compute_hub::connect_pool(&config)

@@ -11,10 +11,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use compute_contracts::{
-    ApiError, CasMissingRequest, CasMissingResponse, JobListResponse, JobStatusResponse,
-    LogsPageResponse, NodeBudget, NodeControlAction, NodeListResponse, RegisterScopedWorkerRequest,
-    RemoteBudgetUpdateRequest, RemoteNodeControlRequest, ScopedWorkerCert, ScopedWorkerView,
-    SubmitJobRequest, SubmitJobResponse,
+    ApiError, CasMissingRequest, CasMissingResponse, JobListResponse, JobPriority,
+    JobStatusResponse, LogsPageResponse, NodeBudget, NodeControlAction, NodeListResponse,
+    QueueStatusResponse, RegisterScopedWorkerRequest, RemoteBudgetUpdateRequest,
+    RemoteNodeControlRequest, ScopedWorkerCert, ScopedWorkerView, SubmitJobRequest,
+    SubmitJobResponse, UpdateJobPriorityRequest,
 };
 use compute_crypto::{DeviceKeys, JobKey, sign_scoped_http_auth};
 use opaque_argon2::{Algorithm, Argon2, Params, Version};
@@ -910,7 +911,10 @@ impl HubHttpClient {
         device_id: &str,
         budget: NodeBudget,
     ) -> Result<(), NodeError> {
-        let payload = serde_json::to_vec(&RemoteBudgetUpdateRequest { budget })?;
+        let payload = serde_json::to_vec(&RemoteBudgetUpdateRequest {
+            budget,
+            max_concurrent_leases: None,
+        })?;
         let resp = self
             .client
             .put(format!("{}/v1/nodes/{device_id}/budget", self.base))
@@ -925,6 +929,30 @@ impl HubHttpClient {
             return Err(map_server_error(status, &body));
         }
         Ok(())
+    }
+
+    pub async fn get_queue_status(&self) -> Result<QueueStatusResponse, NodeError> {
+        self.get_json("/v1/queue").await
+    }
+
+    pub async fn pause_queue(&self) -> Result<QueueStatusResponse, NodeError> {
+        self.post_empty_json("/v1/queue/pause").await
+    }
+
+    pub async fn resume_queue(&self) -> Result<QueueStatusResponse, NodeError> {
+        self.post_empty_json("/v1/queue/resume").await
+    }
+
+    pub async fn set_job_priority(
+        &self,
+        job_id: &str,
+        priority: JobPriority,
+    ) -> Result<JobStatusResponse, NodeError> {
+        self.post_json(
+            &format!("/v1/jobs/{job_id}/priority"),
+            &UpdateJobPriorityRequest { priority },
+        )
+        .await
     }
 
     pub async fn register_scoped_worker(
@@ -964,6 +992,24 @@ impl HubHttpClient {
         let resp = self
             .client
             .get(format!("{}{path}", self.base))
+            .bearer_auth(self.bearer_token.as_str())
+            .send()
+            .await
+            .map_err(|e| NodeError::Transport(e.to_string()))?;
+        let (status, body) = read_bounded_response(resp).await?;
+        if !(200..300).contains(&status) {
+            return Err(map_server_error(status, &body));
+        }
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    async fn post_empty_json<R: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+    ) -> Result<R, NodeError> {
+        let resp = self
+            .client
+            .post(format!("{}{path}", self.base))
             .bearer_auth(self.bearer_token.as_str())
             .send()
             .await

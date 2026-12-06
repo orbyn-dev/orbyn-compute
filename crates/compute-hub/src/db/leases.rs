@@ -8,7 +8,7 @@ use compute_contracts::{
     ActiveLeaseRef, CasDigest, JobSpec, LeaseGrant, RetryPolicy, ShardConstraints,
     ShardFailureKind, ShardOutputRef, ShardSpec, ShardState, WrappedKeyEnvelope,
 };
-use compute_core::scheduler::{node_can_ever_match, select_node};
+use compute_core::scheduler::node_can_ever_match;
 use sqlx::{PgPool, Postgres, Transaction};
 
 use super::{
@@ -31,6 +31,7 @@ pub struct ReadyShardCandidate {
 /// Active resource usage currently held by leased shards on a device.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ResourceReservation {
+    pub active_leases: u32,
     pub cpu_cores: u32,
     pub memory_bytes: u64,
     pub vram_bytes: u64,
@@ -81,8 +82,9 @@ struct ReadyRow {
     has_parents: bool,
 }
 
-/// Loads up to `limit` queued shards whose dependencies are satisfied, ordered by strict
-/// priority (`interactive > batch > background`) and LPT (`estimated_ms DESC`).
+/// Loads up to `limit` queued shards whose dependencies are satisfied and whose account queue
+/// is not paused, ordered by priority (`interactive > batch > background`), FIFO job `created_at`,
+/// and LPT (`estimated_ms DESC`).
 pub async fn load_ready_candidates(
     pool: &PgPool,
     limit: i64,
@@ -100,13 +102,13 @@ pub async fn load_ready_candidates(
                 ) AS has_parents
          FROM shards s
          JOIN jobs j ON j.id = s.job_id
-         WHERE s.state = 'queued' AND s.deps_remaining_count = 0
+         LEFT JOIN account_queue_state qs ON qs.account_id = j.account_id
+         WHERE s.state = 'queued'
+           AND s.deps_remaining_count = 0
+           AND NOT COALESCE(qs.paused, FALSE)
          ORDER BY
-             CASE j.priority
-                 WHEN 'interactive' THEN 3
-                 WHEN 'batch' THEN 2
-                 ELSE 1
-             END DESC,
+             j.priority_rank DESC,
+             j.created_at ASC,
              s.estimated_ms DESC,
              s.shard_index ASC,
              s.shard_id ASC
@@ -191,6 +193,22 @@ pub async fn grant_lease_for_ready_shard(
         return Ok(None);
     };
     if parse_shard_state(&state_raw)? != ShardState::Queued || deps != 0 {
+        return Ok(None);
+    }
+
+    let queue_paused: bool = sqlx::query_scalar(
+        "SELECT COALESCE(
+            (SELECT qs.paused
+             FROM jobs j
+             LEFT JOIN account_queue_state qs ON qs.account_id = j.account_id
+             WHERE j.id = $1),
+            FALSE
+         )",
+    )
+    .bind(job_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if queue_paused {
         return Ok(None);
     }
 
@@ -774,7 +792,6 @@ pub async fn activate_waiting_shards(
                 && n.budget.sharing_enabled
                 && !n.capabilities.disk_pressure
                 && node_can_ever_match(&job_stub, &shard_stub, n)
-                && select_node(&job_stub, &shard_stub, std::slice::from_ref(n)).is_some()
         });
 
         if ready_match {
@@ -1091,6 +1108,7 @@ pub async fn load_active_shard_reservations(
         let c: ShardConstraints = serde_json::from_value(constraints_json)
             .map_err(|e| HubError::Internal(format!("invalid constraints_json: {e}")))?;
         let entry = usage.entry(device_id).or_default();
+        entry.active_leases = entry.active_leases.saturating_add(1);
         entry.cpu_cores = entry.cpu_cores.saturating_add(c.min_cpu_cores);
         entry.memory_bytes = entry.memory_bytes.saturating_add(c.min_ram_bytes);
         entry.vram_bytes = entry.vram_bytes.saturating_add(c.min_vram_bytes);

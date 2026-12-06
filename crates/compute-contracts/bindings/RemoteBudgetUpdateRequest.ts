@@ -4,4 +4,4 @@ import type { NodeBudget } from "./NodeBudget";
 /**
  * `PUT /v1/nodes/{id}/budget` request (clamped on the target node against its local hard ceiling).
  */
-export type RemoteBudgetUpdateRequest = { budget: NodeBudget, };
+export type RemoteBudgetUpdateRequest = { budget: NodeBudget, max_concurrent_leases?: number, };

@@ -1043,6 +1043,44 @@ input[type="range"].range {
   gap: var(--sp-8);
 }
 
+.job-item-top .mono {
+  min-width: 0;
+}
+
+.job-item-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-4);
+  flex: none;
+}
+
+.queue-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-12);
+  padding: var(--sp-8) var(--sp-28);
+  border-top: var(--bw) solid var(--line);
+  background: var(--raise);
+  flex: none;
+}
+
+.queue-bar-stats {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-10);
+  flex-wrap: wrap;
+}
+
+select.field.priority-select {
+  box-sizing: border-box;
+  height: var(--sp-30);
+  line-height: 1;
+  border-radius: var(--r-9);
+  padding: 0 var(--sp-10);
+  font-size: var(--fs-12);
+}
+
 /* Terminal / Code block */
 .term {
   font-family: var(--mono);

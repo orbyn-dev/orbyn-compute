@@ -1,7 +1,7 @@
 //! HTTP/API error mapping for `compute-hub`.
 
 use axum::Json;
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use compute_contracts::ApiError;
 use compute_core::scheduler::AdmissionError;
@@ -34,6 +34,12 @@ pub enum HubError {
     InvalidDigest,
     #[error("admission error: {0}")]
     Admission(#[from] AdmissionError),
+    #[error("queue full: {queued}/{max} queued jobs; retry after active work drains")]
+    QueueFull {
+        queued: u32,
+        max: u32,
+        retry_after_secs: u64,
+    },
     #[error("database error")]
     Database(#[from] sqlx::Error),
     #[error("io error")]
@@ -112,6 +118,25 @@ impl IntoResponse for HubError {
                     | AdmissionError::NoCapableNode { .. } => StatusCode::BAD_REQUEST,
                 };
                 api_error(status, err.to_api_error())
+            }
+            Self::QueueFull {
+                queued,
+                max,
+                retry_after_secs,
+            } => {
+                let mut resp = api_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    ApiError::new(
+                        "queue_full",
+                        format!(
+                            "queue full: {queued}/{max} queued jobs; retry after active work drains"
+                        ),
+                    ),
+                );
+                if let Ok(val) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+                    resp.headers_mut().insert(header::RETRY_AFTER, val);
+                }
+                resp
             }
             Self::Database(err) => {
                 tracing::error!(error = %err, "hub database error");

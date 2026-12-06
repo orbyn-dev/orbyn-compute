@@ -1205,6 +1205,33 @@ impl WorkerRuntime {
                     });
                     return Ok(());
                 }
+                let max_leases = snap
+                    .active_budget
+                    .max_concurrent_leases
+                    .min(snap.ceiling.max_concurrent_leases)
+                    .clamp(1, compute_contracts::MAX_CONCURRENT_LEASES_LIMIT);
+                let active_count = self
+                    .active_leases
+                    .lock()
+                    .map(|g| g.len())
+                    .unwrap_or(usize::MAX);
+                if active_count >= usize::try_from(max_leases).unwrap_or(usize::MAX) {
+                    if let Ok(hb) = self.build_heartbeat_message().await {
+                        self.outgoing.push(hb);
+                    }
+                    self.trigger_heartbeat();
+                    self.outgoing.push(NodeClientMessage::ShardFailed {
+                        job_id: lease.job_id,
+                        shard_id: lease.shard_id,
+                        lease_id: lease.lease_id,
+                        failure_kind: ShardFailureKind::NodePaused,
+                        exit_code: None,
+                        message: Some(format!(
+                            "node concurrency cap reached ({active_count}/{max_leases} active leases)"
+                        )),
+                    });
+                    return Ok(());
+                }
 
                 self.spawn_lease_task(
                     *lease,
@@ -4564,5 +4591,109 @@ mod tests {
 
         let verified = verified_scoped_recipients(&devices, &views, now);
         assert_eq!(verified, vec![("w-ok".into(), worker_ok.public())]);
+    }
+
+    #[tokio::test]
+    async fn lease_assign_rejects_when_active_leases_hit_concurrency_cap() {
+        let dir = std::env::temp_dir().join(format!("orbyn-worker-cap-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let policy_path = dir.join("node-policy.toml");
+        let mut policy = crate::policy::default_policy(dir.to_string_lossy());
+        policy.role = DeviceRole::Node;
+        policy.ceiling = NodeCeiling {
+            max_concurrent_leases: 1,
+            ..NodeCeiling::default()
+        };
+        policy.sharing_enabled = true;
+        policy.active_budget = NodeBudget {
+            sharing_enabled: true,
+            max_concurrent_leases: 1,
+            ..NodeBudget::default()
+        };
+        let policy_mgr = PolicyManager::from_policy(policy_path, policy).expect("policy");
+        let cache = CasStore::open(&dir).expect("cache");
+        let cas = Arc::new(MemoryCas::default());
+        let runner = Arc::new(FakeRunner::new(FakeRunPlan::default()));
+        let worker_keys = DeviceKeys::generate().expect("worker");
+        let identity = test_identity(&worker_keys, "http://127.0.0.1:18080");
+        let runtime = WorkerRuntime::new(
+            identity,
+            policy_mgr,
+            cache,
+            cas,
+            Arc::new(StaticPeerResolver::default()),
+            runner,
+            WorkerConfig::default(),
+            dir.join("work"),
+        );
+
+        let (deadline_tx, _) = watch::channel(now_unix_ms() + 30_000);
+        let (cancel_tx, _) = watch::channel(false);
+        runtime.active_leases.lock().expect("lock").insert(
+            ("s1".into(), 101),
+            RunningLeaseHandle {
+                lease_ref: ActiveLeaseRef {
+                    job_id: "j1".into(),
+                    shard_id: "s1".into(),
+                    lease_id: 101,
+                },
+                cpu_cores: 1,
+                memory_bytes: 0,
+                vram_bytes: 0,
+                storage_bytes: 0,
+                deadline_tx,
+                cancel_tx,
+                preempt_cancelled: Arc::new(AtomicBool::new(false)),
+            },
+        );
+
+        runtime
+            .handle_server_message(NodeServerMessage::LeaseAssign {
+                lease: Box::new(LeaseGrant {
+                    lease_id: 102,
+                    job_id: "j2".into(),
+                    shard_id: "s2".into(),
+                    device_id: "dev-cap".into(),
+                    ..LeaseGrant::default()
+                }),
+                job: Box::new(JobSpec::default()),
+                shard: Box::new(ShardSpec::default()),
+                wrapped_key: Box::new(WrappedKeyEnvelope::default()),
+                sealed_manifest_b64: String::new(),
+                parent_outputs: Vec::new(),
+            })
+            .await
+            .expect("handle lease");
+
+        let mut saw_heartbeat = false;
+        let mut saw_shard_failed = false;
+        while let Some(msg) = runtime.outgoing.pop_front() {
+            match msg {
+                NodeClientMessage::Heartbeat { active_leases, .. } => {
+                    assert_eq!(active_leases.len(), 1);
+                    saw_heartbeat = true;
+                }
+                NodeClientMessage::ShardFailed {
+                    failure_kind: ShardFailureKind::NodePaused,
+                    lease_id: 102,
+                    message,
+                    ..
+                } => {
+                    assert!(
+                        message.as_deref().unwrap_or("").contains("concurrency cap"),
+                        "{message:?}"
+                    );
+                    saw_shard_failed = true;
+                }
+                other => panic!("unexpected outgoing message: {other:?}"),
+            }
+        }
+        assert!(
+            saw_heartbeat,
+            "expected fresh Heartbeat before/with rejection"
+        );
+        assert!(saw_shard_failed, "expected NodePaused ShardFailed");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -260,6 +260,11 @@ fn node_is_eligible_now(job: &JobSpec, shard: &ShardSpec, node: &RegisteredNode)
     if !node_is_currently_available(node) || !node_can_ever_match(job, shard, node) {
         return false;
     }
+    let active_leases = node.capabilities.active_lease_count.unwrap_or(0);
+    let max_leases = node.budget.max_concurrent_leases.max(1);
+    if active_leases >= max_leases {
+        return false;
+    }
     let c = &shard.constraints;
     node.budget.free_cpu_cores >= c.min_cpu_cores
         && node.budget.free_memory_bytes >= c.min_ram_bytes
@@ -364,6 +369,30 @@ pub fn order_prioritized_shards(
     ordered
 }
 
+/// Queue scheduling key combining job priority, submission timestamp, and shard metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueuedShardOrderKey {
+    pub priority: JobPriority,
+    pub created_at_unix_ms: i64,
+    pub shard: ShardSpec,
+}
+
+/// Orders queued shards across jobs by priority (`Interactive` > `Batch` > `Background`),
+/// FIFO (`created_at_unix_ms ASC`) within each priority tier, and LPT (`estimated_ms DESC`)
+/// within the same job timestamp.
+pub fn order_queued_shards(items: &[QueuedShardOrderKey]) -> Vec<QueuedShardOrderKey> {
+    let mut ordered = items.to_vec();
+    ordered.sort_by(|a, b| {
+        b.priority
+            .cmp(&a.priority)
+            .then_with(|| a.created_at_unix_ms.cmp(&b.created_at_unix_ms))
+            .then_with(|| b.shard.estimated_ms.cmp(&a.shard.estimated_ms))
+            .then_with(|| a.shard.shard_index.cmp(&b.shard.shard_index))
+            .then_with(|| a.shard.shard_id.cmp(&b.shard.shard_id))
+    });
+    ordered
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -412,6 +441,7 @@ mod tests {
                 free_memory_bytes: 32 * GIB,
                 free_vram_bytes: 0,
                 free_storage_bytes: 100 * GIB,
+                ..NodeBudget::default()
             },
         }
     }
@@ -708,5 +738,92 @@ mod tests {
 
         let sm = crate::state::JobStateMachine::new(job, decision.shard_states).expect("sm");
         assert_eq!(sm.job_state(), decision.job_state);
+    }
+
+    #[test]
+    fn select_node_respects_max_concurrent_leases_cap() {
+        let mut busy = ready_node("n-busy", PolitenessMode::Dedicated);
+        busy.budget.max_concurrent_leases = 2;
+        busy.capabilities.active_lease_count = Some(2);
+        busy.capabilities.warm_cas_digests = vec!["digest-hot".into()];
+
+        let mut spare = ready_node("n-spare", PolitenessMode::Shared);
+        spare.budget.max_concurrent_leases = 2;
+        spare.capabilities.active_lease_count = Some(1);
+
+        let mut job = base_job(vec!["n-busy", "n-spare"]);
+        job.manifest_digest = Some(CasDigest {
+            blake3_hex: "digest-hot".into(),
+            size_bytes: 10,
+        });
+
+        let picked = select_node(&job, &job.shards[0], &[busy.clone(), spare]).expect("spare");
+        assert_eq!(picked.device_id, "n-spare");
+
+        assert!(select_node(&job, &job.shards[0], &[busy]).is_none());
+    }
+
+    #[test]
+    fn order_queued_shards_enforces_priority_then_fifo_then_lpt() {
+        let items = vec![
+            QueuedShardOrderKey {
+                priority: JobPriority::Batch,
+                created_at_unix_ms: 200,
+                shard: ShardSpec {
+                    shard_id: "batch-newer".into(),
+                    estimated_ms: 5_000,
+                    ..ShardSpec::default()
+                },
+            },
+            QueuedShardOrderKey {
+                priority: JobPriority::Batch,
+                created_at_unix_ms: 100,
+                shard: ShardSpec {
+                    shard_id: "batch-older-short".into(),
+                    estimated_ms: 50,
+                    ..ShardSpec::default()
+                },
+            },
+            QueuedShardOrderKey {
+                priority: JobPriority::Batch,
+                created_at_unix_ms: 100,
+                shard: ShardSpec {
+                    shard_id: "batch-older-long".into(),
+                    estimated_ms: 900,
+                    ..ShardSpec::default()
+                },
+            },
+            QueuedShardOrderKey {
+                priority: JobPriority::Interactive,
+                created_at_unix_ms: 300,
+                shard: ShardSpec {
+                    shard_id: "urgent-latest".into(),
+                    estimated_ms: 10,
+                    ..ShardSpec::default()
+                },
+            },
+            QueuedShardOrderKey {
+                priority: JobPriority::Background,
+                created_at_unix_ms: 50,
+                shard: ShardSpec {
+                    shard_id: "bg-oldest".into(),
+                    estimated_ms: 99_000,
+                    ..ShardSpec::default()
+                },
+            },
+        ];
+
+        let ordered = order_queued_shards(&items);
+        let ids: Vec<&str> = ordered.iter().map(|i| i.shard.shard_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "urgent-latest",
+                "batch-older-long",
+                "batch-older-short",
+                "batch-newer",
+                "bg-oldest",
+            ]
+        );
     }
 }

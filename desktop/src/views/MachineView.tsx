@@ -76,6 +76,10 @@ function clampDraftToCeiling(budget: NodeBudget, daemon: DaemonStatusView): Node
     free_cpu_cores: Math.min(budget.free_cpu_cores, nextMaxCpu),
     free_memory_bytes: Math.min(budget.free_memory_bytes, nextMaxMem),
     free_storage_bytes: Math.min(budget.free_storage_bytes, nextMaxStorage),
+    max_concurrent_leases: Math.min(
+      Math.max(1, budget.max_concurrent_leases || 1),
+      Math.min(64, Math.max(1, ceiling.max_concurrent_leases || 1)),
+    ),
     sandbox,
     gpu_enabled: ceiling.gpu_enabled && budget.gpu_enabled,
     allow_bridge_network: ceiling.allow_bridge_network && budget.allow_bridge_network,
@@ -153,6 +157,8 @@ export function MachineView({
     ceilingStorageGib,
     Math.max(1, Math.round(draft.max_storage_bytes / GIB)),
   );
+  const ceilingLeasesMax = Math.min(64, Math.max(1, ceiling.max_concurrent_leases || 1));
+  const draftLeases = Math.min(ceilingLeasesMax, Math.max(1, draft.max_concurrent_leases || 1));
 
   const cachePct =
     daemon.cache.max_storage_bytes > 0
@@ -688,6 +694,39 @@ export function MachineView({
               />
               <span className="mono slider-val">
                 {draftStorageGib} / {ceilingStorageGib} GiB
+              </span>
+            </div>
+          </div>
+
+          <div className="srow">
+            <div className="lab2">
+              <b>Max Concurrent Leases</b>
+              <small>
+                Up to {ceilingLeasesMax} concurrent {ceilingLeasesMax === 1 ? "lease" : "leases"}{" "}
+                allowed by local ceiling.
+              </small>
+            </div>
+            <div className="ctrl" style={{ width: "260px" }}>
+              <input
+                aria-label="Max concurrent leases"
+                className="range"
+                type="range"
+                min={1}
+                max={ceilingLeasesMax}
+                value={draftLeases}
+                disabled={!canEditBudget || busy}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    max_concurrent_leases: Math.min(
+                      ceilingLeasesMax,
+                      Math.max(1, Number(e.target.value)),
+                    ),
+                  })
+                }
+              />
+              <span className="mono slider-val">
+                {draftLeases} / {ceilingLeasesMax}
               </span>
             </div>
           </div>

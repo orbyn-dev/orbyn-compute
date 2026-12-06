@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use compute_contracts::{
-    DeviceRole, NodeBudget, NodeCeiling, NodePolicyFile, POLICY_SCHEMA_VERSION,
+    DeviceRole, MAX_CONCURRENT_LEASES_LIMIT, NodeBudget, NodeCeiling, NodePolicyFile,
+    POLICY_SCHEMA_VERSION,
 };
 use compute_core::policy::clamp_budget;
 use tokio::sync::RwLock;
@@ -86,6 +87,10 @@ pub fn load_policy(path: &Path) -> Result<NodePolicyFile, NodeError> {
         ));
     }
 
+    policy.ceiling.max_concurrent_leases = policy
+        .ceiling
+        .max_concurrent_leases
+        .clamp(1, MAX_CONCURRENT_LEASES_LIMIT);
     let mut requested = policy.active_budget.clone();
     requested.sharing_enabled = policy.role.can_share() && policy.sharing_enabled;
     let clamped = clamp_budget(policy.role, &policy.ceiling, &requested)?;
@@ -109,6 +114,10 @@ pub fn save_policy(path: &Path, policy: &NodePolicyFile) -> Result<NodePolicyFil
         return Err(NodeError::UnsupportedPolicyVersion(policy.schema_version));
     }
     let mut sanitized = policy.clone();
+    sanitized.ceiling.max_concurrent_leases = sanitized
+        .ceiling
+        .max_concurrent_leases
+        .clamp(1, MAX_CONCURRENT_LEASES_LIMIT);
     if let Some(name) = sanitized.node_name.take() {
         sanitized.node_name = Some(validate_node_name(&name)?);
     }
@@ -219,10 +228,13 @@ impl PolicyManager {
     pub async fn update_local_ceiling(
         &self,
         role: DeviceRole,
-        ceiling: NodeCeiling,
+        mut ceiling: NodeCeiling,
         sharing_enabled: Option<bool>,
         data_dir: Option<String>,
     ) -> Result<NodePolicyFile, NodeError> {
+        ceiling.max_concurrent_leases = ceiling
+            .max_concurrent_leases
+            .clamp(1, MAX_CONCURRENT_LEASES_LIMIT);
         let mut guard = self.state.write().await;
         let mut next = guard.clone();
         next.role = role;
@@ -317,6 +329,18 @@ mod tests {
         );
         assert_eq!(effective_node_name(Some("   "), Some("id-name")), "id-name");
         assert!(!effective_node_name(None, None).is_empty());
+
+        // Older TOML files missing `max_concurrent_leases` default to 2 and persist cleanly.
+        let legacy_toml = std::fs::read_to_string(&path)
+            .expect("read")
+            .lines()
+            .filter(|line| !line.contains("max_concurrent_leases"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, legacy_toml).expect("write legacy");
+        let legacy_loaded = load_policy(&path).expect("load legacy");
+        assert_eq!(legacy_loaded.ceiling.max_concurrent_leases, 2);
+        assert_eq!(legacy_loaded.active_budget.max_concurrent_leases, 2);
 
         if let Some(dir) = path.parent() {
             let _ = std::fs::remove_dir_all(dir);

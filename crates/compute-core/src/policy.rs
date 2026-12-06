@@ -1,7 +1,8 @@
 //! Local-only `DeviceRole` enforcement and budget clamping against [`NodeCeiling`].
 
 use compute_contracts::{
-    DeviceRole, NodeBudget, NodeCeiling, POLICY_SCHEMA_VERSION, PolitenessMode, SandboxKind,
+    DeviceRole, MAX_CONCURRENT_LEASES_LIMIT, NodeBudget, NodeCeiling, POLICY_SCHEMA_VERSION,
+    PolitenessMode, SandboxKind,
 };
 use thiserror::Error;
 
@@ -86,6 +87,10 @@ pub fn clamp_budget(
     let max_job_timeout_secs = requested
         .max_job_timeout_secs
         .min(ceiling.max_job_timeout_secs);
+    let ceiling_leases = ceiling
+        .max_concurrent_leases
+        .clamp(1, MAX_CONCURRENT_LEASES_LIMIT);
+    let max_concurrent_leases = requested.max_concurrent_leases.clamp(1, ceiling_leases);
 
     let free_cpu_cores = requested.free_cpu_cores.min(max_cpu_cores);
     let free_memory_bytes = requested.free_memory_bytes.min(max_memory_bytes);
@@ -113,6 +118,7 @@ pub fn clamp_budget(
         free_memory_bytes,
         free_vram_bytes,
         free_storage_bytes,
+        max_concurrent_leases,
     })
 }
 
@@ -190,6 +196,14 @@ pub fn validate_budget(
             field: "max_job_timeout_secs",
         });
     }
+    let ceiling_leases = ceiling
+        .max_concurrent_leases
+        .clamp(1, MAX_CONCURRENT_LEASES_LIMIT);
+    if budget.max_concurrent_leases == 0 || budget.max_concurrent_leases > ceiling_leases {
+        return Err(PolicyError::ExceedsCeiling {
+            field: "max_concurrent_leases",
+        });
+    }
     if !budget.gpu_enabled && budget.max_vram_bytes > 0 {
         return Err(PolicyError::ExceedsCeiling {
             field: "max_vram_bytes",
@@ -244,6 +258,7 @@ mod tests {
             max_sandbox: SandboxKind::Container,
             allow_bridge_network: false,
             max_job_timeout_secs: 1800,
+            max_concurrent_leases: 4,
         }
     }
 
@@ -293,6 +308,7 @@ mod tests {
             free_memory_bytes: 128 * GIB,
             free_vram_bytes: 24 * GIB,
             free_storage_bytes: 500 * GIB,
+            max_concurrent_leases: 32,
         };
 
         let clamped = clamp_budget(DeviceRole::Both, &ceiling, &req).expect("clamp");
@@ -308,6 +324,7 @@ mod tests {
         assert_eq!(clamped.sandbox, SandboxKind::Container);
         assert!(!clamped.allow_bridge_network);
         assert_eq!(clamped.max_job_timeout_secs, 1800);
+        assert_eq!(clamped.max_concurrent_leases, 4);
         assert_eq!(clamped.free_cpu_cores, 8);
         assert_eq!(clamped.free_memory_bytes, 16 * GIB);
         assert_eq!(clamped.free_vram_bytes, 0);
@@ -459,6 +476,7 @@ mod tests {
                                     free_memory_bytes: 128 * GIB,
                                     free_vram_bytes: 24 * GIB,
                                     free_storage_bytes: 200 * GIB,
+                                    max_concurrent_leases: 16,
                                 };
 
                                 let res = clamp_budget(role, &ceiling, &req);
@@ -478,5 +496,30 @@ mod tests {
                 }
             }
         }
+        let sm_test = || {
+            let mut c = sample_ceiling();
+            c.max_concurrent_leases = 3;
+            let clamped = clamp_budget(
+                DeviceRole::Node,
+                &c,
+                &NodeBudget {
+                    sharing_enabled: true,
+                    max_concurrent_leases: 0,
+                    ..NodeBudget::default()
+                },
+            )
+            .expect("clamp zero");
+            assert_eq!(clamped.max_concurrent_leases, 1);
+
+            let mut too_high = clamped.clone();
+            too_high.max_concurrent_leases = 4;
+            assert_eq!(
+                validate_budget(DeviceRole::Node, &c, &too_high),
+                Err(PolicyError::ExceedsCeiling {
+                    field: "max_concurrent_leases"
+                })
+            );
+        };
+        sm_test();
     }
 }

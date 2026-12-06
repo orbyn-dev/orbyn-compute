@@ -68,6 +68,8 @@ pub enum Commands {
     Artifacts(ArtifactsArgs),
     /// Cancel a running or queued job.
     Cancel { job_id: String },
+    /// Inspect or control the account job queue and job priority.
+    Queue(QueueArgs),
     /// Run or migrate the self-hosted Compute Hub coordinator.
     Hub(HubArgs),
     /// Issue, list, or revoke scoped compute-only worker certificates.
@@ -100,6 +102,28 @@ pub enum WorkerSubcommand {
     List,
     /// Revoke a scoped worker certificate and disconnect its live session.
     Revoke { worker_device_id: String },
+}
+
+#[derive(Args, Debug)]
+pub struct QueueArgs {
+    #[command(subcommand)]
+    pub action: QueueSubcommand,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum QueueSubcommand {
+    /// Show queue pause state, queued counts, and active worker slots.
+    Status,
+    /// Pause dispatching new queued jobs across this account.
+    Pause,
+    /// Resume dispatching queued jobs across this account.
+    Resume,
+    /// Update the priority of a queued or running job.
+    Priority {
+        job_id: String,
+        #[arg(value_enum)]
+        priority: CliJobPriority,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -277,7 +301,9 @@ impl From<CliRetryPolicy> for RetryPolicy {
 #[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
 pub enum CliJobPriority {
     Background,
+    #[value(alias = "normal")]
     Batch,
+    #[value(alias = "urgent")]
     Interactive,
 }
 
@@ -343,6 +369,9 @@ pub struct LimitsSetArgs {
     pub sandbox: Option<CliSandbox>,
     #[arg(long, value_enum)]
     pub mode: Option<CliPoliteness>,
+    /// Maximum concurrent shard leases allowed on this node (`1..=64`).
+    #[arg(long)]
+    pub max_concurrent: Option<u32>,
 }
 
 #[derive(Args, Debug)]
@@ -1107,6 +1136,87 @@ mod tests {
             Commands::Node(NodeArgs {
                 action: NodeSubcommand::Rename { name },
             }) => assert_eq!(name, "studio-m4"),
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_unit7_queue_priority_and_max_concurrent_flags() {
+        let q_status =
+            Cli::try_parse_from(["orbyn-compute", "queue", "status"]).expect("parse queue status");
+        assert!(matches!(
+            q_status.command,
+            Commands::Queue(QueueArgs {
+                action: QueueSubcommand::Status
+            })
+        ));
+
+        let q_pause =
+            Cli::try_parse_from(["orbyn-compute", "queue", "pause"]).expect("parse queue pause");
+        assert!(matches!(
+            q_pause.command,
+            Commands::Queue(QueueArgs {
+                action: QueueSubcommand::Pause
+            })
+        ));
+
+        let q_resume =
+            Cli::try_parse_from(["orbyn-compute", "queue", "resume"]).expect("parse queue resume");
+        assert!(matches!(
+            q_resume.command,
+            Commands::Queue(QueueArgs {
+                action: QueueSubcommand::Resume
+            })
+        ));
+
+        let q_prio =
+            Cli::try_parse_from(["orbyn-compute", "queue", "priority", "job_123", "urgent"])
+                .expect("parse queue priority urgent");
+        match q_prio.command {
+            Commands::Queue(QueueArgs {
+                action: QueueSubcommand::Priority { job_id, priority },
+            }) => {
+                assert_eq!(job_id, "job_123");
+                assert_eq!(priority, CliJobPriority::Interactive);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let run_normal = Cli::try_parse_from([
+            "orbyn-compute",
+            "run",
+            "--priority",
+            "normal",
+            "--",
+            "echo",
+            "ok",
+        ])
+        .expect("parse run --priority normal");
+        match run_normal.command {
+            Commands::Run(r) => assert_eq!(r.priority, CliJobPriority::Batch),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let limits = Cli::try_parse_from([
+            "orbyn-compute",
+            "node",
+            "limits",
+            "set",
+            "--ceiling",
+            "--max-concurrent",
+            "4",
+        ])
+        .expect("parse limits set --max-concurrent");
+        match limits.command {
+            Commands::Node(NodeArgs {
+                action:
+                    NodeSubcommand::Limits(LimitsArgs {
+                        action: LimitsSubcommand::Set(set),
+                    }),
+            }) => {
+                assert!(set.ceiling);
+                assert_eq!(set.max_concurrent, Some(4));
+            }
             other => panic!("unexpected: {other:?}"),
         }
     }

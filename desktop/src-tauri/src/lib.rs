@@ -125,6 +125,19 @@ struct ShellSessionRegistry {
 }
 
 impl ShellSessionRegistry {
+    fn ensure_capacity(&self) -> Result<(), String> {
+        let guard = self
+            .sessions
+            .lock()
+            .map_err(|_| "shell session registry poisoned".to_string())?;
+        if guard.len() >= MAX_UI_SHELL_SESSIONS {
+            return Err(format!(
+                "maximum open shell tabs reached ({MAX_UI_SHELL_SESSIONS})"
+            ));
+        }
+        Ok(())
+    }
+
     fn insert(&self, session: RemoteShellSession) -> Result<(), String> {
         let mut guard = self
             .sessions
@@ -782,6 +795,7 @@ async fn open_shell_session(
     image: Option<String>,
 ) -> Result<ShellSessionInfo, String> {
     let (device_id, clean_image) = validate_shell_open_inputs(&device_id, image.as_deref())?;
+    state.ensure_capacity()?;
     let cfg = default_config_dir();
     let identity = tokio::task::spawn_blocking(move || load_identity_required(&cfg))
         .await
@@ -2155,5 +2169,8 @@ mod tests {
 
         let (_dev2, empty_img) = validate_shell_open_inputs("dev-1", Some("   ")).expect("empty");
         assert_eq!(empty_img, None);
+
+        let registry = ShellSessionRegistry::default();
+        assert!(registry.ensure_capacity().is_ok());
     }
 }

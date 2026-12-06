@@ -5,43 +5,46 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use chrono::{Timelike as _, Utc};
 use compute_contracts::{
     ClientShellMessage, HubShellMessage, NodeClientMessage, NodePolicyFile, SandboxKind,
 };
-use compute_crypto::{ShellCipher, ShellEphemeralKeypair, ShellRole};
+use compute_core::policy::is_within_quiet_hours;
+use compute_crypto::{
+    ShellCipher, ShellEphemeralKeypair, ShellRole, sign_shell_open, sign_shell_ready,
+    verify_shell_open, verify_shell_ready,
+};
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
-use crate::client::{StoredDeviceIdentity, validate_ws_url};
+use crate::client::{HttpEngineClient, StoredDeviceIdentity, validate_ws_url};
 use crate::client_ops::validate_scope_id;
 use crate::error::NodeError;
 use crate::runner::{DEFAULT_CONTAINER_IMAGE, validate_container_image};
-use crate::worker::OutgoingQueue;
+use crate::worker::{EnginePeerResolver, OutgoingQueue, PeerKeyResolver};
 
 /// Hard cap on simultaneous remote shell sessions per worker node.
 pub const MAX_CONCURRENT_SHELLS: usize = 2;
 /// Auto-close idle remote shell sessions after 15 minutes of inactivity.
 pub const SHELL_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// Maximum allowed clock skew for signed client `ShellOpen` handshake requests.
+pub const SHELL_OPEN_MAX_SKEW_SECS: i64 = 300;
 /// Maximum plaintext bytes per encrypted shell frame (`16 KiB` fits well below `64 KiB` WS cap).
 pub const SHELL_READ_CHUNK_BYTES: usize = 16 * 1024;
 const MAX_INBOUND_CIPHERTEXT_B64_LEN: usize = 64 * 1024;
-const SHELL_CONTROL_QUEUE_CAP: usize = 128;
+const SHELL_INPUT_QUEUE_CAP: usize = 128;
 const SHELL_OUTPUT_CHANNEL_CAP: usize = 64;
 const SHELL_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
-
-#[derive(Debug)]
-enum ShellControlEvent {
-    Input { seq: u64, ciphertext_b64: String },
-    Close,
-}
+const DOCKER_RM_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 struct ShellSessionEntry {
-    control_tx: mpsc::Sender<ShellControlEvent>,
+    input_tx: mpsc::Sender<(u64, String)>,
+    close_tx: watch::Sender<bool>,
 }
 
 /// Node-side manager for opt-in E2E-encrypted interactive shell sessions.
@@ -71,17 +74,22 @@ impl ShellManager {
         self.sessions.lock().map(|g| g.len()).unwrap_or(0)
     }
 
-    /// Validates local hard ceiling (`allow_shell`), role, image, and concurrency cap,
-    /// then spawns an interactive sandbox shell wired to `outgoing`.
+    /// Verifies local hard ceiling (`allow_shell`), sharing/quiet-hours state, Ed25519 signature
+    /// against `peer_keys`, concurrency cap, and spawns a hardened interactive sandbox shell.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn open_session(
         &self,
+        identity: &StoredDeviceIdentity,
+        peer_keys: &dyn PeerKeyResolver,
         policy: &NodePolicyFile,
         outgoing: OutgoingQueue,
         session_id: String,
+        account_id: String,
         requester_device_id: String,
         client_ephemeral_x25519_pub_b64: String,
         image: Option<String>,
+        signed_at_unix: i64,
+        client_signature_b64: String,
     ) {
         let reject = |reason: String| {
             outgoing.push(NodeClientMessage::ShellClosed {
@@ -91,8 +99,10 @@ impl ShellManager {
             });
         };
 
-        if validate_scope_id("session_id", &session_id).is_err() {
-            reject("invalid shell session_id".into());
+        if validate_scope_id("session_id", &session_id).is_err()
+            || validate_scope_id("requester_device_id", &requester_device_id).is_err()
+        {
+            reject("invalid shell session or requester device id".into());
             return;
         }
         if !policy.ceiling.allow_shell {
@@ -103,18 +113,65 @@ impl ShellManager {
             reject("node role=client refuses remote shell".into());
             return;
         }
+        if !policy.sharing_enabled {
+            reject("node sharing is paused or draining".into());
+            return;
+        }
+        if is_within_quiet_hours(&policy.quiet_hours, chrono::Local::now().hour() as u8) {
+            reject("node is within quiet hours".into());
+            return;
+        }
+        if account_id != identity.account_id {
+            reject("shell account mismatch".into());
+            return;
+        }
+        let now_unix = Utc::now().timestamp();
+        if (now_unix - signed_at_unix).abs() > SHELL_OPEN_MAX_SKEW_SECS {
+            reject("shell open signature timestamp expired".into());
+            return;
+        }
 
-        let validated_image = match image.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(img) => {
-                if let Err(err) = validate_container_image(img) {
+        let validated_image = match image.as_deref() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed != raw || trimmed.is_empty() {
+                    reject("invalid container image".into());
+                    return;
+                }
+                if let Err(err) = validate_container_image(trimmed) {
                     reject(err.to_string());
                     return;
                 }
-                Some(img.to_owned())
+                Some(trimmed.to_owned())
             }
             None => None,
         };
 
+        let Ok(requester_signing_key) = peer_keys.resolve_signing_key(&requester_device_id).await
+        else {
+            reject("requester device is not trusted on this account".into());
+            return;
+        };
+        if verify_shell_open(
+            &requester_signing_key,
+            &account_id,
+            &requester_device_id,
+            &identity.device_id,
+            &client_ephemeral_x25519_pub_b64,
+            validated_image.as_deref(),
+            signed_at_unix,
+            &client_signature_b64,
+        )
+        .is_err()
+        {
+            reject("invalid requester shell handshake signature".into());
+            return;
+        }
+
+        let Ok(node_keys) = identity.decode_keys() else {
+            reject("node signing keys unavailable".into());
+            return;
+        };
         let Ok(node_kp) = ShellEphemeralKeypair::generate() else {
             reject("random source unavailable".into());
             return;
@@ -130,7 +187,23 @@ impl ShellManager {
             return;
         };
 
-        let (control_tx, control_rx) = mpsc::channel(SHELL_CONTROL_QUEUE_CAP);
+        let sandbox = policy
+            .active_budget
+            .sandbox
+            .clamp_to(policy.ceiling.max_sandbox);
+        let node_signature_b64 = sign_shell_ready(
+            &node_keys,
+            &identity.account_id,
+            &session_id,
+            &requester_device_id,
+            &identity.device_id,
+            &client_ephemeral_x25519_pub_b64,
+            &node_pub_b64,
+            sandbox,
+        );
+
+        let (input_tx, input_rx) = mpsc::channel(SHELL_INPUT_QUEUE_CAP);
+        let (close_tx, close_rx) = watch::channel(false);
         {
             let Ok(mut guard) = self.sessions.lock() else {
                 reject("shell session registry unavailable".into());
@@ -146,16 +219,26 @@ impl ShellManager {
                 ));
                 return;
             }
-            guard.insert(session_id.clone(), ShellSessionEntry { control_tx });
+            guard.insert(session_id.clone(), ShellSessionEntry { input_tx, close_tx });
         }
 
-        let sandbox = policy.ceiling.max_sandbox;
         let container_name = (sandbox == SandboxKind::Container)
             .then(|| format!("orbyn-shell-{}", sanitize_container_suffix(&session_id)));
+        let cpu_cores = policy
+            .active_budget
+            .max_cpu_cores
+            .min(policy.ceiling.max_cpu_cores)
+            .max(1);
+        let memory_bytes = policy
+            .active_budget
+            .max_memory_bytes
+            .min(policy.ceiling.max_memory_bytes);
         let mut cmd = build_shell_command(
             sandbox,
             validated_image.as_deref(),
             container_name.as_deref(),
+            cpu_cores,
+            memory_bytes,
         );
 
         let mut child = match cmd.spawn() {
@@ -174,6 +257,7 @@ impl ShellManager {
             session_id: session_id.clone(),
             node_ephemeral_x25519_pub_b64: node_pub_b64,
             sandbox,
+            node_signature_b64,
         });
         tracing::info!(
             session_id = %session_id,
@@ -189,7 +273,8 @@ impl ShellManager {
                 &mut child,
                 &session_id,
                 cipher,
-                control_rx,
+                input_rx,
+                close_rx,
                 &outgoing,
                 idle_timeout,
                 container_name.as_deref(),
@@ -207,37 +292,34 @@ impl ShellManager {
             .sessions
             .lock()
             .ok()
-            .and_then(|g| g.get(session_id).map(|e| e.control_tx.clone()));
+            .and_then(|g| g.get(session_id).map(|e| e.input_tx.clone()));
         if let Some(tx) = sender {
-            let _ = tx.try_send(ShellControlEvent::Input {
-                seq,
-                ciphertext_b64,
-            });
+            let _ = tx.try_send((seq, ciphertext_b64));
         }
     }
 
-    /// Closes an active shell session cleanly.
+    /// Closes an active shell session cleanly over its dedicated `watch` channel.
     pub fn close_session(&self, session_id: &str) {
         let sender = self
             .sessions
             .lock()
             .ok()
-            .and_then(|g| g.get(session_id).map(|e| e.control_tx.clone()));
+            .and_then(|g| g.get(session_id).map(|e| e.close_tx.clone()));
         if let Some(tx) = sender {
-            let _ = tx.try_send(ShellControlEvent::Close);
+            let _ = tx.send(true);
         }
     }
 
-    /// Signals all active shell sessions to terminate (e.g. when Hub WS disconnects).
+    /// Signals all active shell sessions to terminate (e.g. on Pause or WS disconnect).
     pub fn close_all(&self) {
-        let senders: Vec<mpsc::Sender<ShellControlEvent>> = self
+        let senders: Vec<watch::Sender<bool>> = self
             .sessions
             .lock()
             .ok()
-            .map(|g| g.values().map(|e| e.control_tx.clone()).collect())
+            .map(|g| g.values().map(|e| e.close_tx.clone()).collect())
             .unwrap_or_default();
         for tx in senders {
-            let _ = tx.try_send(ShellControlEvent::Close);
+            let _ = tx.send(true);
         }
     }
 }
@@ -260,11 +342,15 @@ fn build_shell_command(
     sandbox: SandboxKind,
     image: Option<&str>,
     container_name: Option<&str>,
+    cpu_cores: u32,
+    memory_bytes: u64,
 ) -> Command {
     let mut cmd = match sandbox {
         SandboxKind::Container => {
             let img = image.unwrap_or(DEFAULT_CONTAINER_IMAGE);
             let cname = container_name.unwrap_or("orbyn-shell");
+            let cpu_arg = cpu_cores.max(1).to_string();
+            let mem_arg = memory_bytes.max(64 * 1024 * 1024).to_string();
             let mut c = Command::new("docker");
             c.args([
                 "run",
@@ -274,6 +360,16 @@ fn build_shell_command(
                 cname,
                 "--network=none",
                 "--cap-drop=ALL",
+                "--security-opt=no-new-privileges",
+                "--user",
+                "65532:65532",
+                "--pids-limit=512",
+                "--cpus",
+                &cpu_arg,
+                "--memory",
+                &mem_arg,
+                "--memory-swap",
+                &mem_arg,
                 img,
                 "sh",
             ]);
@@ -336,11 +432,13 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_node_shell_session(
     child: &mut tokio::process::Child,
     session_id: &str,
     cipher: ShellCipher,
-    mut control_rx: mpsc::Receiver<ShellControlEvent>,
+    mut input_rx: mpsc::Receiver<(u64, String)>,
+    mut close_rx: watch::Receiver<bool>,
     outgoing: &OutgoingQueue,
     idle_timeout: Duration,
     container_name: Option<&str>,
@@ -365,14 +463,24 @@ async fn run_node_shell_session(
     tokio::pin!(idle_sleep);
 
     loop {
+        if *close_rx.borrow() {
+            reason = Some("closed by client".into());
+            break;
+        }
         tokio::select! {
             () = &mut idle_sleep => {
                 reason = Some("idle timeout".into());
                 break;
             }
-            ctrl = control_rx.recv() => {
-                match ctrl {
-                    Some(ShellControlEvent::Input { seq, ciphertext_b64 }) => {
+            changed = close_rx.changed() => {
+                if changed.is_err() || *close_rx.borrow() {
+                    reason = Some("closed by client".into());
+                    break;
+                }
+            }
+            inbound = input_rx.recv() => {
+                match inbound {
+                    Some((seq, ciphertext_b64)) => {
                         if ciphertext_b64.len() > MAX_INBOUND_CIPHERTEXT_B64_LEN {
                             reason = Some("shell input frame too large".into());
                             break;
@@ -393,7 +501,7 @@ async fn run_node_shell_session(
                             }
                         }
                     }
-                    Some(ShellControlEvent::Close) | None => {
+                    None => {
                         reason = Some("closed by client".into());
                         break;
                     }
@@ -462,12 +570,15 @@ async fn run_node_shell_session(
         let _ = child.kill().await;
         let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
         if let Some(cname) = container_name {
-            let _ = Command::new("docker")
-                .args(["rm", "-f", cname])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
+            let _ = tokio::time::timeout(
+                DOCKER_RM_TIMEOUT,
+                Command::new("docker")
+                    .args(["rm", "-f", cname])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status(),
+            )
+            .await;
         }
     }
 
@@ -520,10 +631,22 @@ impl RemoteShellSession {
     }
 }
 
-/// Connects to Hub `GET /v1/nodes/{device_id}/shell`, completes the X25519 E2E handshake,
-/// and returns a live [`RemoteShellSession`] paired with a decrypted [`RemoteShellEvent`] stream.
+/// Connects to Hub `GET /v1/nodes/{device_id}/shell`, pinning trusted peer keys from Engine.
 pub async fn open_remote_shell(
     identity: &StoredDeviceIdentity,
+    device_id: &str,
+    image: Option<String>,
+) -> Result<(RemoteShellSession, mpsc::Receiver<RemoteShellEvent>), NodeError> {
+    let engine = Arc::new(HttpEngineClient::new(&identity.engine_url)?);
+    let peer_keys = EnginePeerResolver::new(engine, identity)?;
+    open_remote_shell_with_resolver(identity, &peer_keys, device_id, image).await
+}
+
+/// Connects to Hub `GET /v1/nodes/{device_id}/shell` with an explicit [`PeerKeyResolver`],
+/// performing mutual Ed25519 + ephemeral X25519 verification before opening `ShellCipher`.
+pub async fn open_remote_shell_with_resolver(
+    identity: &StoredDeviceIdentity,
+    peer_keys: &dyn PeerKeyResolver,
     device_id: &str,
     image: Option<String>,
 ) -> Result<(RemoteShellSession, mpsc::Receiver<RemoteShellEvent>), NodeError> {
@@ -535,6 +658,9 @@ pub async fn open_remote_shell(
         }
         None => None,
     };
+
+    let target_signing_key = peer_keys.resolve_signing_key(device_id).await?;
+    let client_keys = identity.decode_keys()?;
 
     let ws_url = validate_ws_url(&identity.hub_url, &format!("/v1/nodes/{device_id}/shell"))?;
     let mut req = ws_url
@@ -561,16 +687,29 @@ pub async fn open_remote_shell(
     .map_err(format_ws_connect_error)?;
 
     let client_kp = ShellEphemeralKeypair::generate()?;
+    let client_pub_b64 = client_kp.public_b64();
+    let signed_at_unix = Utc::now().timestamp();
+    let client_signature_b64 = sign_shell_open(
+        &client_keys,
+        &identity.account_id,
+        &identity.device_id,
+        device_id,
+        &client_pub_b64,
+        validated_image.as_deref(),
+        signed_at_unix,
+    );
     let open_msg = ClientShellMessage::Open {
-        client_ephemeral_x25519_pub_b64: client_kp.public_b64(),
+        client_ephemeral_x25519_pub_b64: client_pub_b64.clone(),
         image: validated_image,
+        signed_at_unix,
+        client_signature_b64,
     };
     let open_json = serde_json::to_string(&open_msg)?;
     ws.send(Message::Text(open_json.into()))
         .await
         .map_err(|e| NodeError::Transport(e.to_string()))?;
 
-    let (session_id, node_pub_b64, sandbox) = loop {
+    let (session_id, node_pub_b64, sandbox, node_signature_b64) = loop {
         let next = tokio::time::timeout(SHELL_HANDSHAKE_TIMEOUT, ws.next())
             .await
             .map_err(|_| NodeError::Transport("timed out waiting for node ShellReady".into()))?;
@@ -580,7 +719,15 @@ pub async fn open_remote_shell(
                     session_id,
                     node_ephemeral_x25519_pub_b64,
                     sandbox,
-                } => break (session_id, node_ephemeral_x25519_pub_b64, sandbox),
+                    node_signature_b64,
+                } => {
+                    break (
+                        session_id,
+                        node_ephemeral_x25519_pub_b64,
+                        sandbox,
+                        node_signature_b64,
+                    );
+                }
                 HubShellMessage::Closed { reason, .. } => {
                     return Err(NodeError::Transport(
                         reason.unwrap_or_else(|| "node rejected remote shell session".into()),
@@ -604,17 +751,35 @@ pub async fn open_remote_shell(
                     "shell WebSocket closed before handshake completed".into(),
                 ));
             }
-            Some(Ok(Message::Binary(_))) => {}
-            Some(Ok(Message::Frame(_))) => {}
+            Some(Ok(Message::Binary(_))) | Some(Ok(Message::Frame(_))) => {}
             Some(Err(err)) => return Err(NodeError::Transport(err.to_string())),
         }
     };
+
+    if verify_shell_ready(
+        &target_signing_key,
+        &identity.account_id,
+        &session_id,
+        &identity.device_id,
+        device_id,
+        &client_pub_b64,
+        &node_pub_b64,
+        sandbox,
+        &node_signature_b64,
+    )
+    .is_err()
+    {
+        let _ = ws.close(None).await;
+        return Err(NodeError::Auth(
+            "target node ShellReady Ed25519 signature verification failed".into(),
+        ));
+    }
 
     let cipher =
         ShellCipher::from_handshake(&session_id, ShellRole::Client, client_kp, &node_pub_b64)?;
     let (mut writer, mut reader) = cipher.into_split();
 
-    let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(SHELL_CONTROL_QUEUE_CAP);
+    let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(SHELL_INPUT_QUEUE_CAP);
     let (close_tx, mut close_rx) = mpsc::channel::<()>(2);
     let (event_tx, event_rx) = mpsc::channel::<RemoteShellEvent>(SHELL_OUTPUT_CHANNEL_CAP);
 
@@ -748,10 +913,35 @@ fn format_ws_connect_error(err: tokio_tungstenite::tungstenite::Error) -> NodeEr
 mod tests {
     use super::*;
     use compute_contracts::{DeviceRole, NodeCeiling};
+    use compute_crypto::DeviceKeys;
 
-    fn test_policy(allow_shell: bool, sandbox: SandboxKind) -> NodePolicyFile {
+    use crate::worker::StaticPeerResolver;
+
+    fn test_identity(device_id: &str, keys: &DeviceKeys) -> StoredDeviceIdentity {
+        use base64::Engine as _;
+        StoredDeviceIdentity {
+            account_id: "acct-1".into(),
+            device_id: device_id.into(),
+            device_name: device_id.into(),
+            email: "test@example.com".into(),
+            engine_url: "https://api.orbyn.dev".into(),
+            hub_url: "https://compute.orbyn.dev".into(),
+            session_token: "tok-test".into(),
+            device_keys_b64: base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(keys.to_bytes().as_slice()),
+        }
+    }
+
+    fn test_policy(
+        allow_shell: bool,
+        sandbox: SandboxKind,
+        sharing_enabled: bool,
+    ) -> NodePolicyFile {
         let mut pol = crate::policy::default_policy("/tmp/orbyn-shell-test");
         pol.role = DeviceRole::Both;
+        pol.sharing_enabled = sharing_enabled;
+        pol.active_budget.sharing_enabled = sharing_enabled;
+        pol.active_budget.sandbox = sandbox;
         pol.ceiling = NodeCeiling {
             allow_shell,
             max_sandbox: sandbox,
@@ -761,32 +951,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shell_manager_rejects_when_allow_shell_false() {
+    async fn shell_manager_rejects_disabled_paused_and_untrusted_signatures() {
+        let node_keys = DeviceKeys::generate().expect("node keys");
+        let client_keys = DeviceKeys::generate().expect("client keys");
+        let attacker_keys = DeviceKeys::generate().expect("attacker keys");
+        let node_id = test_identity("dev-node", &node_keys);
+        let peer_keys =
+            StaticPeerResolver::from_public_keys([("dev-client".to_owned(), client_keys.public())]);
+
         let mgr = ShellManager::default();
         let outgoing = OutgoingQueue::default();
-        let policy = test_policy(false, SandboxKind::Process);
-        let client_kp = ShellEphemeralKeypair::generate().expect("client kp");
+        let kp = ShellEphemeralKeypair::generate().expect("kp");
+        let now = Utc::now().timestamp();
+        let valid_sig = sign_shell_open(
+            &client_keys,
+            "acct-1",
+            "dev-client",
+            "dev-node",
+            &kp.public_b64(),
+            None,
+            now,
+        );
 
+        // 1. allow_shell == false rejected.
         mgr.open_session(
-            &policy,
+            &node_id,
+            &peer_keys,
+            &test_policy(false, SandboxKind::Process, true),
             outgoing.clone(),
             "sh-disabled".into(),
+            "acct-1".into(),
             "dev-client".into(),
-            client_kp.public_b64(),
+            kp.public_b64(),
             None,
+            now,
+            valid_sig.clone(),
         )
         .await;
-
-        assert_eq!(mgr.active_count(), 0);
-        let msg = outgoing.pop_front().expect("closed message");
-        match msg {
-            NodeClientMessage::ShellClosed {
-                session_id,
-                exit_code,
-                reason,
-            } => {
-                assert_eq!(session_id, "sh-disabled");
-                assert_eq!(exit_code, None);
+        match outgoing.pop_front().expect("disabled msg") {
+            NodeClientMessage::ShellClosed { reason, .. } => {
                 assert!(
                     reason
                         .as_deref()
@@ -796,26 +999,112 @@ mod tests {
             }
             other => panic!("expected ShellClosed, got {other:?}"),
         }
+
+        // 2. Paused node (sharing_enabled == false) rejected.
+        mgr.open_session(
+            &node_id,
+            &peer_keys,
+            &test_policy(true, SandboxKind::Process, false),
+            outgoing.clone(),
+            "sh-paused".into(),
+            "acct-1".into(),
+            "dev-client".into(),
+            kp.public_b64(),
+            None,
+            now,
+            valid_sig.clone(),
+        )
+        .await;
+        match outgoing.pop_front().expect("paused msg") {
+            NodeClientMessage::ShellClosed { reason, .. } => {
+                assert!(reason.as_deref().unwrap_or_default().contains("paused"));
+            }
+            other => panic!("expected ShellClosed paused, got {other:?}"),
+        }
+
+        // 3. Untrusted / tampered signature rejected before opening.
+        let bad_sig = sign_shell_open(
+            &attacker_keys,
+            "acct-1",
+            "dev-client",
+            "dev-node",
+            &kp.public_b64(),
+            None,
+            now,
+        );
+        mgr.open_session(
+            &node_id,
+            &peer_keys,
+            &test_policy(true, SandboxKind::Process, true),
+            outgoing.clone(),
+            "sh-forged".into(),
+            "acct-1".into(),
+            "dev-client".into(),
+            kp.public_b64(),
+            None,
+            now,
+            bad_sig,
+        )
+        .await;
+        assert_eq!(mgr.active_count(), 0);
+        match outgoing.pop_front().expect("forged msg") {
+            NodeClientMessage::ShellClosed { reason, .. } => {
+                assert!(reason.as_deref().unwrap_or_default().contains("signature"));
+            }
+            other => panic!("expected ShellClosed forged, got {other:?}"),
+        }
     }
 
     #[tokio::test]
     async fn shell_manager_enforces_max_2_sessions_and_e2e_encrypted_round_trip() {
+        let node_keys = DeviceKeys::generate().expect("node keys");
+        let client_keys = DeviceKeys::generate().expect("client keys");
+        let node_id = test_identity("dev-node", &node_keys);
+        let peer_keys =
+            StaticPeerResolver::from_public_keys([("dev-client".to_owned(), client_keys.public())]);
+
         let mgr = ShellManager::default();
         let outgoing = OutgoingQueue::default();
-        let policy = test_policy(true, SandboxKind::Process);
+        let mut policy = test_policy(true, SandboxKind::Process, true);
+        // Verify sandbox clamping keeps Container if active_budget is Container even when ceiling is Process.
+        let mut clamp_test_pol = policy.clone();
+        clamp_test_pol.ceiling.max_sandbox = SandboxKind::Process;
+        clamp_test_pol.active_budget.sandbox = SandboxKind::Container;
+        assert_eq!(
+            clamp_test_pol
+                .active_budget
+                .sandbox
+                .clamp_to(clamp_test_pol.ceiling.max_sandbox),
+            SandboxKind::Container
+        );
+        policy.sharing_enabled = true;
 
-        // Open 2 concurrent shell sessions cleanly.
         let kp1 = ShellEphemeralKeypair::generate().expect("kp1");
         let kp2 = ShellEphemeralKeypair::generate().expect("kp2");
         let kp3 = ShellEphemeralKeypair::generate().expect("kp3");
+        let now = Utc::now().timestamp();
 
+        let sig1 = sign_shell_open(
+            &client_keys,
+            "acct-1",
+            "dev-client",
+            "dev-node",
+            &kp1.public_b64(),
+            None,
+            now,
+        );
         mgr.open_session(
+            &node_id,
+            &peer_keys,
             &policy,
             outgoing.clone(),
             "sh-one".into(),
+            "acct-1".into(),
             "dev-client".into(),
             kp1.public_b64(),
             None,
+            now,
+            sig1,
         )
         .await;
         let ready1 = outgoing.pop_front().expect("ready1");
@@ -824,21 +1113,48 @@ mod tests {
                 session_id,
                 node_ephemeral_x25519_pub_b64,
                 sandbox,
+                node_signature_b64,
             } => {
                 assert_eq!(session_id, "sh-one");
                 assert_eq!(sandbox, SandboxKind::Process);
+                verify_shell_ready(
+                    &node_keys.public().signing,
+                    "acct-1",
+                    &session_id,
+                    "dev-client",
+                    "dev-node",
+                    &kp1.public_b64(),
+                    &node_ephemeral_x25519_pub_b64,
+                    sandbox,
+                    &node_signature_b64,
+                )
+                .expect("node ready sig verifies");
                 node_ephemeral_x25519_pub_b64
             }
             other => panic!("expected ShellReady, got {other:?}"),
         };
 
+        let sig2 = sign_shell_open(
+            &client_keys,
+            "acct-1",
+            "dev-client",
+            "dev-node",
+            &kp2.public_b64(),
+            None,
+            now,
+        );
         mgr.open_session(
+            &node_id,
+            &peer_keys,
             &policy,
             outgoing.clone(),
             "sh-two".into(),
+            "acct-1".into(),
             "dev-client".into(),
             kp2.public_b64(),
             None,
+            now,
+            sig2,
         )
         .await;
         assert!(matches!(
@@ -848,13 +1164,27 @@ mod tests {
         assert_eq!(mgr.active_count(), 2);
 
         // 3rd session must be rejected by MAX_CONCURRENT_SHELLS = 2.
+        let sig3 = sign_shell_open(
+            &client_keys,
+            "acct-1",
+            "dev-client",
+            "dev-node",
+            &kp3.public_b64(),
+            None,
+            now,
+        );
         mgr.open_session(
+            &node_id,
+            &peer_keys,
             &policy,
             outgoing.clone(),
             "sh-three".into(),
+            "acct-1".into(),
             "dev-client".into(),
             kp3.public_b64(),
             None,
+            now,
+            sig3,
         )
         .await;
         match outgoing.pop_front() {
@@ -937,18 +1267,39 @@ mod tests {
 
     #[tokio::test]
     async fn shell_manager_rejects_flag_like_container_image() {
+        let node_keys = DeviceKeys::generate().expect("node keys");
+        let client_keys = DeviceKeys::generate().expect("client keys");
+        let node_id = test_identity("dev-node", &node_keys);
+        let peer_keys =
+            StaticPeerResolver::from_public_keys([("dev-client".to_owned(), client_keys.public())]);
+
         let mgr = ShellManager::default();
         let outgoing = OutgoingQueue::default();
-        let policy = test_policy(true, SandboxKind::Container);
+        let policy = test_policy(true, SandboxKind::Container, true);
         let kp = ShellEphemeralKeypair::generate().expect("kp");
+        let now = Utc::now().timestamp();
+        let sig = sign_shell_open(
+            &client_keys,
+            "acct-1",
+            "dev-client",
+            "dev-node",
+            &kp.public_b64(),
+            Some("--privileged"),
+            now,
+        );
 
         mgr.open_session(
+            &node_id,
+            &peer_keys,
             &policy,
             outgoing.clone(),
             "sh-bad-img".into(),
+            "acct-1".into(),
             "dev-client".into(),
             kp.public_b64(),
             Some("--privileged".into()),
+            now,
+            sig,
         )
         .await;
 

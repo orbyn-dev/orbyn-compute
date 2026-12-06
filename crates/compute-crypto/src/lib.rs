@@ -25,8 +25,9 @@ pub use cas::{
     verify_file_chunks, verify_merkle_manifest,
 };
 pub use shell::{
-    CONTEXT_SHELL_V1, ShellCipher, ShellEphemeralKeypair, ShellRole, ShellStreamReader,
-    ShellStreamWriter,
+    CONTEXT_SHELL_OPEN_V1, CONTEXT_SHELL_READY_V1, CONTEXT_SHELL_V1, ShellCipher,
+    ShellEphemeralKeypair, ShellRole, ShellStreamReader, ShellStreamWriter, sign_shell_open,
+    sign_shell_ready, verify_shell_open, verify_shell_ready,
 };
 
 /// Length of an XChaCha20-Poly1305 nonce in bytes.

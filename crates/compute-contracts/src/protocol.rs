@@ -212,6 +212,7 @@ pub enum NodeClientMessage {
         session_id: String,
         node_ephemeral_x25519_pub_b64: String,
         sandbox: SandboxKind,
+        node_signature_b64: String,
     },
     ShellOutput {
         session_id: String,
@@ -308,11 +309,15 @@ pub enum NodeServerMessage {
     },
     ShellOpen {
         session_id: String,
+        account_id: String,
         requester_device_id: String,
         client_ephemeral_x25519_pub_b64: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         image: Option<String>,
+        #[ts(type = "number")]
+        signed_at_unix: i64,
+        client_signature_b64: String,
     },
     ShellInput {
         session_id: String,
@@ -621,6 +626,9 @@ pub enum ClientShellMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         image: Option<String>,
+        #[ts(type = "number")]
+        signed_at_unix: i64,
+        client_signature_b64: String,
     },
     Input {
         #[ts(type = "number")]
@@ -639,6 +647,7 @@ pub enum HubShellMessage {
         session_id: String,
         node_ephemeral_x25519_pub_b64: String,
         sandbox: SandboxKind,
+        node_signature_b64: String,
     },
     Output {
         session_id: String,

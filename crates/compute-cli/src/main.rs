@@ -1197,6 +1197,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 session.session_id, session.sandbox
             );
 
+            let stdin_is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
             let mut stdin = tokio::io::stdin();
             let mut buf = vec![0u8; 4096];
             let mut stdin_open = true;
@@ -1204,11 +1205,17 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
 
             loop {
                 tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        let _ = session.close().await;
+                        break;
+                    }
                     read_res = tokio::io::AsyncReadExt::read(&mut stdin, &mut buf), if stdin_open => {
                         match read_res {
                             Ok(0) => {
                                 stdin_open = false;
-                                let _ = session.close().await;
+                                if stdin_is_tty {
+                                    let _ = session.close().await;
+                                }
                             }
                             Ok(n) => {
                                 if session.send_input(buf[..n].to_vec()).await.is_err() {

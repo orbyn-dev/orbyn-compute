@@ -1,8 +1,32 @@
 import { useEffect, useRef, useState } from "react";
 import { bridge, type ComputeBridge } from "../lib/bridge";
 import { shortId } from "../lib/format";
-import type { RegisteredNode, ShellSessionInfo } from "../lib/types";
+import type {
+  RegisteredNode,
+  ShellClosedEvent,
+  ShellOutputEvent,
+  ShellSessionInfo,
+} from "../lib/types";
 import { Icon } from "./Icon";
+
+const MAX_TRANSCRIPT_CHARS = 256 * 1024;
+const MAX_EARLY_EVENTS = 512;
+
+function appendTranscript(prev: string, chunk: string): string {
+  const next = prev + chunk;
+  return next.length > MAX_TRANSCRIPT_CHARS
+    ? next.slice(next.length - MAX_TRANSCRIPT_CHARS)
+    : next;
+}
+
+function formatClosedDetail(ev: ShellClosedEvent): string {
+  return (
+    ev.reason ??
+    (ev.exit_code !== undefined && ev.exit_code !== null
+      ? `Exited with code ${ev.exit_code}`
+      : "Session closed.")
+  );
+}
 
 export function TerminalDrawer({
   node,
@@ -32,23 +56,47 @@ export function TerminalDrawer({
     let active = true;
     let unlistenOutput: (() => void) | undefined;
     let unlistenClosed: (() => void) | undefined;
+    const earlyOutputs: ShellOutputEvent[] = [];
+    const earlyClosed: ShellClosedEvent[] = [];
 
     const setup = async () => {
       try {
         unlistenOutput = await bridgeApi.onShellOutput((ev) => {
-          if (!active || ev.session_id !== sessionIdRef.current) return;
-          setOutput((prev) => prev + ev.data);
+          if (!active) return;
+          if (sessionIdRef.current === null) {
+            if (earlyOutputs.length < MAX_EARLY_EVENTS) {
+              earlyOutputs.push(ev);
+            }
+            return;
+          }
+          if (ev.session_id !== sessionIdRef.current) return;
+          setOutput((prev) => appendTranscript(prev, ev.data));
         });
+        if (!active) {
+          unlistenOutput();
+          unlistenOutput = undefined;
+          return;
+        }
+
         unlistenClosed = await bridgeApi.onShellClosed((ev) => {
-          if (!active || ev.session_id !== sessionIdRef.current) return;
-          const detail =
-            ev.reason ??
-            (ev.exit_code !== undefined && ev.exit_code !== null
-              ? `Exited with code ${ev.exit_code}`
-              : "Session closed.");
-          setClosedMessage(detail);
+          if (!active) return;
+          if (sessionIdRef.current === null) {
+            if (earlyClosed.length < MAX_EARLY_EVENTS) {
+              earlyClosed.push(ev);
+            }
+            return;
+          }
+          if (ev.session_id !== sessionIdRef.current) return;
+          setClosedMessage(formatClosedDetail(ev));
           sessionIdRef.current = null;
         });
+        if (!active) {
+          unlistenOutput();
+          unlistenOutput = undefined;
+          unlistenClosed();
+          unlistenClosed = undefined;
+          return;
+        }
 
         const opened = await bridgeApi.openShellSession(node.device_id);
         if (!active) {
@@ -58,7 +106,22 @@ export function TerminalDrawer({
         sessionIdRef.current = opened.session_id;
         setSession(opened);
         setConnecting(false);
-        setTimeout(() => inputRef.current?.focus(), 0);
+
+        const bufferedText = earlyOutputs
+          .filter((ev) => ev.session_id === opened.session_id)
+          .map((ev) => ev.data)
+          .join("");
+        if (bufferedText) {
+          setOutput((prev) => appendTranscript(prev, bufferedText));
+        }
+
+        const matchedClose = earlyClosed.find((ev) => ev.session_id === opened.session_id);
+        if (matchedClose) {
+          setClosedMessage(formatClosedDetail(matchedClose));
+          sessionIdRef.current = null;
+        } else {
+          setTimeout(() => inputRef.current?.focus(), 0);
+        }
       } catch (err) {
         if (!active) return;
         setError(err instanceof Error ? err.message : String(err));
@@ -89,6 +152,9 @@ export function TerminalDrawer({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        if (e.defaultPrevented || document.querySelector(".cmdk-backdrop")) {
+          return;
+        }
         e.preventDefault();
         if (!closingRef.current) {
           closingRef.current = true;
@@ -126,7 +192,7 @@ export function TerminalDrawer({
     historyRef.current = [trimmed, ...historyRef.current.slice(0, 49)];
     historyIdxRef.current = -1;
     setCommand("");
-    setOutput((prev) => `${prev}$ ${trimmed}\n`);
+    setOutput((prev) => appendTranscript(prev, `$ ${trimmed}\n`));
     setSending(true);
     setError(null);
     try {
@@ -234,7 +300,7 @@ export function TerminalDrawer({
                   ? "Session disconnected"
                   : "Enter shell command…"
             }
-            disabled={connecting || Boolean(closedMessage) || Boolean(error)}
+            disabled={connecting || Boolean(closedMessage) || !session}
             value={command}
             onChange={(e) => setCommand(e.target.value)}
             onKeyDown={handleInputKeyDown}
@@ -242,7 +308,7 @@ export function TerminalDrawer({
           <button
             type="submit"
             className="btn"
-            disabled={connecting || Boolean(closedMessage) || Boolean(error) || sending}
+            disabled={connecting || Boolean(closedMessage) || !session || sending}
           >
             Send
           </button>

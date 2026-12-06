@@ -5,13 +5,203 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use compute_contracts::SandboxKind;
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
-use crate::{CryptoError, JobKey, SealedPayload, push_len_prefixed, random};
+use crate::{
+    CryptoError, DeviceKeys, JobKey, SealedPayload, bind_context, push_len_prefixed, random,
+};
 
 /// AEAD context for E2E-encrypted interactive remote shell frames.
 pub const CONTEXT_SHELL_V1: &str = "orbyn/compute-shell/v1";
+/// Domain-separation context for Ed25519 signatures authenticating client `ShellOpen` ephemeral keys.
+pub const CONTEXT_SHELL_OPEN_V1: &str = "orbyn/compute-shell-open/v1";
+/// Domain-separation context for Ed25519 signatures authenticating node `ShellReady` ephemeral keys.
+pub const CONTEXT_SHELL_READY_V1: &str = "orbyn/compute-shell-ready/v1";
+
+fn shell_open_transcript(
+    account_id: &str,
+    requester_device_id: &str,
+    target_device_id: &str,
+    client_ephemeral_x25519_pub_b64: &str,
+    image: Option<&str>,
+    signed_at_unix: i64,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        64 + account_id.len()
+            + requester_device_id.len()
+            + target_device_id.len()
+            + client_ephemeral_x25519_pub_b64.len()
+            + image.map_or(0, str::len),
+    );
+    push_len_prefixed(&mut out, account_id.as_bytes());
+    push_len_prefixed(&mut out, requester_device_id.as_bytes());
+    push_len_prefixed(&mut out, target_device_id.as_bytes());
+    push_len_prefixed(&mut out, client_ephemeral_x25519_pub_b64.as_bytes());
+    match image {
+        Some(img) => {
+            out.push(1);
+            push_len_prefixed(&mut out, img.as_bytes());
+        }
+        None => out.push(0),
+    }
+    out.extend_from_slice(&signed_at_unix.to_be_bytes());
+    out
+}
+
+fn shell_ready_transcript(
+    account_id: &str,
+    session_id: &str,
+    requester_device_id: &str,
+    target_device_id: &str,
+    client_ephemeral_x25519_pub_b64: &str,
+    node_ephemeral_x25519_pub_b64: &str,
+    sandbox: SandboxKind,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        64 + account_id.len()
+            + session_id.len()
+            + requester_device_id.len()
+            + target_device_id.len()
+            + client_ephemeral_x25519_pub_b64.len()
+            + node_ephemeral_x25519_pub_b64.len(),
+    );
+    push_len_prefixed(&mut out, account_id.as_bytes());
+    push_len_prefixed(&mut out, session_id.as_bytes());
+    push_len_prefixed(&mut out, requester_device_id.as_bytes());
+    push_len_prefixed(&mut out, target_device_id.as_bytes());
+    push_len_prefixed(&mut out, client_ephemeral_x25519_pub_b64.as_bytes());
+    push_len_prefixed(&mut out, node_ephemeral_x25519_pub_b64.as_bytes());
+    out.push(match sandbox {
+        SandboxKind::Container => 0,
+        SandboxKind::Process => 1,
+    });
+    out
+}
+
+fn verify_ed25519_b64(
+    signing_key: &[u8; 32],
+    context: &str,
+    transcript: &[u8],
+    signature_b64: &str,
+) -> Result<(), CryptoError> {
+    let key = VerifyingKey::from_bytes(signing_key).map_err(|_| CryptoError::InvalidKey)?;
+    let sig_bytes = B64
+        .decode(signature_b64.trim())
+        .map_err(|_| CryptoError::Signature)?;
+    let sig_arr: [u8; 64] = sig_bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| CryptoError::Signature)?;
+    let sig = Signature::from_bytes(&sig_arr);
+    let bound = bind_context(context, transcript);
+    key.verify(&bound, &sig).map_err(|_| CryptoError::Signature)
+}
+
+/// Signs a client `ShellOpen` request binding the ephemeral X25519 key to `(account, requester, target, image, signed_at)`.
+pub fn sign_shell_open(
+    keys: &DeviceKeys,
+    account_id: &str,
+    requester_device_id: &str,
+    target_device_id: &str,
+    client_ephemeral_x25519_pub_b64: &str,
+    image: Option<&str>,
+    signed_at_unix: i64,
+) -> String {
+    let transcript = shell_open_transcript(
+        account_id,
+        requester_device_id,
+        target_device_id,
+        client_ephemeral_x25519_pub_b64,
+        image,
+        signed_at_unix,
+    );
+    B64.encode(keys.sign(CONTEXT_SHELL_OPEN_V1, &transcript))
+}
+
+/// Verifies a client `ShellOpen` signature against `signing_key`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_shell_open(
+    signing_key: &[u8; 32],
+    account_id: &str,
+    requester_device_id: &str,
+    target_device_id: &str,
+    client_ephemeral_x25519_pub_b64: &str,
+    image: Option<&str>,
+    signed_at_unix: i64,
+    signature_b64: &str,
+) -> Result<(), CryptoError> {
+    let transcript = shell_open_transcript(
+        account_id,
+        requester_device_id,
+        target_device_id,
+        client_ephemeral_x25519_pub_b64,
+        image,
+        signed_at_unix,
+    );
+    verify_ed25519_b64(
+        signing_key,
+        CONTEXT_SHELL_OPEN_V1,
+        &transcript,
+        signature_b64,
+    )
+}
+
+/// Signs a node `ShellReady` response binding both ephemeral X25519 keys, session ID, devices, and sandbox.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_shell_ready(
+    keys: &DeviceKeys,
+    account_id: &str,
+    session_id: &str,
+    requester_device_id: &str,
+    target_device_id: &str,
+    client_ephemeral_x25519_pub_b64: &str,
+    node_ephemeral_x25519_pub_b64: &str,
+    sandbox: SandboxKind,
+) -> String {
+    let transcript = shell_ready_transcript(
+        account_id,
+        session_id,
+        requester_device_id,
+        target_device_id,
+        client_ephemeral_x25519_pub_b64,
+        node_ephemeral_x25519_pub_b64,
+        sandbox,
+    );
+    B64.encode(keys.sign(CONTEXT_SHELL_READY_V1, &transcript))
+}
+
+/// Verifies a node `ShellReady` signature against `signing_key`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_shell_ready(
+    signing_key: &[u8; 32],
+    account_id: &str,
+    session_id: &str,
+    requester_device_id: &str,
+    target_device_id: &str,
+    client_ephemeral_x25519_pub_b64: &str,
+    node_ephemeral_x25519_pub_b64: &str,
+    sandbox: SandboxKind,
+    signature_b64: &str,
+) -> Result<(), CryptoError> {
+    let transcript = shell_ready_transcript(
+        account_id,
+        session_id,
+        requester_device_id,
+        target_device_id,
+        client_ephemeral_x25519_pub_b64,
+        node_ephemeral_x25519_pub_b64,
+        sandbox,
+    );
+    verify_ed25519_b64(
+        signing_key,
+        CONTEXT_SHELL_READY_V1,
+        &transcript,
+        signature_b64,
+    )
+}
 
 /// Endpoint role in a bidirectional interactive shell session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -332,6 +522,117 @@ mod tests {
             ShellCipher::from_handshake("sh_01", ShellRole::Node, kp2, "not-valid-key")
                 .expect_err("malformed pub must fail"),
             CryptoError::InvalidKey
+        );
+    }
+
+    #[test]
+    fn shell_handshake_signatures_authenticate_and_reject_tamper() {
+        let client_keys = DeviceKeys::generate().expect("client keys");
+        let node_keys = DeviceKeys::generate().expect("node keys");
+        let attacker_keys = DeviceKeys::generate().expect("attacker keys");
+        let client_kp = ShellEphemeralKeypair::generate().expect("client kp");
+        let node_kp = ShellEphemeralKeypair::generate().expect("node kp");
+
+        let open_sig = sign_shell_open(
+            &client_keys,
+            "acct-1",
+            "dev-cli",
+            "dev-node",
+            &client_kp.public_b64(),
+            Some("alpine:3.20"),
+            1_700_000_000,
+        );
+        verify_shell_open(
+            &client_keys.public().signing,
+            "acct-1",
+            "dev-cli",
+            "dev-node",
+            &client_kp.public_b64(),
+            Some("alpine:3.20"),
+            1_700_000_000,
+            &open_sig,
+        )
+        .expect("valid open sig");
+
+        // Tampered ephemeral key, target device, image, or wrong key must fail.
+        assert_eq!(
+            verify_shell_open(
+                &client_keys.public().signing,
+                "acct-1",
+                "dev-cli",
+                "dev-node",
+                &node_kp.public_b64(),
+                Some("alpine:3.20"),
+                1_700_000_000,
+                &open_sig,
+            ),
+            Err(CryptoError::Signature)
+        );
+        assert_eq!(
+            verify_shell_open(
+                &attacker_keys.public().signing,
+                "acct-1",
+                "dev-cli",
+                "dev-node",
+                &client_kp.public_b64(),
+                Some("alpine:3.20"),
+                1_700_000_000,
+                &open_sig,
+            ),
+            Err(CryptoError::Signature)
+        );
+
+        let ready_sig = sign_shell_ready(
+            &node_keys,
+            "acct-1",
+            "sh_1",
+            "dev-cli",
+            "dev-node",
+            &client_kp.public_b64(),
+            &node_kp.public_b64(),
+            SandboxKind::Container,
+        );
+        verify_shell_ready(
+            &node_keys.public().signing,
+            "acct-1",
+            "sh_1",
+            "dev-cli",
+            "dev-node",
+            &client_kp.public_b64(),
+            &node_kp.public_b64(),
+            SandboxKind::Container,
+            &ready_sig,
+        )
+        .expect("valid ready sig");
+
+        // Swapped sandbox or ephemeral pub fails verification.
+        assert_eq!(
+            verify_shell_ready(
+                &node_keys.public().signing,
+                "acct-1",
+                "sh_1",
+                "dev-cli",
+                "dev-node",
+                &client_kp.public_b64(),
+                &node_kp.public_b64(),
+                SandboxKind::Process,
+                &ready_sig,
+            ),
+            Err(CryptoError::Signature)
+        );
+        assert_eq!(
+            verify_shell_ready(
+                &attacker_keys.public().signing,
+                "acct-1",
+                "sh_1",
+                "dev-cli",
+                "dev-node",
+                &client_kp.public_b64(),
+                &node_kp.public_b64(),
+                SandboxKind::Container,
+                &ready_sig,
+            ),
+            Err(CryptoError::Signature)
         );
     }
 }

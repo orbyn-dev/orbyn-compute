@@ -5,4 +5,4 @@ import type { SandboxKind } from "./SandboxKind";
 /**
  * Hub-to-Client WebSocket messages on `GET /v1/nodes/{device_id}/shell`.
  */
-export type HubShellMessage = { "type": "ready", session_id: string, node_ephemeral_x25519_pub_b64: string, sandbox: SandboxKind, } | { "type": "output", session_id: string, seq: number, ciphertext_b64: string, } | { "type": "closed", session_id: string, exit_code?: number, reason?: string, } | { "type": "error", error: ApiError, };
+export type HubShellMessage = { "type": "ready", session_id: string, node_ephemeral_x25519_pub_b64: string, sandbox: SandboxKind, node_signature_b64: string, } | { "type": "output", session_id: string, seq: number, ciphertext_b64: string, } | { "type": "closed", session_id: string, exit_code?: number, reason?: string, } | { "type": "error", error: ApiError, };

@@ -756,6 +756,11 @@ impl WorkerRuntime {
         self.heartbeat_wake.notify_one();
     }
 
+    /// Closes all active E2E remote shell sessions cleanly (used on local Pause / SetSharing false).
+    pub fn close_all_shells(&self) {
+        self.shells.close_all();
+    }
+
     /// Runs the outbound WebSocket connection loop with jittered exponential backoff (`1s..60s`)
     /// until `shutdown` signals `true`.
     pub async fn run_forever(&self, mut shutdown: watch::Receiver<bool>) -> Result<(), NodeError> {
@@ -1190,19 +1195,27 @@ impl WorkerRuntime {
             }
             NodeServerMessage::ShellOpen {
                 session_id,
+                account_id,
                 requester_device_id,
                 client_ephemeral_x25519_pub_b64,
                 image,
+                signed_at_unix,
+                client_signature_b64,
             } => {
                 let snap = self.policy.snapshot().await;
                 self.shells
                     .open_session(
+                        &self.identity,
+                        self.peer_keys.as_ref(),
                         &snap,
                         self.outgoing.clone(),
                         session_id,
+                        account_id,
                         requester_device_id,
                         client_ephemeral_x25519_pub_b64,
                         image,
+                        signed_at_unix,
+                        client_signature_b64,
                     )
                     .await;
             }
@@ -1219,6 +1232,7 @@ impl WorkerRuntime {
             NodeServerMessage::Control { action } => match action {
                 NodeControlAction::Pause => {
                     self.cancel_all_leases();
+                    self.shells.close_all();
                     let _ = self.policy.set_sharing(false).await;
                     self.trigger_heartbeat();
                 }

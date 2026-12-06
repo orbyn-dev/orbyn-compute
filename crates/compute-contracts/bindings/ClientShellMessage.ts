@@ -3,4 +3,4 @@
 /**
  * Client-to-Hub WebSocket messages on `GET /v1/nodes/{device_id}/shell`.
  */
-export type ClientShellMessage = { "type": "open", client_ephemeral_x25519_pub_b64: string, image?: string, } | { "type": "input", seq: number, ciphertext_b64: string, } | { "type": "close" };
+export type ClientShellMessage = { "type": "open", client_ephemeral_x25519_pub_b64: string, image?: string, signed_at_unix: number, client_signature_b64: string, } | { "type": "input", seq: number, ciphertext_b64: string, } | { "type": "close" };

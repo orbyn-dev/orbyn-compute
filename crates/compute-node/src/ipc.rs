@@ -118,6 +118,7 @@ pub async fn handle_ipc_request(req: LocalIpcRequest, state: &DaemonState) -> Lo
                     *st = NodeStatus::Paused;
                     if let Some(w) = state.worker.as_ref() {
                         w.cancel_all_leases();
+                        w.close_all_shells();
                     }
                 }
                 if let Some(w) = state.worker.as_ref() {

@@ -625,6 +625,8 @@ mod tests {
         let client_open = ClientShellMessage::Open {
             client_ephemeral_x25519_pub_b64: "pub".into(),
             image: Some("alpine:3.20".into()),
+            signed_at_unix: 1_700_000_000,
+            client_signature_b64: "sig".into(),
         };
         let open_json = serde_json::to_string(&client_open).expect("ser client open");
         assert_eq!(
@@ -636,6 +638,7 @@ mod tests {
             session_id: "sh-1".into(),
             node_ephemeral_x25519_pub_b64: "npub".into(),
             sandbox: SandboxKind::Container,
+            node_signature_b64: "nsig".into(),
         };
         let ready_json = serde_json::to_string(&hub_ready).expect("ser hub ready");
         assert_eq!(
@@ -645,9 +648,12 @@ mod tests {
 
         let node_open = NodeServerMessage::ShellOpen {
             session_id: "sh-1".into(),
+            account_id: "acct-1".into(),
             requester_device_id: "dev-1".into(),
             client_ephemeral_x25519_pub_b64: "cpub".into(),
             image: None,
+            signed_at_unix: 1_700_000_000,
+            client_signature_b64: "csig".into(),
         };
         let node_open_json = serde_json::to_string(&node_open).expect("ser node open");
         assert_eq!(

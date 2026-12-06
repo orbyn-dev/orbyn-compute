@@ -277,11 +277,11 @@ export function FleetView({
                 <table className="data-table fleet-table">
                   <colgroup>
                     <col />
-                    <col style={{ width: "96px" }} />
+                    <col style={{ width: "84px" }} />
                     <col />
                     <col />
                     <col />
-                    <col style={{ width: "304px" }} />
+                    <col style={{ width: "286px" }} />
                   </colgroup>
                   <thead>
                     <tr>
@@ -321,7 +321,7 @@ export function FleetView({
                       return (
                         <Fragment key={node.device_id}>
                           <tr className="data-row">
-                            <td title={node.device_id}>
+                            <td data-label="Device" title={node.device_id}>
                               <div className="truncate" style={{ fontWeight: 500 }}>
                                 {displayName}
                               </div>
@@ -329,7 +329,7 @@ export function FleetView({
                                 {node.capabilities.os}/{node.capabilities.arch}
                               </div>
                             </td>
-                            <td>
+                            <td data-label="Status">
                               <div className="fleet-status-cell">
                                 <span className={`pillx ${tone === "neutral" ? "" : tone}`}>
                                   {statusLabel(node.status)}
@@ -339,7 +339,7 @@ export function FleetView({
                                 )}
                               </div>
                             </td>
-                            <td className="num">
+                            <td data-label="CPU" className="num">
                               {cpuPct !== undefined ? (
                                 <div className="cell-metric">
                                   <div className="cell-metric-h">
@@ -360,7 +360,7 @@ export function FleetView({
                                 <span className="t3">—</span>
                               )}
                             </td>
-                            <td className="num">
+                            <td data-label="Memory" className="num">
                               {memPct !== undefined && memUsed !== undefined ? (
                                 <div className="cell-metric">
                                   <div className="cell-metric-h">
@@ -384,7 +384,7 @@ export function FleetView({
                                 <span className="t3">—</span>
                               )}
                             </td>
-                            <td className="num">
+                            <td data-label="GPU" className="num">
                               {gpuSummary ? (
                                 <div className="truncate" style={{ fontSize: "12px" }} title={gpus.join(", ")}>
                                   {gpuSummary}
@@ -405,7 +405,7 @@ export function FleetView({
                                 </div>
                               )}
                             </td>
-                            <td className="col-right">
+                            <td data-label="Controls" className="col-right">
                               <div className="row-acts">
                                 {canControl ? (
                                   <>

@@ -1,9 +1,14 @@
 //! Clap CLI definitions and size/argument parsers for `orbyn-compute`.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use compute_contracts::{DeviceRole, PolitenessMode, SandboxKind};
+use compute_contracts::{
+    DeviceRole, FailurePolicy, JobPriority, PolitenessMode, RetryPolicy, SandboxKind,
+    ShardConstraints, ShardEdge,
+};
+use serde::Deserialize;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -48,8 +53,12 @@ pub enum Commands {
     Nodes,
     /// Submit an E2E-encrypted job to run on a matching node.
     Run(RunArgs),
+    /// Submit an E2E-encrypted multi-shard fan-out job (LPT work-stealing).
+    Fanout(FanoutArgs),
+    /// Submit an E2E-encrypted multi-stage DAG job over BLAKE3 CAS chunks.
+    Dag(DagArgs),
     /// List submitted jobs (summary).
-    Jobs,
+    Jobs(JobsArgs),
     /// Inspect a job's status and shards.
     Status { job_id: String },
     /// Fetch sealed logs for a job.
@@ -182,6 +191,53 @@ impl From<CliSandbox> for SandboxKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
+pub enum CliFailurePolicy {
+    FailFast,
+    ContinueOnError,
+}
+
+impl From<CliFailurePolicy> for FailurePolicy {
+    fn from(value: CliFailurePolicy) -> Self {
+        match value {
+            CliFailurePolicy::FailFast => Self::FailFast,
+            CliFailurePolicy::ContinueOnError => Self::ContinueOnError,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
+pub enum CliRetryPolicy {
+    Idempotent,
+    AtMostOnce,
+}
+
+impl From<CliRetryPolicy> for RetryPolicy {
+    fn from(value: CliRetryPolicy) -> Self {
+        match value {
+            CliRetryPolicy::Idempotent => Self::Idempotent,
+            CliRetryPolicy::AtMostOnce => Self::AtMostOnce,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
+pub enum CliJobPriority {
+    Background,
+    Batch,
+    Interactive,
+}
+
+impl From<CliJobPriority> for JobPriority {
+    fn from(value: CliJobPriority) -> Self {
+        match value {
+            CliJobPriority::Background => Self::Background,
+            CliJobPriority::Batch => Self::Batch,
+            CliJobPriority::Interactive => Self::Interactive,
+        }
+    }
+}
+
 #[derive(Args, Debug)]
 pub struct NodeInitArgs {
     #[arg(long, value_enum)]
@@ -278,6 +334,42 @@ pub enum CacheAction {
 }
 
 #[derive(Args, Debug)]
+pub struct JobsArgs {
+    #[arg(long)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct SubmitPlacementArgs {
+    #[arg(long)]
+    pub os: Option<String>,
+    #[arg(long)]
+    pub arch: Option<String>,
+    #[arg(long)]
+    pub gpu: bool,
+    #[arg(long)]
+    pub node: Option<String>,
+    #[arg(long, value_enum, default_value = "container")]
+    pub sandbox: CliSandbox,
+    #[arg(long)]
+    pub image: Option<String>,
+    #[arg(long)]
+    pub sync: Option<PathBuf>,
+    #[arg(long)]
+    pub no_wait: bool,
+    #[arg(long, default_value_t = 60)]
+    pub wait: u64,
+    #[arg(long)]
+    pub cache: bool,
+    #[arg(long, value_enum, default_value = "interactive")]
+    pub priority: CliJobPriority,
+    #[arg(long, value_enum, default_value = "idempotent")]
+    pub retry_policy: CliRetryPolicy,
+    #[arg(long)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Args, Debug)]
 pub struct RunArgs {
     #[arg(long)]
     pub os: Option<String>,
@@ -297,8 +389,180 @@ pub struct RunArgs {
     pub no_wait: bool,
     #[arg(long, default_value_t = 60)]
     pub wait: u64,
+    #[arg(long)]
+    pub cache: bool,
+    #[arg(long, value_enum, default_value = "interactive")]
+    pub priority: CliJobPriority,
+    #[arg(long, value_enum, default_value = "idempotent")]
+    pub retry_policy: CliRetryPolicy,
+    #[arg(long)]
+    pub idempotency_key: Option<String>,
     #[arg(last = true, required = true)]
     pub command: Vec<String>,
+}
+
+impl RunArgs {
+    /// Projects `RunArgs` placement, cache, and wait flags into [`SubmitPlacementArgs`].
+    pub fn placement(&self) -> SubmitPlacementArgs {
+        SubmitPlacementArgs {
+            os: self.os.clone(),
+            arch: self.arch.clone(),
+            gpu: self.gpu,
+            node: self.node.clone(),
+            sandbox: self.sandbox,
+            image: self.image.clone(),
+            sync: self.sync.clone(),
+            no_wait: self.no_wait,
+            wait: self.wait,
+            cache: self.cache,
+            priority: self.priority,
+            retry_policy: self.retry_policy,
+            idempotency_key: self.idempotency_key.clone(),
+        }
+    }
+}
+
+#[derive(Args, Debug)]
+pub struct FanoutArgs {
+    #[arg(long, value_name = "PATH")]
+    pub spec: Option<PathBuf>,
+    #[arg(long = "shard", value_name = "ID=CMD")]
+    pub shards: Vec<String>,
+    #[arg(long, value_enum, default_value = "fail-fast")]
+    pub failure_policy: CliFailurePolicy,
+    #[command(flatten)]
+    pub placement: SubmitPlacementArgs,
+}
+
+#[derive(Args, Debug)]
+pub struct DagArgs {
+    #[arg(long, value_name = "PATH")]
+    pub spec: Option<PathBuf>,
+    #[arg(long = "shard", value_name = "ID=CMD")]
+    pub shards: Vec<String>,
+    #[arg(long = "edge", value_name = "PARENT->CHILD")]
+    pub edges: Vec<String>,
+    #[arg(long, value_enum, default_value = "fail-fast")]
+    pub failure_policy: CliFailurePolicy,
+    #[command(flatten)]
+    pub placement: SubmitPlacementArgs,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct SpecConstraintsInput {
+    #[serde(default)]
+    pub os: Option<String>,
+    #[serde(default)]
+    pub arch: Option<String>,
+    #[serde(default)]
+    pub required_runtimes: Vec<String>,
+    #[serde(default)]
+    pub gpu_required: Option<bool>,
+    #[serde(default)]
+    pub min_cpu_cores: Option<u32>,
+    #[serde(default)]
+    pub min_ram_bytes: Option<u64>,
+    #[serde(default)]
+    pub min_vram_bytes: Option<u64>,
+    #[serde(default)]
+    pub min_storage_bytes: Option<u64>,
+    #[serde(default)]
+    pub sandbox: Option<SandboxKind>,
+    #[serde(default)]
+    pub network_bridge: Option<bool>,
+    #[serde(default)]
+    pub pinned_node_id: Option<String>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+impl SpecConstraintsInput {
+    /// Applies non-null constraint overrides onto `base`.
+    pub fn apply_onto(&self, base: &ShardConstraints) -> ShardConstraints {
+        ShardConstraints {
+            os: self.os.clone().or_else(|| base.os.clone()),
+            arch: self.arch.clone().or_else(|| base.arch.clone()),
+            required_runtimes: if self.required_runtimes.is_empty() {
+                base.required_runtimes.clone()
+            } else {
+                self.required_runtimes.clone()
+            },
+            gpu_required: self.gpu_required.unwrap_or(base.gpu_required),
+            min_cpu_cores: self.min_cpu_cores.unwrap_or(base.min_cpu_cores),
+            min_ram_bytes: self.min_ram_bytes.unwrap_or(base.min_ram_bytes),
+            min_vram_bytes: self.min_vram_bytes.unwrap_or(base.min_vram_bytes),
+            min_storage_bytes: self.min_storage_bytes.unwrap_or(base.min_storage_bytes),
+            sandbox: self.sandbox.unwrap_or(base.sandbox),
+            network_bridge: self.network_bridge.unwrap_or(base.network_bridge),
+            pinned_node_id: self
+                .pinned_node_id
+                .clone()
+                .or_else(|| base.pinned_node_id.clone()),
+            timeout_secs: self.timeout_secs.or(base.timeout_secs),
+            ..base.clone()
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SpecShardInput {
+    pub id: String,
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub image: Option<String>,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    #[serde(default)]
+    pub estimated_ms: u64,
+    #[serde(default)]
+    pub max_attempts: Option<u32>,
+    #[serde(default)]
+    pub use_action_cache: Option<bool>,
+    #[serde(default)]
+    pub constraints: Option<SpecConstraintsInput>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FanoutSpecFile {
+    pub shards: Vec<SpecShardInput>,
+    #[serde(default)]
+    pub sync_root: Option<PathBuf>,
+    #[serde(default)]
+    pub constraints: Option<SpecConstraintsInput>,
+    #[serde(default)]
+    pub priority: Option<JobPriority>,
+    #[serde(default)]
+    pub failure_policy: Option<FailurePolicy>,
+    #[serde(default)]
+    pub retry_policy: Option<RetryPolicy>,
+    #[serde(default)]
+    pub queue_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+    #[serde(default)]
+    pub use_action_cache: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DagSpecFile {
+    pub shards: Vec<SpecShardInput>,
+    pub edges: Vec<ShardEdge>,
+    #[serde(default)]
+    pub sync_root: Option<PathBuf>,
+    #[serde(default)]
+    pub constraints: Option<SpecConstraintsInput>,
+    #[serde(default)]
+    pub priority: Option<JobPriority>,
+    #[serde(default)]
+    pub failure_policy: Option<FailurePolicy>,
+    #[serde(default)]
+    pub retry_policy: Option<RetryPolicy>,
+    #[serde(default)]
+    pub queue_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+    #[serde(default)]
+    pub use_action_cache: Option<bool>,
 }
 
 #[derive(Args, Debug)]
@@ -361,6 +625,120 @@ pub fn parse_byte_size(raw: &str) -> Result<u64, String> {
     };
     num.checked_mul(mult)
         .ok_or_else(|| format!("byte size overflow in `{raw}`"))
+}
+
+/// Splits a command string into argv tokens respecting single quotes, double quotes, and escapes.
+pub fn split_command_words(raw: &str) -> Result<Vec<String>, String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = raw.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            Some('"') => match ch {
+                '"' => quote = None,
+                '\\' => {
+                    if let Some(&next) = chars.peek()
+                        && matches!(next, '"' | '\\' | '$' | '`')
+                    {
+                        let _ = chars.next();
+                        current.push(next);
+                    } else {
+                        current.push('\\');
+                    }
+                }
+                _ => current.push(ch),
+            },
+            Some(_) => unreachable!(),
+            None => match ch {
+                '\'' | '"' => {
+                    in_token = true;
+                    quote = Some(ch);
+                }
+                '\\' => {
+                    in_token = true;
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    } else {
+                        return Err("trailing backslash in command".into());
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if in_token {
+                        words.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                }
+                c => {
+                    in_token = true;
+                    current.push(c);
+                }
+            },
+        }
+    }
+
+    if let Some(q) = quote {
+        return Err(format!("unclosed quote `{q}` in command"));
+    }
+    if in_token {
+        words.push(current);
+    }
+    if words.is_empty() {
+        return Err("command cannot be empty".into());
+    }
+    Ok(words)
+}
+
+/// Parses `--shard [ID=]COMMAND` into `(shard_id, argv)`.
+pub fn parse_shard_arg(raw: &str, default_index: usize) -> Result<(String, Vec<String>), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("--shard value cannot be empty".into());
+    }
+    if let Some((lhs, rhs)) = trimmed.split_once('=') {
+        let id = lhs.trim();
+        let rhs_trim = rhs.trim();
+        // Only treat `lhs=rhs` as `id=command` if `id` is a valid shard token without whitespace or slashes.
+        if !id.is_empty()
+            && !id.chars().any(char::is_whitespace)
+            && !id.contains('/')
+            && !id.contains('\\')
+            && id != "."
+            && id != ".."
+        {
+            let cmd = split_command_words(rhs_trim)
+                .map_err(|e| format!("invalid command for shard `{id}`: {e}"))?;
+            return Ok((id.to_owned(), cmd));
+        }
+    }
+    let id = format!("shard-{default_index}");
+    let cmd = split_command_words(trimmed)?;
+    Ok((id, cmd))
+}
+
+/// Parses `--edge PARENT->CHILD` into a validated [`ShardEdge`].
+pub fn parse_edge_arg(raw: &str) -> Result<ShardEdge, String> {
+    let (parent, child) = raw
+        .split_once("->")
+        .ok_or_else(|| format!("edge `{raw}` must use `PARENT->CHILD` syntax"))?;
+    let parent_id = parent.trim();
+    let child_id = child.trim();
+    if parent_id.is_empty() || child_id.is_empty() {
+        return Err(format!("edge `{raw}` cannot have empty shard IDs"));
+    }
+    Ok(ShardEdge {
+        parent_shard_id: parent_id.to_owned(),
+        child_shard_id: child_id.to_owned(),
+    })
 }
 
 #[cfg(test)]
@@ -480,5 +858,90 @@ mod tests {
             Commands::Mcp(m) => assert!(matches!(m.action, Some(McpAction::PrintConfig))),
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_unit4_fanout_dag_jobs_and_cache_flags() {
+        let jobs =
+            Cli::try_parse_from(["orbyn-compute", "jobs", "--limit", "25"]).expect("parse jobs");
+        match jobs.command {
+            Commands::Jobs(j) => assert_eq!(j.limit, Some(25)),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let run_cached = Cli::try_parse_from([
+            "orbyn-compute",
+            "run",
+            "--cache",
+            "--sandbox",
+            "process",
+            "--",
+            "echo",
+            "hi",
+        ])
+        .expect("parse run --cache");
+        match run_cached.command {
+            Commands::Run(r) => assert!(r.cache),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let fanout = Cli::try_parse_from([
+            "orbyn-compute",
+            "fanout",
+            "--cache",
+            "--failure-policy",
+            "continue-on-error",
+            "--shard",
+            "a=echo 'one two'",
+            "--shard",
+            "echo three",
+        ])
+        .expect("parse fanout");
+        match fanout.command {
+            Commands::Fanout(f) => {
+                assert!(f.placement.cache);
+                assert_eq!(f.failure_policy, CliFailurePolicy::ContinueOnError);
+                assert_eq!(f.shards.len(), 2);
+                assert_eq!(
+                    parse_shard_arg(&f.shards[0], 0).expect("s0"),
+                    ("a".into(), vec!["echo".into(), "one two".into()])
+                );
+                assert_eq!(
+                    parse_shard_arg(&f.shards[1], 1).expect("s1"),
+                    ("shard-1".into(), vec!["echo".into(), "three".into()])
+                );
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let dag = Cli::try_parse_from([
+            "orbyn-compute",
+            "dag",
+            "--shard",
+            "A=echo a",
+            "--shard",
+            "B=echo b",
+            "--edge",
+            "A->B",
+        ])
+        .expect("parse dag");
+        match dag.command {
+            Commands::Dag(d) => {
+                assert_eq!(d.shards.len(), 2);
+                assert_eq!(
+                    parse_edge_arg(&d.edges[0]).expect("edge"),
+                    ShardEdge {
+                        parent_shard_id: "A".into(),
+                        child_shard_id: "B".into(),
+                    }
+                );
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        assert!(split_command_words("").is_err());
+        assert!(split_command_words("echo 'unclosed").is_err());
+        assert!(parse_edge_arg("A-B").is_err());
+        assert!(parse_edge_arg("->B").is_err());
     }
 }

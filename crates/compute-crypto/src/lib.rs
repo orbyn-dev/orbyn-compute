@@ -34,6 +34,38 @@ pub const CONTEXT_LOG_V1: &str = "orbyn/compute/log/v1";
 pub const CONTEXT_WRAP_V1: &str = "orbyn/compute/wrap/v1";
 /// Domain-separation context for node WebSocket connect proofs.
 pub const CONNECT_CONTEXT: &str = "orbyn/compute-connect/v1";
+/// Domain-separation prefix for canonical Action Cache keys.
+pub const ACTION_KEY_DOMAIN_V1: &[u8] = b"orbyn/compute-action-key/v1";
+
+/// Computes a canonical 64-character lowercase BLAKE3 hex action cache key.
+///
+/// Sorts `parent_action_hashes` by `parent_shard_id`, length-prefixes every field with
+/// little-endian `u64`, and never transmits plaintext commands outside the client.
+pub fn compute_action_key_hash(
+    cmd_canonical_bytes: &[u8],
+    workspace_root_blake3_hex: &str,
+    constraints_canonical_bytes: &[u8],
+    parent_action_hashes: &[(&str, &str)],
+) -> String {
+    let mut parents: Vec<(&str, &str)> = parent_action_hashes.to_vec();
+    parents.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
+
+    let mut hasher = blake3::Hasher::new();
+    let push = |h: &mut blake3::Hasher, data: &[u8]| {
+        h.update(&(data.len() as u64).to_le_bytes());
+        h.update(data);
+    };
+    push(&mut hasher, ACTION_KEY_DOMAIN_V1);
+    push(&mut hasher, cmd_canonical_bytes);
+    push(&mut hasher, workspace_root_blake3_hex.as_bytes());
+    push(&mut hasher, constraints_canonical_bytes);
+    hasher.update(&(parents.len() as u64).to_le_bytes());
+    for (parent_id, parent_hash) in parents {
+        push(&mut hasher, parent_id.as_bytes());
+        push(&mut hasher, parent_hash.as_bytes());
+    }
+    hasher.finalize().to_hex().to_string()
+}
 
 /// Errors raised during key generation, sealing, opening, signing, or key wrapping.
 /// Error strings never contain secret key material or plaintext.
@@ -812,5 +844,31 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn action_key_hash_is_canonical_and_order_independent_for_parents() {
+        let h1 = compute_action_key_hash(
+            br#"{"command":["cargo","test"]}"#,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            br#"{"sandbox":"container"}"#,
+            &[("b", "hash-b"), ("a", "hash-a")],
+        );
+        let h2 = compute_action_key_hash(
+            br#"{"command":["cargo","test"]}"#,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            br#"{"sandbox":"container"}"#,
+            &[("a", "hash-a"), ("b", "hash-b")],
+        );
+        assert_eq!(h1, h2);
+        assert_eq!(h1.len(), 64);
+
+        let h_diff = compute_action_key_hash(
+            br#"{"command":["cargo","test","--release"]}"#,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            br#"{"sandbox":"container"}"#,
+            &[("a", "hash-a"), ("b", "hash-b")],
+        );
+        assert_ne!(h1, h_diff);
     }
 }

@@ -182,6 +182,24 @@ pub enum NodeClientMessage {
     },
 }
 
+/// Reference to a completed parent shard's encrypted CAS output staged into `.orbyn-deps/<parent_shard_id>/`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct ShardOutputRef {
+    pub parent_shard_id: String,
+    pub output_digest: CasDigest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub source_job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub source_submitter_device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub source_wrapped_key: Option<WrappedKeyEnvelope>,
+}
+
 /// WebSocket messages pushed from the Compute Hub to a worker node.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -202,6 +220,8 @@ pub enum NodeServerMessage {
         shard: Box<ShardSpec>,
         wrapped_key: Box<WrappedKeyEnvelope>,
         sealed_manifest_b64: String,
+        #[serde(default)]
+        parent_outputs: Vec<ShardOutputRef>,
     },
     LeaseRenewAck {
         job_id: String,
@@ -283,6 +303,42 @@ pub struct ShardStatusView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub cache_hit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cached_from_job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cached_submitter_device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cached_wrapped_keys: Vec<WrappedKeyEnvelope>,
+}
+
+/// Compact summary entry returned by `GET /v1/jobs`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct JobSummaryView {
+    pub job_id: String,
+    pub state: JobState,
+    pub kind: JobKind,
+    pub priority: JobPriority,
+    pub shard_count: u32,
+    pub completed_shards: u32,
+    pub failed_shards: u32,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub completed_at: Option<String>,
+}
+
+/// `GET /v1/jobs` response.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct JobListResponse {
+    pub jobs: Vec<JobSummaryView>,
 }
 
 /// `GET /v1/jobs/{id}` response.

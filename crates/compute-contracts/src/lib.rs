@@ -184,6 +184,7 @@ mod tests {
                 signature: "c2ln".into(),
             }),
             sealed_manifest_b64: "bWFuaWZlc3Q".into(),
+            parent_outputs: Vec::new(),
         };
         let server_json = serde_json::to_string(&server_msg).expect("serialize server msg");
         let parsed_server: NodeServerMessage =
@@ -244,12 +245,36 @@ mod tests {
             "assigned_device_id",
             "output_digest",
             "exit_code",
+            "cached_from_job_id",
+            "cached_submitter_device_id",
+            "cached_wrapped_keys",
         ] {
             assert!(
                 !shard_obj.contains_key(key),
                 "key `{key}` should be omitted"
             );
         }
+
+        let output_ref_val = serde_json::to_value(ShardOutputRef::default()).expect("output ref");
+        let output_ref_obj = output_ref_val.as_object().expect("object");
+        for key in [
+            "source_job_id",
+            "source_submitter_device_id",
+            "source_wrapped_key",
+        ] {
+            assert!(
+                !output_ref_obj.contains_key(key),
+                "key `{key}` should be omitted"
+            );
+        }
+
+        let job_summary_val = serde_json::to_value(JobSummaryView::default()).expect("job summary");
+        assert!(
+            !job_summary_val
+                .as_object()
+                .expect("object")
+                .contains_key("completed_at")
+        );
 
         let job_status_val =
             serde_json::to_value(JobStatusResponse::default()).expect("job status");

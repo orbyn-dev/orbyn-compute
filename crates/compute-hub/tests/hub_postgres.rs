@@ -13,11 +13,11 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Utc;
 use compute_contracts::{
     ActiveLeaseRef, CasDigest, CasMissingRequest, CasMissingResponse, DeviceRole, FailurePolicy,
-    JobKind, JobPriority, JobSpec, JobState, JobStatusResponse, LogsPageResponse, NodeBudget,
-    NodeCapabilities, NodeClientMessage, NodeConnectProof, NodeControlAction, NodeListResponse,
-    NodeServerMessage, NodeStatus, PolitenessMode, RemoteBudgetUpdateRequest,
-    RemoteNodeControlRequest, RetryPolicy, SandboxKind, ShardConstraints, ShardSpec, ShardState,
-    SubmitJobRequest, SubmitJobResponse, WrappedKeyEnvelope,
+    JobKind, JobListResponse, JobPriority, JobSpec, JobState, JobStatusResponse, LogsPageResponse,
+    NodeBudget, NodeCapabilities, NodeClientMessage, NodeConnectProof, NodeControlAction,
+    NodeListResponse, NodeServerMessage, NodeStatus, PolitenessMode, RemoteBudgetUpdateRequest,
+    RemoteNodeControlRequest, RetryPolicy, SandboxKind, ShardConstraints, ShardEdge, ShardSpec,
+    ShardState, SubmitJobRequest, SubmitJobResponse, WrappedKeyEnvelope,
 };
 use compute_crypto::{DeviceKeys, MAX_CHUNK_BYTES, sign_connect_proof};
 use compute_hub::{
@@ -83,10 +83,12 @@ async fn setup_clean_db() -> (String, PgPool) {
     let cfg = test_config(url.clone(), std::env::temp_dir().join("unused"));
     let pool = connect_pool(&cfg).await.expect("connect pool");
     migrate(&pool).await.expect("migrate");
-    sqlx::query("TRUNCATE nodes, jobs, cas_objects, shard_duration_stats RESTART IDENTITY CASCADE")
-        .execute(&pool)
-        .await
-        .expect("truncate");
+    sqlx::query(
+        "TRUNCATE nodes, jobs, cas_objects, cas_scoped_objects, shard_duration_stats, action_cache RESTART IDENTITY CASCADE",
+    )
+    .execute(&pool)
+    .await
+    .expect("truncate");
     (url, pool)
 }
 
@@ -314,6 +316,7 @@ fn sample_submit_request(
                 estimated_ms: 100,
                 max_attempts: 2,
                 constraints,
+                ..ShardSpec::default()
             }],
             edges: vec![],
         },
@@ -1290,5 +1293,355 @@ async fn reconnect_after_startup_grace_keeps_unexpired_lease_and_offline_budget_
         }
         other => panic!("expected LeaseRevoked for stale ref, got {other:?}"),
     }
+    let _ = ws2.close(None).await;
+}
+
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn list_jobs_action_cache_and_load_parent_outputs_enforce_e2e_invariants() {
+    let _guard = db_guard().lock().await;
+    let (url, pool) = setup_clean_db().await;
+    let hub =
+        start_hub_with_config(test_config(url, temp_cas_dir("unit4-hub")), pool.clone()).await;
+    let client = reqwest::Client::new();
+
+    let _sub1 = register_device(&hub.verifier, "tok-sub1", "acct-1", "laptop-1");
+    let _sub2 = register_device(&hub.verifier, "tok-sub2", "acct-1", "laptop-2");
+    let n1_keys = register_device(&hub.verifier, "tok-n1", "acct-1", "n1");
+    let n2_keys = register_device(&hub.verifier, "tok-n2", "acct-1", "n2");
+
+    let (mut ws1, _, _) = connect_and_auth_node(
+        &hub,
+        "tok-n1",
+        "acct-1",
+        "n1",
+        &n1_keys,
+        DeviceRole::Node,
+        ready_budget(true),
+        vec![],
+    )
+    .await;
+    let (mut ws2, _, _) = connect_and_auth_node(
+        &hub,
+        "tok-n2",
+        "acct-1",
+        "n2",
+        &n2_keys,
+        DeviceRole::Node,
+        ready_budget(true),
+        vec![],
+    )
+    .await;
+
+    let digest_hex = "c".repeat(64);
+    hub.state
+        .cas
+        .put_chunk(&pool, "acct-1", &digest_hex, b"sealed-manifest-bytes")
+        .await
+        .expect("put cas");
+
+    let make_dag_req = |recipients: Vec<String>, action_a: &str, action_b: &str| {
+        let wrapped_keys = recipients
+            .iter()
+            .map(|d| WrappedKeyEnvelope {
+                device_id: d.clone(),
+                ephemeral_public: "ZXBo".into(),
+                ciphertext: format!("ct-{d}"),
+                sender_signing_key: "c2s".into(),
+                signature: "c2ln".into(),
+            })
+            .collect();
+        SubmitJobRequest {
+            job: JobSpec {
+                kind: JobKind::Dag,
+                priority: JobPriority::Batch,
+                queue_timeout_secs: 30,
+                wrapped_key_recipients: recipients,
+                shards: vec![
+                    ShardSpec {
+                        shard_id: "a".into(),
+                        shard_index: 0,
+                        use_action_cache: true,
+                        action_key_hash: action_a.into(),
+                        ..ShardSpec::default()
+                    },
+                    ShardSpec {
+                        shard_id: "b".into(),
+                        shard_index: 1,
+                        use_action_cache: true,
+                        action_key_hash: action_b.into(),
+                        ..ShardSpec::default()
+                    },
+                ],
+                edges: vec![ShardEdge {
+                    parent_shard_id: "a".into(),
+                    child_shard_id: "b".into(),
+                }],
+                ..JobSpec::default()
+            },
+            wrapped_keys,
+            sealed_manifest: "bWFuaWZlc3Q".into(),
+        }
+    };
+
+    // Job 1 wraps for laptop-1, laptop-2, n1, n2; executes shard a then b.
+    let job1_req = make_dag_req(
+        vec![
+            "laptop-1".into(),
+            "laptop-2".into(),
+            "n1".into(),
+            "n2".into(),
+        ],
+        "act-a-v1",
+        "act-b-v1",
+    );
+    let sub1_resp: SubmitJobResponse = client
+        .post(format!("{}/v1/jobs", hub.base_url))
+        .bearer_auth("tok-sub1")
+        .json(&job1_req)
+        .send()
+        .await
+        .expect("submit job1")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(sub1_resp.state, JobState::Queued);
+
+    // Wait for shard `a` to be leased on either ws1 or ws2.
+    let (lease_a, active_ws_for_a) = tokio::select! {
+        msg = next_ws_msg(&mut ws1) => match msg {
+            NodeServerMessage::LeaseAssign { lease, .. } => (lease, 1),
+            other => panic!("unexpected ws1 msg: {other:?}"),
+        },
+        msg = next_ws_msg(&mut ws2) => match msg {
+            NodeServerMessage::LeaseAssign { lease, .. } => (lease, 2),
+            other => panic!("unexpected ws2 msg: {other:?}"),
+        },
+    };
+    assert_eq!(lease_a.shard_id, "a");
+    let dev_a = if active_ws_for_a == 1 { "n1" } else { "n2" };
+    db::update_shard_progress(
+        &pool,
+        dev_a,
+        &sub1_resp.job_id,
+        "a",
+        lease_a.lease_id,
+        ShardState::Staging,
+    )
+    .await
+    .expect("staging a");
+    db::update_shard_progress(
+        &pool,
+        dev_a,
+        &sub1_resp.job_id,
+        "a",
+        lease_a.lease_id,
+        ShardState::Running,
+    )
+    .await
+    .expect("running a");
+    db::complete_shard(
+        &pool,
+        dev_a,
+        &sub1_resp.job_id,
+        "a",
+        lease_a.lease_id,
+        Some(CasDigest {
+            blake3_hex: digest_hex.clone(),
+            size_bytes: 21,
+        }),
+        40,
+    )
+    .await
+    .expect("complete a");
+    hub.state.notify_scheduler();
+
+    let (lease_b, active_ws_for_b) = tokio::select! {
+        msg = next_ws_msg(&mut ws1) => match msg {
+            NodeServerMessage::LeaseAssign { lease, parent_outputs, .. } => {
+                assert_eq!(parent_outputs.len(), 1);
+                assert_eq!(parent_outputs[0].parent_shard_id, "a");
+                assert!(parent_outputs[0].source_job_id.is_none());
+                (lease, 1)
+            }
+            other => panic!("unexpected ws1 b: {other:?}"),
+        },
+        msg = next_ws_msg(&mut ws2) => match msg {
+            NodeServerMessage::LeaseAssign { lease, parent_outputs, .. } => {
+                assert_eq!(parent_outputs.len(), 1);
+                assert_eq!(parent_outputs[0].parent_shard_id, "a");
+                assert!(parent_outputs[0].source_job_id.is_none());
+                (lease, 2)
+            }
+            other => panic!("unexpected ws2 b: {other:?}"),
+        },
+    };
+    assert_eq!(lease_b.shard_id, "b");
+    let dev_b = if active_ws_for_b == 1 { "n1" } else { "n2" };
+    db::update_shard_progress(
+        &pool,
+        dev_b,
+        &sub1_resp.job_id,
+        "b",
+        lease_b.lease_id,
+        ShardState::Staging,
+    )
+    .await
+    .expect("staging b");
+    db::update_shard_progress(
+        &pool,
+        dev_b,
+        &sub1_resp.job_id,
+        "b",
+        lease_b.lease_id,
+        ShardState::Running,
+    )
+    .await
+    .expect("running b");
+    db::complete_shard(
+        &pool,
+        dev_b,
+        &sub1_resp.job_id,
+        "b",
+        lease_b.lease_id,
+        None,
+        30,
+    )
+    .await
+    .expect("complete b");
+
+    // Job 2 by laptop-2 (already covered by Job 1 wrapped_keys) -> fixed-point cache hit on BOTH a and b!
+    let job2_req = make_dag_req(vec!["laptop-2".into(), "n1".into()], "act-a-v1", "act-b-v1");
+    let sub2_resp: SubmitJobResponse = client
+        .post(format!("{}/v1/jobs", hub.base_url))
+        .bearer_auth("tok-sub2")
+        .json(&job2_req)
+        .send()
+        .await
+        .expect("submit job2")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(sub2_resp.state, JobState::Completed);
+    assert!(sub2_resp.shards.iter().all(|s| s.cache_hit));
+    assert_eq!(
+        sub2_resp.shards[0].cached_from_job_id.as_deref(),
+        Some(sub1_resp.job_id.as_str())
+    );
+    assert_eq!(
+        sub2_resp.shards[0].cached_submitter_device_id.as_deref(),
+        Some("laptop-1")
+    );
+
+    // Job 3: `a` hits cache, `b` misses (`act-b-v2`) -> load_parent_outputs gives ONLY target_device_id envelope!
+    let job3_req = make_dag_req(vec!["laptop-2".into(), "n2".into()], "act-a-v1", "act-b-v2");
+    let sub3_resp: SubmitJobResponse = client
+        .post(format!("{}/v1/jobs", hub.base_url))
+        .bearer_auth("tok-sub2")
+        .json(&job3_req)
+        .send()
+        .await
+        .expect("submit job3")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(sub3_resp.state, JobState::Queued);
+    assert!(sub3_resp.shards[0].cache_hit);
+    assert!(!sub3_resp.shards[1].cache_hit);
+
+    let parent_refs = db::load_parent_outputs(&pool, &sub3_resp.job_id, "b", "n2")
+        .await
+        .expect("load parent outputs");
+    assert_eq!(parent_refs.len(), 1);
+    assert_eq!(
+        parent_refs[0].source_job_id.as_deref(),
+        Some(sub1_resp.job_id.as_str())
+    );
+    assert_eq!(
+        parent_refs[0]
+            .source_wrapped_key
+            .as_ref()
+            .expect("single wrapped key")
+            .device_id,
+        "n2"
+    );
+
+    // Job 4 includes uncovered recipient `n3` -> cache MISS!
+    let mut n3_keys = register_device(&hub.verifier, "tok-n3", "acct-1", "n3");
+    let _ = &mut n3_keys;
+    db::upsert_connected_node(
+        &pool,
+        "acct-1",
+        "n3",
+        DeviceRole::Node,
+        &ready_caps(),
+        ready_budget(true),
+    )
+    .await
+    .expect("upsert n3");
+    let job4_req = make_dag_req(
+        vec!["laptop-1".into(), "n1".into(), "n3".into()],
+        "act-a-v1",
+        "act-b-v2",
+    );
+    let sub4_resp: SubmitJobResponse = client
+        .post(format!("{}/v1/jobs", hub.base_url))
+        .bearer_auth("tok-sub1")
+        .json(&job4_req)
+        .send()
+        .await
+        .expect("submit job4")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(sub4_resp.state, JobState::Queued);
+    assert!(!sub4_resp.shards[0].cache_hit);
+
+    // Expire CAS blob -> Job 5 misses `a` (`output_digest_json` non-null requires unexpired CAS blob).
+    sqlx::query(
+        "UPDATE cas_objects SET expires_at = now() - interval '1 second' WHERE blake3_hash = $1",
+    )
+    .bind(&digest_hex)
+    .execute(&pool)
+    .await
+    .expect("expire cas");
+    let job5_req = make_dag_req(vec!["laptop-1".into(), "n1".into()], "act-a-v1", "act-b-v2");
+    let sub5_resp: SubmitJobResponse = client
+        .post(format!("{}/v1/jobs", hub.base_url))
+        .bearer_auth("tok-sub1")
+        .json(&job5_req)
+        .send()
+        .await
+        .expect("submit job5")
+        .json()
+        .await
+        .expect("json");
+    assert!(!sub5_resp.shards[0].cache_hit);
+
+    // GET /v1/jobs?limit=2 returns jobs ordered by created_at DESC.
+    let list_resp: JobListResponse = client
+        .get(format!("{}/v1/jobs?limit=2", hub.base_url))
+        .bearer_auth("tok-sub1")
+        .send()
+        .await
+        .expect("list jobs")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(list_resp.jobs.len(), 2);
+    assert_eq!(list_resp.jobs[0].job_id, sub5_resp.job_id);
+    assert_eq!(list_resp.jobs[1].job_id, sub4_resp.job_id);
+
+    // sweep_expired_action_cache removes expired action_cache rows.
+    sqlx::query("UPDATE action_cache SET expires_at = now() - interval '1 second'")
+        .execute(&pool)
+        .await
+        .expect("expire action cache");
+    let swept = db::sweep_expired_action_cache(&pool)
+        .await
+        .expect("sweep action cache");
+    assert!(swept >= 1);
+
+    let _ = ws1.close(None).await;
     let _ = ws2.close(None).await;
 }

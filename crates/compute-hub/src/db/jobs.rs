@@ -4,8 +4,9 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use compute_contracts::{
-    JobSpec, JobStatusResponse, LogsPageResponse, SealedLogFrameView, ShardState, ShardStatusView,
-    SubmitJobRequest, SubmitJobResponse, WrappedKeyEnvelope,
+    JobListResponse, JobSpec, JobStatusResponse, JobSummaryView, LogsPageResponse,
+    SealedLogFrameView, ShardState, ShardStatusView, SubmitJobRequest, SubmitJobResponse,
+    WrappedKeyEnvelope,
 };
 use compute_core::scheduler::admit_job;
 use sqlx::{PgPool, Postgres, Transaction};
@@ -48,6 +49,10 @@ struct ShardViewRow {
     assigned_device_id: Option<String>,
     output_digest_json: Option<serde_json::Value>,
     exit_code: Option<i32>,
+    cache_hit: bool,
+    cached_from_job_id: Option<String>,
+    cached_submitter_device_id: Option<String>,
+    cached_wrapped_keys_json: Option<serde_json::Value>,
 }
 
 fn map_shard_view(row: ShardViewRow) -> Result<ShardStatusView, HubError> {
@@ -56,6 +61,12 @@ fn map_shard_view(row: ShardViewRow) -> Result<ShardStatusView, HubError> {
         .map(serde_json::from_value)
         .transpose()
         .map_err(|e| HubError::Internal(format!("invalid output_digest_json: {e}")))?;
+    let cached_wrapped_keys: Vec<WrappedKeyEnvelope> = row
+        .cached_wrapped_keys_json
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| HubError::Internal(format!("invalid cached_wrapped_keys_json: {e}")))?
+        .unwrap_or_default();
     Ok(ShardStatusView {
         shard_id: row.shard_id,
         shard_index: u32::try_from(row.shard_index).unwrap_or(0),
@@ -66,12 +77,18 @@ fn map_shard_view(row: ShardViewRow) -> Result<ShardStatusView, HubError> {
         assigned_device_id: row.assigned_device_id,
         output_digest,
         exit_code: row.exit_code,
+        cache_hit: row.cache_hit,
+        cached_from_job_id: row.cached_from_job_id,
+        cached_submitter_device_id: row.cached_submitter_device_id,
+        cached_wrapped_keys,
     })
 }
 
 async fn load_shard_views(pool: &PgPool, job_id: &str) -> Result<Vec<ShardStatusView>, HubError> {
     let rows: Vec<ShardViewRow> = sqlx::query_as(
-        "SELECT shard_id, shard_index, state, attempt, max_attempts, lease_id, assigned_device_id, output_digest_json, exit_code
+        "SELECT shard_id, shard_index, state, attempt, max_attempts, lease_id, assigned_device_id,
+                output_digest_json, exit_code, cache_hit, cached_from_job_id,
+                cached_submitter_device_id, cached_wrapped_keys_json
          FROM shards
          WHERE job_id = $1
          ORDER BY shard_index ASC, shard_id ASC",
@@ -262,9 +279,10 @@ pub async fn submit_job(
         sqlx::query(
             "INSERT INTO shards (
                  job_id, shard_id, shard_index, shard_key_hash, state, constraints_json,
-                 deps_remaining_count, estimated_ms, attempt, max_attempts
+                 deps_remaining_count, estimated_ms, attempt, max_attempts,
+                 use_action_cache, action_key_hash
              )
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, $9)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, $9, $10, $11)",
         )
         .bind(&job.job_id)
         .bind(&shard.shard_id)
@@ -275,6 +293,8 @@ pub async fn submit_job(
         .bind(deps)
         .bind(i64::try_from(est_ms).unwrap_or(i64::MAX))
         .bind(i32::try_from(shard.max_attempts).unwrap_or(2))
+        .bind(shard.use_action_cache)
+        .bind(&shard.action_key_hash)
         .execute(&mut *tx)
         .await?;
     }
@@ -292,18 +312,82 @@ pub async fn submit_job(
         .await?;
     }
 
+    let final_state =
+        super::resolve_ready_action_cache_hits_in_tx(&mut tx, account_id, &job.job_id).await?;
     tx.commit().await?;
 
     let shards = load_shard_views(pool, &job.job_id).await?;
     Ok((
         SubmitJobResponse {
             job_id: job.job_id,
-            state: decision.job_state,
+            state: final_state,
             replayed: false,
             shards,
         },
         true,
     ))
+}
+
+#[derive(sqlx::FromRow)]
+struct JobSummaryRow {
+    job_id: String,
+    state: String,
+    kind: String,
+    priority: String,
+    shard_count: i64,
+    completed_shards: i64,
+    failed_shards: i64,
+    created_at: DateTime<Utc>,
+    completed_at: Option<DateTime<Utc>>,
+}
+
+/// Lists recent jobs for `account_id` ordered by `created_at DESC` (`limit` defaults to 50, capped at 200).
+pub async fn list_jobs(
+    pool: &PgPool,
+    account_id: &str,
+    requested_limit: Option<usize>,
+) -> Result<JobListResponse, HubError> {
+    let limit = requested_limit.unwrap_or(50).clamp(1, 200);
+    let limit_i64 = i64::try_from(limit).unwrap_or(50);
+    let rows: Vec<JobSummaryRow> = sqlx::query_as(
+        "SELECT j.id AS job_id,
+                j.state,
+                j.kind,
+                j.priority,
+                COUNT(s.shard_id)::BIGINT AS shard_count,
+                COUNT(*) FILTER (WHERE s.state = 'completed')::BIGINT AS completed_shards,
+                COUNT(*) FILTER (WHERE s.state IN ('failed', 'unknown_outcome', 'timed_out'))::BIGINT AS failed_shards,
+                j.created_at,
+                j.completed_at
+         FROM jobs j
+         LEFT JOIN shards s ON s.job_id = j.id
+         WHERE j.account_id = $1
+         GROUP BY j.id
+         ORDER BY j.created_at DESC, j.id DESC
+         LIMIT $2",
+    )
+    .bind(account_id)
+    .bind(limit_i64)
+    .fetch_all(pool)
+    .await?;
+
+    let mut jobs = Vec::with_capacity(rows.len());
+    for row in rows {
+        jobs.push(JobSummaryView {
+            job_id: row.job_id,
+            state: parse_job_state(&row.state)?,
+            kind: parse_job_kind(&row.kind)?,
+            priority: parse_priority(&row.priority)?,
+            shard_count: u32::try_from(row.shard_count).unwrap_or(0),
+            completed_shards: u32::try_from(row.completed_shards).unwrap_or(0),
+            failed_shards: u32::try_from(row.failed_shards).unwrap_or(0),
+            created_at: row.created_at.to_rfc3339_opts(SecondsFormat::Millis, true),
+            completed_at: row
+                .completed_at
+                .map(|t| t.to_rfc3339_opts(SecondsFormat::Millis, true)),
+        });
+    }
+    Ok(JobListResponse { jobs })
 }
 
 pub async fn get_job_status(

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -14,11 +14,12 @@ use compute_contracts::{
 };
 use compute_core::dag::DagPlan;
 use compute_core::scheduler::{AdmissionError, admit_job, order_shards_lpt, select_node};
-use compute_crypto::{
-    JobKey, ManifestInputFile, SealedPayload, validate_relative_path, verify_file_chunks,
-};
+use compute_crypto::{JobKey, ManifestInputFile, SealedPayload, validate_relative_path};
 use compute_node::client::FileJobKeyStore;
-use compute_node::worker::{EncryptedShardCommand, prepare_and_upload_job, unwrap_envelope};
+use compute_node::worker::{
+    EncryptedShardCommand, download_and_verify_artifacts_with_keys, prepare_and_upload_job,
+    unwrap_envelope,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
@@ -183,6 +184,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             "env": { "type": "object", "additionalProperties": { "type": "string" } },
             "estimated_ms": { "type": "integer", "minimum": 0 },
             "max_attempts": { "type": "integer", "minimum": 1 },
+            "use_action_cache": { "type": "boolean" },
             "constraints": constraints_schema
         }
     });
@@ -241,7 +243,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "priority": { "type": "string", "enum": ["background", "batch", "interactive"] },
                     "retry_policy": { "type": "string", "enum": ["idempotent", "at_most_once"] },
                     "queue_timeout_secs": { "type": "integer", "minimum": 0 },
-                    "idempotency_key": { "type": "string" }
+                    "idempotency_key": { "type": "string" },
+                    "use_action_cache": { "type": "boolean" }
                 }
             }),
         },
@@ -259,7 +262,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "failure_policy": { "type": "string", "enum": ["fail_fast", "continue_on_error"] },
                     "retry_policy": { "type": "string", "enum": ["idempotent", "at_most_once"] },
                     "queue_timeout_secs": { "type": "integer", "minimum": 0 },
-                    "idempotency_key": { "type": "string" }
+                    "idempotency_key": { "type": "string" },
+                    "use_action_cache": { "type": "boolean" }
                 }
             }),
         },
@@ -285,7 +289,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "failure_policy": { "type": "string", "enum": ["fail_fast", "continue_on_error"] },
                     "retry_policy": { "type": "string", "enum": ["idempotent", "at_most_once"] },
                     "queue_timeout_secs": { "type": "integer", "minimum": 0 },
-                    "idempotency_key": { "type": "string" }
+                    "idempotency_key": { "type": "string" },
+                    "use_action_cache": { "type": "boolean" }
                 }
             }),
         },
@@ -423,6 +428,8 @@ struct RunInput {
     queue_timeout_secs: Option<u64>,
     #[serde(default)]
     idempotency_key: Option<String>,
+    #[serde(default)]
+    use_action_cache: bool,
 }
 
 #[derive(Deserialize)]
@@ -437,6 +444,8 @@ struct ShardInput {
     estimated_ms: u64,
     #[serde(default = "default_max_attempts")]
     max_attempts: u32,
+    #[serde(default)]
+    use_action_cache: Option<bool>,
     #[serde(default)]
     constraints: Option<ConstraintsInput>,
 }
@@ -462,6 +471,8 @@ struct FanoutInput {
     queue_timeout_secs: Option<u64>,
     #[serde(default)]
     idempotency_key: Option<String>,
+    #[serde(default)]
+    use_action_cache: bool,
 }
 
 #[derive(Deserialize)]
@@ -482,6 +493,8 @@ struct DagInput {
     queue_timeout_secs: Option<u64>,
     #[serde(default)]
     idempotency_key: Option<String>,
+    #[serde(default)]
+    use_action_cache: bool,
 }
 
 #[derive(Deserialize)]
@@ -631,6 +644,7 @@ pub async fn handle_compute_run(
     let shard = ShardSpec {
         shard_id: shard_id.clone(),
         shard_index: 0,
+        use_action_cache: input.use_action_cache,
         constraints: c,
         ..ShardSpec::default()
     };
@@ -676,7 +690,8 @@ pub async fn handle_compute_fanout(
         .constraints
         .map(|c| c.into_shard_constraints(&ShardConstraints::default()))
         .unwrap_or_default();
-    let (shards, cmds) = build_shard_specs_and_cmds(input.shards, &default_c)?;
+    let (shards, cmds) =
+        build_shard_specs_and_cmds(input.shards, &default_c, input.use_action_cache)?;
 
     submit_prepared_job(
         backend,
@@ -708,7 +723,8 @@ pub async fn handle_compute_dag(
         .constraints
         .map(|c| c.into_shard_constraints(&ShardConstraints::default()))
         .unwrap_or_default();
-    let (shards, cmds) = build_shard_specs_and_cmds(input.shards, &default_c)?;
+    let (shards, cmds) =
+        build_shard_specs_and_cmds(input.shards, &default_c, input.use_action_cache)?;
 
     // Validate DAG structure before sealing/uploading any CAS chunks.
     let _ = DagPlan::build(&shards, &input.edges)?;
@@ -734,6 +750,7 @@ pub async fn handle_compute_dag(
 fn build_shard_specs_and_cmds(
     inputs: Vec<ShardInput>,
     default_c: &ShardConstraints,
+    default_use_action_cache: bool,
 ) -> Result<(Vec<ShardSpec>, HashMap<String, EncryptedShardCommand>), McpError> {
     if inputs.is_empty() {
         return Err(McpError::InvalidParams(
@@ -777,6 +794,7 @@ fn build_shard_specs_and_cmds(
             shard_index: u32::try_from(idx).unwrap_or(0),
             estimated_ms: item.estimated_ms,
             max_attempts: item.max_attempts.max(1),
+            use_action_cache: item.use_action_cache.unwrap_or(default_use_action_cache),
             constraints: c,
             ..ShardSpec::default()
         });
@@ -989,70 +1007,26 @@ pub async fn handle_compute_artifacts(
     }
 
     let identity = backend.load_identity()?;
+    let device_keys = identity.decode_keys()?;
     let job_key = resolve_job_key(backend, key_store, &input.job_id, Some(&status)).await?;
     let cas = backend.cas_transport()?;
+    let peer_keys = backend.peer_key_resolver()?;
     let out_root = Path::new(&input.output_dir);
-    std::fs::create_dir_all(out_root)?;
 
-    let multi_shard = status.shards.len() > 1;
-    let mut files_written: usize = 0;
-    let mut bytes_written: u64 = 0;
+    let downloaded = download_and_verify_artifacts_with_keys(
+        cas.as_ref(),
+        &identity.account_id,
+        &status,
+        &job_key,
+        out_root,
+        Some((&identity.device_id, &device_keys, peer_keys.as_ref())),
+    )
+    .await?;
 
-    for shard in &status.shards {
-        let Some(digest) = &shard.output_digest else {
-            continue;
-        };
-        let shard_root = if multi_shard {
-            validate_relative_path(&shard.shard_id)?;
-            out_root.join(&shard.shard_id)
-        } else {
-            out_root.to_path_buf()
-        };
-
-        let manifest_bytes = cas.get_chunk(&digest.blake3_hex).await?;
-        let sealed_manifest = SealedPayload::from_bytes(&manifest_bytes)?;
-        let manifest = job_key.open_manifest(
-            &identity.account_id,
-            &input.job_id,
-            &digest.blake3_hex,
-            &sealed_manifest,
-        )?;
-
-        for entry in &manifest.entries {
-            validate_relative_path(&entry.path)?;
-            let mut chunk_bufs = Vec::with_capacity(entry.chunks.len());
-            for chunk in &entry.chunks {
-                let sealed_chunk_bytes = cas.get_chunk(&chunk.blake3_hex).await?;
-                let sealed_chunk = SealedPayload::from_bytes(&sealed_chunk_bytes)?;
-                let opened = job_key.open_chunk(
-                    &identity.account_id,
-                    &input.job_id,
-                    &chunk.blake3_hex,
-                    &sealed_chunk,
-                )?;
-                chunk_bufs.push(opened);
-            }
-            let chunk_refs: Vec<&[u8]> = chunk_bufs.iter().map(Vec::as_slice).collect();
-            verify_file_chunks(entry, &chunk_refs)?;
-
-            let dest = safe_join(&shard_root, &entry.path)?;
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let mut file_bytes = Vec::with_capacity(usize::try_from(entry.size_bytes).unwrap_or(0));
-            for buf in chunk_bufs {
-                file_bytes.extend_from_slice(&buf);
-            }
-            std::fs::write(&dest, &file_bytes)?;
-            #[cfg(unix)]
-            if entry.executable {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755));
-            }
-            files_written += 1;
-            bytes_written = bytes_written.saturating_add(entry.size_bytes);
-        }
-    }
+    let files_written: usize = downloaded.iter().map(|d| d.files_written.len()).sum();
+    let bytes_written: u64 = downloaded
+        .iter()
+        .fold(0u64, |acc, d| acc.saturating_add(d.bytes_written));
 
     Ok(json!({
         "job_id": status.job_id,
@@ -1131,15 +1105,6 @@ async fn resolve_job_key(
     .await?;
     key_store.insert(job_id, key.clone()).await;
     Ok(key)
-}
-
-fn safe_join(root: &Path, rel: &str) -> Result<PathBuf, McpError> {
-    validate_relative_path(rel)?;
-    let mut out = root.to_path_buf();
-    for seg in rel.split('/') {
-        out.push(seg);
-    }
-    Ok(out)
 }
 
 fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {

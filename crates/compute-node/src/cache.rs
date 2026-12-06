@@ -10,6 +10,8 @@ use compute_crypto::CasIntegrityError;
 use crate::error::NodeError;
 use crate::platform::{host_free_disk_bytes, set_restrictive_file_permissions};
 
+const MAX_WARM_DIGESTS: usize = 256;
+
 /// Probe returning free bytes on the filesystem hosting `path`.
 pub trait DiskSpaceProbe: Send + Sync {
     fn free_bytes(&self, path: &Path) -> u64;
@@ -374,12 +376,23 @@ impl CasStore {
         })
     }
 
-    /// Lists all cached BLAKE3 hex digests for scheduler warm-cache affinity reporting.
+    /// Lists up to 256 most-recently-used cached BLAKE3 hex digests sorted lexically
+    /// for scheduler warm-cache affinity reporting.
     pub fn warm_digests(&self) -> Vec<String> {
         let Ok(guard) = self.index.lock() else {
             return Vec::new();
         };
-        let mut digests: Vec<String> = guard.blobs.keys().cloned().collect();
+        let mut entries: Vec<(u64, &str)> = guard
+            .blobs
+            .iter()
+            .map(|(hex, meta)| (meta.last_used_seq, hex.as_str()))
+            .collect();
+        entries.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        let mut digests: Vec<String> = entries
+            .into_iter()
+            .take(MAX_WARM_DIGESTS)
+            .map(|(_, hex)| hex.to_owned())
+            .collect();
         digests.sort();
         digests
     }
@@ -447,6 +460,45 @@ mod tests {
         store.unpin(&h1).expect("unpin");
         let reclaimed = store.prune(None, 250, 1000).expect("prune");
         assert_eq!(reclaimed, 100);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn warm_digests_bounds_to_256_mru_sorted_lexically() {
+        let dir = temp_dir();
+        let probe = Arc::new(MockDiskProbe {
+            free: AtomicU64::new(100_000_000),
+        });
+        let store = CasStore::open_with_probe(&dir, probe).expect("open");
+
+        let mut inserted_hashes = Vec::new();
+        for i in 0..270u32 {
+            let data = i.to_le_bytes();
+            let hex = blake3::hash(&data).to_hex().to_string();
+            store
+                .put_verified(&hex, &data, 10 * 1024 * 1024)
+                .expect("put");
+            inserted_hashes.push(hex);
+        }
+
+        // Touch the very first (oldest) blob so it becomes MRU and must survive the 256 cap.
+        let touched = inserted_hashes[0].clone();
+        let _ = store.get_verified(&touched).expect("touch oldest");
+
+        let warm = store.warm_digests();
+        assert_eq!(warm.len(), 256);
+        assert!(
+            warm.contains(&touched),
+            "MRU touched digest must be retained"
+        );
+        assert!(
+            !warm.contains(&inserted_hashes[1]),
+            "oldest untouched digest must be excluded beyond 256 cap"
+        );
+        let mut sorted_copy = warm.clone();
+        sorted_copy.sort();
+        assert_eq!(warm, sorted_copy, "warm_digests must be sorted lexically");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

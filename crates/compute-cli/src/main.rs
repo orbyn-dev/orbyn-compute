@@ -8,14 +8,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use clap::Parser;
 use compute_contracts::{
-    DeviceRole, JobKind, JobPriority, JobSpec, JobState, LocalIpcRequest, NodeBudget,
-    NodeControlAction, NodeStatus, ShardConstraints, ShardSpec,
+    DeviceRole, FailurePolicy, JobKind, JobPriority, JobSpec, JobState, LocalIpcRequest,
+    NodeBudget, NodeControlAction, NodeStatus, RetryPolicy, ShardConstraints, ShardEdge, ShardSpec,
 };
-use compute_crypto::{DevicePublic, ManifestInputFile};
+use compute_core::dag::DagPlan;
+use compute_crypto::ManifestInputFile;
 use compute_node::cache::CasStore;
 use compute_node::client::{
     EngineAuthClient, FileJobKeyStore, FileKeyStore, HttpEngineClient, HubHttpClient, KeyStore,
@@ -29,16 +28,17 @@ use compute_node::runner::{ContainerRunner, PolicyRunner, ProcessRunner, Sandbox
 use compute_node::service::{install_service, service_status, uninstall_service};
 use compute_node::worker::{
     EncryptedShardCommand, EnginePeerResolver, PeerKeyResolver, WorkerConfig, WorkerRuntime,
-    decrypt_all_job_logs, download_and_verify_artifacts, new_workspace_scratch_dir,
-    prepare_and_upload_job,
+    decrypt_all_job_logs, download_and_verify_artifacts_with_keys, new_workspace_scratch_dir,
+    prepare_and_upload_job, trusted_recipients_from_devices,
 };
 use serde::Serialize;
 use tokio::sync::{RwLock, watch};
 use uuid::Uuid;
 
 use cli::{
-    Cli, Commands, DeviceAction, HubSubcommand, LimitsSubcommand, McpAction, NodeSubcommand,
-    ShareToggle, parse_byte_size,
+    Cli, Commands, DagSpecFile, DeviceAction, FanoutSpecFile, HubSubcommand, LimitsSubcommand,
+    McpAction, NodeSubcommand, ShareToggle, SpecShardInput, SubmitPlacementArgs, parse_byte_size,
+    parse_edge_arg, parse_shard_arg,
 };
 
 #[tokio::main]
@@ -503,66 +503,14 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             );
         }
         Commands::Run(args) => {
-            let store = FileKeyStore::new(&keystore_path);
-            let identity = store
-                .load()?
-                .ok_or("not signed in; run `orbyn-compute login` first")?;
-            let keys = identity.decode_keys()?;
-            let engine = HttpEngineClient::new(&identity.engine_url)?;
-            let devices = engine.list_devices(&identity.session_token).await?;
-            let mut recipients: Vec<(String, DevicePublic)> = Vec::new();
-            for dev in devices {
-                if dev.state != "trusted" {
-                    continue;
-                }
-                if let (Ok(sig), Ok(agr)) =
-                    (B64.decode(&dev.signing_key), B64.decode(&dev.agreement_key))
-                    && let (Ok(signing), Ok(agreement)) =
-                        (sig.as_slice().try_into(), agr.as_slice().try_into())
-                {
-                    recipients.push((dev.id, DevicePublic { signing, agreement }));
-                }
-            }
-            if !recipients.iter().any(|(id, _)| id == &identity.device_id) {
-                recipients.push((identity.device_id.clone(), keys.public()));
-            }
-
-            let mut synced: Vec<(String, bool, Vec<u8>)> = Vec::new();
-            if let Some(sync_dir) = &args.sync {
-                collect_dir(sync_dir, sync_dir, &mut synced)?;
-            }
-            let input_refs: Vec<ManifestInputFile<'_>> = synced
-                .iter()
-                .map(|(path, exec, bytes)| ManifestInputFile {
-                    path,
-                    executable: *exec,
-                    data: bytes,
-                })
-                .collect();
-
-            let job_id = format!("job_{}", Uuid::now_v7());
+            let placement = args.placement();
             let shard_id = "shard-0".to_string();
-            let job = JobSpec {
-                job_id: job_id.clone(),
-                account_id: identity.account_id.clone(),
-                submitter_device_id: identity.device_id.clone(),
-                kind: JobKind::Single,
-                priority: JobPriority::Interactive,
-                queue_timeout_secs: if args.no_wait { 0 } else { args.wait },
-                shards: vec![ShardSpec {
-                    shard_id: shard_id.clone(),
-                    shard_index: 0,
-                    constraints: ShardConstraints {
-                        os: args.os,
-                        arch: args.arch,
-                        gpu_required: args.gpu,
-                        sandbox: args.sandbox.into(),
-                        pinned_node_id: args.node,
-                        ..ShardConstraints::default()
-                    },
-                    ..ShardSpec::default()
-                }],
-                ..JobSpec::default()
+            let shard = ShardSpec {
+                shard_id: shard_id.clone(),
+                shard_index: 0,
+                use_action_cache: placement.cache,
+                constraints: constraints_from_placement(&placement),
+                ..ShardSpec::default()
             };
             let cmds = HashMap::from([(
                 shard_id,
@@ -572,25 +520,180 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     env: Vec::new(),
                 },
             )]);
-
-            let hub = HubHttpClient::new(&identity.hub_url, &identity.session_token)?;
-            let (submit_req, job_key, _) =
-                prepare_and_upload_job(&job, &keys, &recipients, &input_refs, &cmds, &hub).await?;
-            let resp = hub.submit_job(&submit_req).await?;
-            let key_dir = resolve_data_dir(&policy_path, &data_dir).await;
-            FileJobKeyStore::new(&key_dir).save_key(&resp.job_id, &job_key)?;
-            print_output(
+            submit_cli_job(
                 json_mode,
-                &resp,
-                &format!("submitted job {} (state={:?})", resp.job_id, resp.state),
-            );
+                &keystore_path,
+                &policy_path,
+                &data_dir,
+                JobKind::Single,
+                placement.priority.into(),
+                placement.retry_policy.into(),
+                FailurePolicy::FailFast,
+                if placement.no_wait { 0 } else { placement.wait },
+                placement.idempotency_key.clone(),
+                placement.sync.as_deref(),
+                vec![shard],
+                Vec::new(),
+                cmds,
+            )
+            .await?;
         }
-        Commands::Jobs => {
-            print_output(
+        Commands::Fanout(args) => {
+            let mut base_constraints = constraints_from_placement(&args.placement);
+            let mut priority: JobPriority = args.placement.priority.into();
+            let mut retry_policy: RetryPolicy = args.placement.retry_policy.into();
+            let mut failure_policy: FailurePolicy = args.failure_policy.into();
+            let mut queue_timeout_secs = if args.placement.no_wait {
+                0
+            } else {
+                args.placement.wait
+            };
+            let mut idempotency_key = args.placement.idempotency_key.clone();
+            let mut sync_root = args.placement.sync.clone();
+
+            let (shards, cmds) = if let Some(spec_path) = &args.spec {
+                if !args.shards.is_empty() {
+                    return Err("cannot combine --spec with --shard flags".into());
+                }
+                let raw = std::fs::read_to_string(spec_path)?;
+                let spec: FanoutSpecFile = serde_json::from_str(&raw)?;
+                if let Some(c) = &spec.constraints {
+                    base_constraints = c.apply_onto(&base_constraints);
+                }
+                priority = spec.priority.unwrap_or(priority);
+                retry_policy = spec.retry_policy.unwrap_or(retry_policy);
+                failure_policy = spec.failure_policy.unwrap_or(failure_policy);
+                if let Some(qt) = spec.queue_timeout_secs {
+                    queue_timeout_secs = qt;
+                }
+                idempotency_key = spec.idempotency_key.or(idempotency_key);
+                sync_root = sync_root.or(spec.sync_root);
+                build_shards_from_spec(
+                    spec.shards,
+                    &base_constraints,
+                    args.placement.image.as_deref(),
+                    spec.use_action_cache.unwrap_or(args.placement.cache),
+                )?
+            } else {
+                build_shards_from_flags(
+                    &args.shards,
+                    &base_constraints,
+                    args.placement.image.as_deref(),
+                    args.placement.cache,
+                )?
+            };
+
+            submit_cli_job(
                 json_mode,
-                &serde_json::json!({ "message": "use `orbyn-compute status <job_id>` to inspect a job" }),
-                "use `orbyn-compute status <job_id>` to inspect a job",
-            );
+                &keystore_path,
+                &policy_path,
+                &data_dir,
+                JobKind::Fanout,
+                priority,
+                retry_policy,
+                failure_policy,
+                queue_timeout_secs,
+                idempotency_key,
+                sync_root.as_deref(),
+                shards,
+                Vec::new(),
+                cmds,
+            )
+            .await?;
+        }
+        Commands::Dag(args) => {
+            let mut base_constraints = constraints_from_placement(&args.placement);
+            let mut priority: JobPriority = args.placement.priority.into();
+            let mut retry_policy: RetryPolicy = args.placement.retry_policy.into();
+            let mut failure_policy: FailurePolicy = args.failure_policy.into();
+            let mut queue_timeout_secs = if args.placement.no_wait {
+                0
+            } else {
+                args.placement.wait
+            };
+            let mut idempotency_key = args.placement.idempotency_key.clone();
+            let mut sync_root = args.placement.sync.clone();
+
+            let (shards, edges, cmds) = if let Some(spec_path) = &args.spec {
+                if !args.shards.is_empty() || !args.edges.is_empty() {
+                    return Err("cannot combine --spec with --shard or --edge flags".into());
+                }
+                let raw = std::fs::read_to_string(spec_path)?;
+                let spec: DagSpecFile = serde_json::from_str(&raw)?;
+                if let Some(c) = &spec.constraints {
+                    base_constraints = c.apply_onto(&base_constraints);
+                }
+                priority = spec.priority.unwrap_or(priority);
+                retry_policy = spec.retry_policy.unwrap_or(retry_policy);
+                failure_policy = spec.failure_policy.unwrap_or(failure_policy);
+                if let Some(qt) = spec.queue_timeout_secs {
+                    queue_timeout_secs = qt;
+                }
+                idempotency_key = spec.idempotency_key.or(idempotency_key);
+                sync_root = sync_root.or(spec.sync_root);
+                let (s, c) = build_shards_from_spec(
+                    spec.shards,
+                    &base_constraints,
+                    args.placement.image.as_deref(),
+                    spec.use_action_cache.unwrap_or(args.placement.cache),
+                )?;
+                (s, spec.edges, c)
+            } else {
+                let (s, c) = build_shards_from_flags(
+                    &args.shards,
+                    &base_constraints,
+                    args.placement.image.as_deref(),
+                    args.placement.cache,
+                )?;
+                let mut e: Vec<ShardEdge> = Vec::with_capacity(args.edges.len());
+                for raw in &args.edges {
+                    e.push(parse_edge_arg(raw)?);
+                }
+                (s, e, c)
+            };
+
+            let _ = DagPlan::build(&shards, &edges)?;
+            submit_cli_job(
+                json_mode,
+                &keystore_path,
+                &policy_path,
+                &data_dir,
+                JobKind::Dag,
+                priority,
+                retry_policy,
+                failure_policy,
+                queue_timeout_secs,
+                idempotency_key,
+                sync_root.as_deref(),
+                shards,
+                edges,
+                cmds,
+            )
+            .await?;
+        }
+        Commands::Jobs(args) => {
+            let hub = load_hub_client(&keystore_path)?;
+            let resp = hub.list_jobs(args.limit).await?;
+            let human = if resp.jobs.is_empty() {
+                "no jobs found".to_owned()
+            } else {
+                resp.jobs
+                    .iter()
+                    .map(|j| {
+                        format!(
+                            "{}  {:?}  {:?}  {}/{} shards  {}",
+                            j.job_id,
+                            j.kind,
+                            j.state,
+                            j.completed_shards,
+                            j.shard_count,
+                            j.created_at
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            print_output(json_mode, &resp, &human);
         }
         Commands::Status { job_id } => {
             let hub = load_hub_client(&keystore_path)?;
@@ -685,13 +788,17 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     )
                 })?;
             let hub = HubHttpClient::new(&identity.hub_url, &identity.session_token)?;
+            let keys = identity.decode_keys()?;
+            let engine = Arc::new(HttpEngineClient::new(&identity.engine_url)?);
+            let peer_keys = EnginePeerResolver::new(engine, &identity)?;
             let status = hub.get_job(&args.job_id).await?;
-            let downloaded = download_and_verify_artifacts(
+            let downloaded = download_and_verify_artifacts_with_keys(
                 &hub,
                 &identity.account_id,
                 &status,
                 &job_key,
                 &args.output,
+                Some((&identity.device_id, &keys, &peer_keys)),
             )
             .await?;
             let total_files: usize = downloaded.iter().map(|s| s.files_written.len()).sum();
@@ -762,6 +869,171 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn constraints_from_placement(p: &SubmitPlacementArgs) -> ShardConstraints {
+    ShardConstraints {
+        os: p.os.clone(),
+        arch: p.arch.clone(),
+        gpu_required: p.gpu,
+        sandbox: p.sandbox.into(),
+        pinned_node_id: p.node.clone(),
+        ..ShardConstraints::default()
+    }
+}
+
+type PreparedShards = (Vec<ShardSpec>, HashMap<String, EncryptedShardCommand>);
+
+fn build_shards_from_spec(
+    specs: Vec<SpecShardInput>,
+    default_constraints: &ShardConstraints,
+    default_image: Option<&str>,
+    default_use_action_cache: bool,
+) -> Result<PreparedShards, Box<dyn std::error::Error>> {
+    if specs.is_empty() {
+        return Err("spec must contain at least one shard".into());
+    }
+    let mut shards = Vec::with_capacity(specs.len());
+    let mut cmds = HashMap::with_capacity(specs.len());
+    for (idx, item) in specs.into_iter().enumerate() {
+        if item.id.trim().is_empty() {
+            return Err("shard id cannot be empty".into());
+        }
+        if cmds.contains_key(&item.id) {
+            return Err(format!("duplicate shard id `{}`", item.id).into());
+        }
+        if item.command.is_empty() {
+            return Err(format!("shard `{}` command cannot be empty", item.id).into());
+        }
+        let constraints = item
+            .constraints
+            .map(|ci| ci.apply_onto(default_constraints))
+            .unwrap_or_else(|| default_constraints.clone());
+        let mut env_pairs: Vec<(String, String)> = item.env.into_iter().collect();
+        env_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        cmds.insert(
+            item.id.clone(),
+            EncryptedShardCommand {
+                image: item.image.or_else(|| default_image.map(str::to_owned)),
+                command: item.command,
+                env: env_pairs,
+            },
+        );
+        shards.push(ShardSpec {
+            shard_id: item.id,
+            shard_index: u32::try_from(idx).unwrap_or(0),
+            estimated_ms: item.estimated_ms,
+            max_attempts: item.max_attempts.unwrap_or(2).max(1),
+            use_action_cache: item.use_action_cache.unwrap_or(default_use_action_cache),
+            constraints,
+            ..ShardSpec::default()
+        });
+    }
+    Ok((shards, cmds))
+}
+
+fn build_shards_from_flags(
+    raw_shards: &[String],
+    default_constraints: &ShardConstraints,
+    default_image: Option<&str>,
+    use_action_cache: bool,
+) -> Result<PreparedShards, Box<dyn std::error::Error>> {
+    if raw_shards.is_empty() {
+        return Err("specify either --spec <file> or one or more --shard entries".into());
+    }
+    let mut shards = Vec::with_capacity(raw_shards.len());
+    let mut cmds = HashMap::with_capacity(raw_shards.len());
+    for (idx, raw) in raw_shards.iter().enumerate() {
+        let (id, command) = parse_shard_arg(raw, idx)?;
+        if cmds.contains_key(&id) {
+            return Err(format!("duplicate shard id `{id}`").into());
+        }
+        cmds.insert(
+            id.clone(),
+            EncryptedShardCommand {
+                image: default_image.map(str::to_owned),
+                command,
+                env: Vec::new(),
+            },
+        );
+        shards.push(ShardSpec {
+            shard_id: id,
+            shard_index: u32::try_from(idx).unwrap_or(0),
+            use_action_cache,
+            constraints: default_constraints.clone(),
+            ..ShardSpec::default()
+        });
+    }
+    Ok((shards, cmds))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn submit_cli_job(
+    json_mode: bool,
+    keystore_path: &Path,
+    policy_path: &Path,
+    data_dir: &Path,
+    kind: JobKind,
+    priority: JobPriority,
+    retry_policy: RetryPolicy,
+    failure_policy: FailurePolicy,
+    queue_timeout_secs: u64,
+    idempotency_key: Option<String>,
+    sync_root: Option<&Path>,
+    shards: Vec<ShardSpec>,
+    edges: Vec<ShardEdge>,
+    cmds: HashMap<String, EncryptedShardCommand>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let store = FileKeyStore::new(keystore_path);
+    let identity = store
+        .load()?
+        .ok_or("not signed in; run `orbyn-compute login` first")?;
+    let keys = identity.decode_keys()?;
+    let engine = HttpEngineClient::new(&identity.engine_url)?;
+    let devices = engine.list_devices(&identity.session_token).await?;
+    let recipients = trusted_recipients_from_devices(&devices, &identity.device_id, keys.public());
+
+    let mut synced: Vec<(String, bool, Vec<u8>)> = Vec::new();
+    if let Some(sync_dir) = sync_root {
+        collect_dir(sync_dir, sync_dir, &mut synced)?;
+    }
+    let input_refs: Vec<ManifestInputFile<'_>> = synced
+        .iter()
+        .map(|(path, exec, bytes)| ManifestInputFile {
+            path,
+            executable: *exec,
+            data: bytes,
+        })
+        .collect();
+
+    let job_id = format!("job_{}", Uuid::now_v7());
+    let job = JobSpec {
+        job_id,
+        account_id: identity.account_id.clone(),
+        submitter_device_id: identity.device_id.clone(),
+        kind,
+        priority,
+        retry_policy,
+        failure_policy,
+        queue_timeout_secs,
+        idempotency_key,
+        shards,
+        edges,
+        ..JobSpec::default()
+    };
+
+    let hub = HubHttpClient::new(&identity.hub_url, &identity.session_token)?;
+    let (submit_req, job_key, _) =
+        prepare_and_upload_job(&job, &keys, &recipients, &input_refs, &cmds, &hub).await?;
+    let resp = hub.submit_job(&submit_req).await?;
+    let key_dir = resolve_data_dir(policy_path, data_dir).await;
+    FileJobKeyStore::new(&key_dir).save_key(&resp.job_id, &job_key)?;
+    print_output(
+        json_mode,
+        &resp,
+        &format!("submitted job {} (state={:?})", resp.job_id, resp.state),
+    );
+    Ok(())
+}
+
 fn load_hub_client(keystore_path: &Path) -> Result<HubHttpClient, Box<dyn std::error::Error>> {
     let store = FileKeyStore::new(keystore_path);
     let id = store
@@ -817,10 +1089,18 @@ fn collect_dir(
         let entry = entry?;
         let path = entry.path();
         let name = entry.file_name();
-        if name == ".git" || name == "target" || name == "node_modules" {
+        if name == ".git"
+            || name == "target"
+            || name == "node_modules"
+            || name == ".orbyn"
+            || name == ".orbyn-deps"
+        {
             continue;
         }
-        let meta = entry.metadata()?;
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
         if meta.is_dir() {
             collect_dir(root, &path, out)?;
         } else if meta.is_file() {

@@ -9,14 +9,15 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use compute_contracts::{
     ActiveLeaseRef, CasDigest, DeviceRole, JobSpec, JobStatusResponse, LeaseGrant,
-    LogsPageResponse, MerkleManifest, NodeClientMessage, NodeConnectProof, NodeControlAction,
-    NodeServerMessage, ShardFailureKind, ShardSpec, ShardState, SubmitJobRequest,
-    WrappedKeyEnvelope,
+    LogsPageResponse, MerkleManifest, NodeBudget, NodeClientMessage, NodeConnectProof,
+    NodeControlAction, NodeServerMessage, ShardEdge, ShardFailureKind, ShardOutputRef, ShardSpec,
+    ShardState, SubmitJobRequest, WrappedKeyEnvelope,
 };
+use compute_core::dag::DagPlan;
 use compute_crypto::{
-    CONTEXT_WRAP_V1, DeviceKeys, DevicePublic, JobKey, MAX_CHUNK_BYTES, ManifestInputFile,
-    SealedPayload, build_merkle_manifest, sign_connect_proof, unwrap_job_key, verify_file_chunks,
-    wrap_job_key,
+    CONTEXT_WRAP_V1, CasIntegrityError, DeviceKeys, DevicePublic, JobKey, MAX_CHUNK_BYTES,
+    ManifestInputFile, SealedPayload, build_merkle_manifest, compute_action_key_hash,
+    sign_connect_proof, unwrap_job_key, verify_file_chunks, wrap_job_key,
 };
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -28,7 +29,8 @@ use zeroize::Zeroizing;
 
 use crate::cache::CasStore;
 use crate::client::{
-    BoxFuture, CasTransport, EngineAuthClient, HubHttpClient, StoredDeviceIdentity, validate_ws_url,
+    BoxFuture, CasTransport, EngineAuthClient, EngineDeviceRecord, HubHttpClient,
+    StoredDeviceIdentity, validate_ws_url,
 };
 use crate::error::NodeError;
 use crate::platform::{clamp_budget_to_host, probe_capabilities};
@@ -255,6 +257,79 @@ pub fn shard_command_manifest_path(shard_id: &str) -> String {
     format!(".orbyn/shards/{shard_id}.json")
 }
 
+/// Builds the recipient list `(device_id, DevicePublic)` from Engine `/v1/devices` records,
+/// always ensuring `self_device_id` is present so the submitter can decrypt logs and artifacts.
+pub fn trusted_recipients_from_devices(
+    devices: &[EngineDeviceRecord],
+    self_device_id: &str,
+    self_public: DevicePublic,
+) -> Vec<(String, DevicePublic)> {
+    let mut recipients = Vec::new();
+    for dev in devices {
+        if dev.state != "trusted" {
+            continue;
+        }
+        if let (Ok(sig), Ok(agr)) = (B64.decode(&dev.signing_key), B64.decode(&dev.agreement_key))
+            && let (Ok(signing), Ok(agreement)) =
+                (sig.as_slice().try_into(), agr.as_slice().try_into())
+        {
+            recipients.push((dev.id.clone(), DevicePublic { signing, agreement }));
+        }
+    }
+    if !recipients.iter().any(|(id, _)| id == self_device_id) {
+        recipients.push((self_device_id.to_owned(), self_public));
+    }
+    recipients
+}
+
+/// Computes topological `action_key_hash` values across `shards` and `edges` and populates
+/// `shard.action_key_hash` for shards with `use_action_cache == true` (when not already set).
+pub fn populate_action_key_hashes(
+    shards: &mut [ShardSpec],
+    edges: &[ShardEdge],
+    cmds: &HashMap<String, EncryptedShardCommand>,
+    workspace_root_blake3_hex: &str,
+) -> Result<(), NodeError> {
+    let dag = DagPlan::build(shards, edges).map_err(|e| NodeError::InvalidInput(e.to_string()))?;
+    let idx_by_id: HashMap<String, usize> = shards
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.shard_id.clone(), i))
+        .collect();
+    let mut computed: HashMap<String, String> = HashMap::with_capacity(shards.len());
+
+    for shard_id in dag.topological_order() {
+        let Some(&idx) = idx_by_id.get(shard_id) else {
+            continue;
+        };
+        let mut canonical_cmd = cmds.get(shard_id).cloned().unwrap_or_default();
+        canonical_cmd.env.sort();
+        let cmd_bytes = serde_json::to_vec(&canonical_cmd)?;
+
+        let mut canonical_constraints = shards[idx].constraints.clone();
+        canonical_constraints.cache_affinity_digests.clear();
+        let constraints_bytes = serde_json::to_vec(&canonical_constraints)?;
+
+        let parent_hashes: Vec<(&str, &str)> = dag
+            .parents(shard_id)
+            .iter()
+            .filter_map(|pid| computed.get(pid).map(|h| (pid.as_str(), h.as_str())))
+            .collect();
+
+        let hash = compute_action_key_hash(
+            &cmd_bytes,
+            workspace_root_blake3_hex,
+            &constraints_bytes,
+            &parent_hashes,
+        );
+        if shards[idx].use_action_cache && shards[idx].action_key_hash.is_empty() {
+            shards[idx].action_key_hash = hash.clone();
+        }
+        computed.insert(shard_id.clone(), hash);
+    }
+    Ok(())
+}
+
 /// Builds, encrypts, and uploads workspace + command chunks for a [`SubmitJobRequest`].
 ///
 /// The Hub receives only `JobSpec`, per-recipient `WrappedKeyEnvelope`s, and sealed ciphertext.
@@ -266,6 +341,21 @@ pub async fn prepare_and_upload_job(
     shard_commands: &HashMap<String, EncryptedShardCommand>,
     cas: &dyn CasTransport,
 ) -> Result<(SubmitJobRequest, JobKey, MerkleManifest), NodeError> {
+    let mut job_with_manifest = job.clone();
+    if job_with_manifest
+        .shards
+        .iter()
+        .any(|s| s.use_action_cache && s.action_key_hash.is_empty())
+    {
+        let (workspace_manifest, _) = build_merkle_manifest(workspace_files, MAX_CHUNK_BYTES)?;
+        populate_action_key_hashes(
+            &mut job_with_manifest.shards,
+            &job_with_manifest.edges,
+            shard_commands,
+            &workspace_manifest.root_blake3_hex,
+        )?;
+    }
+
     let mut encoded_cmds: Vec<(String, Vec<u8>)> = Vec::with_capacity(shard_commands.len());
     for (shard_id, cmd) in shard_commands {
         let bytes = serde_json::to_vec(cmd)?;
@@ -284,7 +374,6 @@ pub async fn prepare_and_upload_job(
     let (manifest, plain_chunks) = build_merkle_manifest(&all_files, MAX_CHUNK_BYTES)?;
     let job_key = JobKey::generate()?;
 
-    let mut job_with_manifest = job.clone();
     job_with_manifest.manifest_digest = Some(CasDigest {
         blake3_hex: manifest.root_blake3_hex.clone(),
         size_bytes: manifest.total_bytes,
@@ -317,7 +406,7 @@ pub async fn prepare_and_upload_job(
             .map(|c| c.digest.blake3_hex.clone())
             .collect();
         let missing: HashSet<String> = cas
-            .missing_chunks(candidate_hashes)
+            .missing_chunks_scoped(&job_with_manifest.job_id, candidate_hashes)
             .await?
             .into_iter()
             .collect();
@@ -328,8 +417,12 @@ pub async fn prepare_and_upload_job(
                     &job_with_manifest.job_id,
                     &chunk.data,
                 )?;
-                cas.put_chunk(&chunk.digest.blake3_hex, sealed.payload.to_bytes())
-                    .await?;
+                cas.put_chunk_scoped(
+                    &job_with_manifest.job_id,
+                    &chunk.digest.blake3_hex,
+                    sealed.payload.to_bytes(),
+                )
+                .await?;
             }
         }
     }
@@ -378,6 +471,10 @@ impl Default for WorkerConfig {
 #[derive(Clone)]
 struct RunningLeaseHandle {
     lease_ref: ActiveLeaseRef,
+    cpu_cores: u32,
+    memory_bytes: u64,
+    vram_bytes: u64,
+    storage_bytes: u64,
     deadline_tx: watch::Sender<u64>,
     cancel_tx: watch::Sender<bool>,
 }
@@ -540,15 +637,7 @@ impl WorkerRuntime {
             signed_at_unix,
         )?;
 
-        let snap = self.policy.snapshot().await;
-        let disk_pressure = self.cache.disk_pressure(snap.ceiling.min_free_disk_bytes);
-        let caps = probe_capabilities(
-            self.config.docker_available,
-            self.cache.warm_digests(),
-            disk_pressure,
-        );
-        let budget = clamp_budget_to_host(&snap.active_budget, &caps);
-        let active_leases = self.active_lease_refs()?;
+        let (role, caps, budget, active_leases) = self.probe_status_snapshot().await?;
 
         let auth_msg = NodeClientMessage::Authenticate {
             proof: NodeConnectProof {
@@ -558,7 +647,7 @@ impl WorkerRuntime {
                 signed_at_unix,
                 signature_b64: B64.encode(sig),
                 bearer_token: None,
-                role: snap.role,
+                role,
                 capabilities: caps,
                 active_budget: budget,
                 active_leases,
@@ -660,11 +749,17 @@ impl WorkerRuntime {
         }
     }
 
-    async fn send_heartbeat<S>(&self, stream: &mut S) -> Result<(), NodeError>
-    where
-        S: Sink<Message> + Unpin,
-        S::Error: std::fmt::Display,
-    {
+    async fn probe_status_snapshot(
+        &self,
+    ) -> Result<
+        (
+            compute_contracts::DeviceRole,
+            compute_contracts::NodeCapabilities,
+            NodeBudget,
+            Vec<ActiveLeaseRef>,
+        ),
+        NodeError,
+    > {
         let snap = self.policy.snapshot().await;
         let disk_pressure = self.cache.disk_pressure(snap.ceiling.min_free_disk_bytes);
         let caps = probe_capabilities(
@@ -672,17 +767,49 @@ impl WorkerRuntime {
             self.cache.warm_digests(),
             disk_pressure,
         );
-        let budget = clamp_budget_to_host(&snap.active_budget, &caps);
-        let active_leases = self.active_lease_refs()?;
-        send_ws_json(
-            stream,
-            &NodeClientMessage::Heartbeat {
-                capabilities: caps,
-                active_budget: budget,
-                active_leases,
-            },
-        )
-        .await
+        let mut budget = clamp_budget_to_host(&snap.active_budget, &caps);
+        let (active_leases, used_cpu, used_mem, used_vram, used_storage) = {
+            let guard = self
+                .active_leases
+                .lock()
+                .map_err(|_| NodeError::Ipc("active_leases lock poisoned".into()))?;
+            let mut refs = Vec::with_capacity(guard.len());
+            let mut cpu = 0u32;
+            let mut mem = 0u64;
+            let mut vram = 0u64;
+            let mut storage = 0u64;
+            for h in guard.values() {
+                refs.push(h.lease_ref.clone());
+                cpu = cpu.saturating_add(h.cpu_cores);
+                mem = mem.saturating_add(h.memory_bytes);
+                vram = vram.saturating_add(h.vram_bytes);
+                storage = storage.saturating_add(h.storage_bytes);
+            }
+            (refs, cpu, mem, vram, storage)
+        };
+        budget.free_cpu_cores = budget.free_cpu_cores.saturating_sub(used_cpu);
+        budget.free_memory_bytes = budget.free_memory_bytes.saturating_sub(used_mem);
+        budget.free_vram_bytes = budget.free_vram_bytes.saturating_sub(used_vram);
+        budget.free_storage_bytes = budget.free_storage_bytes.saturating_sub(used_storage);
+        Ok((snap.role, caps, budget, active_leases))
+    }
+
+    async fn build_heartbeat_message(&self) -> Result<NodeClientMessage, NodeError> {
+        let (_role, caps, budget, active_leases) = self.probe_status_snapshot().await?;
+        Ok(NodeClientMessage::Heartbeat {
+            capabilities: caps,
+            active_budget: budget,
+            active_leases,
+        })
+    }
+
+    async fn send_heartbeat<S>(&self, stream: &mut S) -> Result<(), NodeError>
+    where
+        S: Sink<Message> + Unpin,
+        S::Error: std::fmt::Display,
+    {
+        let msg = self.build_heartbeat_message().await?;
+        send_ws_json(stream, &msg).await
     }
 
     async fn handle_server_message(&self, msg: NodeServerMessage) -> Result<(), NodeError> {
@@ -743,6 +870,7 @@ impl WorkerRuntime {
                 shard,
                 wrapped_key,
                 sealed_manifest_b64,
+                parent_outputs,
             } => {
                 let snap = self.policy.snapshot().await;
                 if snap.role == DeviceRole::Client {
@@ -779,7 +907,14 @@ impl WorkerRuntime {
                     return Ok(());
                 }
 
-                self.spawn_lease_task(*lease, *job, *shard, *wrapped_key, sealed_manifest_b64);
+                self.spawn_lease_task(
+                    *lease,
+                    *job,
+                    *shard,
+                    *wrapped_key,
+                    sealed_manifest_b64,
+                    parent_outputs,
+                );
             }
             NodeServerMessage::Challenge { .. }
             | NodeServerMessage::Authenticated { .. }
@@ -795,6 +930,7 @@ impl WorkerRuntime {
         shard: ShardSpec,
         wrapped_key: WrappedKeyEnvelope,
         sealed_manifest_b64: String,
+        parent_outputs: Vec<ShardOutputRef>,
     ) {
         let (deadline_tx, mut deadline_rx) = watch::channel(lease.expires_at_unix_ms);
         let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -805,6 +941,10 @@ impl WorkerRuntime {
                 shard_id: lease.shard_id.clone(),
                 lease_id: lease.lease_id,
             },
+            cpu_cores: shard.constraints.min_cpu_cores,
+            memory_bytes: shard.constraints.min_ram_bytes,
+            vram_bytes: shard.constraints.min_vram_bytes,
+            storage_bytes: shard.constraints.min_storage_bytes,
             deadline_tx,
             cancel_tx: cancel_tx.clone(),
         };
@@ -858,6 +998,7 @@ impl WorkerRuntime {
                     &shard,
                     &wrapped_key,
                     &sealed_manifest_b64,
+                    &parent_outputs,
                     cancel_rx.clone(),
                 )
                 .await;
@@ -871,6 +1012,9 @@ impl WorkerRuntime {
             match result {
                 Ok(LeaseExecutionOutcome::Completed(output_digest)) => {
                     if !*cancel_rx.borrow() {
+                        if let Ok(hb) = runtime.build_heartbeat_message().await {
+                            runtime.outgoing.push(hb);
+                        }
                         runtime.outgoing.push(NodeClientMessage::ShardCompleted {
                             job_id: lease.job_id,
                             shard_id: lease.shard_id,
@@ -886,6 +1030,9 @@ impl WorkerRuntime {
                     message,
                 }) => {
                     if !*cancel_rx.borrow() {
+                        if let Ok(hb) = runtime.build_heartbeat_message().await {
+                            runtime.outgoing.push(hb);
+                        }
                         runtime.outgoing.push(NodeClientMessage::ShardFailed {
                             job_id: lease.job_id,
                             shard_id: lease.shard_id,
@@ -906,6 +1053,9 @@ impl WorkerRuntime {
                 }
                 Err(err) => {
                     if !*cancel_rx.borrow() {
+                        if let Ok(hb) = runtime.build_heartbeat_message().await {
+                            runtime.outgoing.push(hb);
+                        }
                         let kind = match &err {
                             NodeError::Cas(_) | NodeError::Crypto(_) | NodeError::Auth(_) => {
                                 ShardFailureKind::BadDigest
@@ -926,6 +1076,7 @@ impl WorkerRuntime {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_leased_shard(
         &self,
         lease: &LeaseGrant,
@@ -933,6 +1084,7 @@ impl WorkerRuntime {
         shard: &ShardSpec,
         wrapped_key: &WrappedKeyEnvelope,
         sealed_manifest_b64: &str,
+        parent_outputs: &[ShardOutputRef],
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<LeaseExecutionOutcome, NodeError> {
         self.outgoing.push(NodeClientMessage::ShardProgress {
@@ -989,7 +1141,7 @@ impl WorkerRuntime {
             &sealed_manifest,
         )?;
 
-        // 3. Stage workspace in isolated directory and pin CAS chunks.
+        // 3. Stage workspace + parent DAG outputs in isolated directory and pin CAS chunks.
         let workspace_dir = self.workspace_root.join(format!(
             "{}-{}-{}",
             lease.job_id, lease.shard_id, lease.lease_id
@@ -1000,18 +1152,42 @@ impl WorkerRuntime {
         })?;
 
         let mut pinned_hashes = Vec::new();
-        let stage_res = self
-            .stage_manifest(
-                &job.account_id,
-                &job.job_id,
-                &shard.shard_id,
-                &job_key,
-                &manifest,
-                &workspace_dir,
-                policy.ceiling.max_storage_bytes,
-                &mut pinned_hashes,
-            )
-            .await;
+        let stage_res = async {
+            let cmd = self
+                .stage_manifest(
+                    &job.account_id,
+                    &job.job_id,
+                    &shard.shard_id,
+                    &job_key,
+                    &manifest,
+                    &workspace_dir,
+                    policy.ceiling.max_storage_bytes,
+                    &mut pinned_hashes,
+                )
+                .await?;
+            if (sealed_manifest_bytes.len() as u64) <= policy.ceiling.max_storage_bytes {
+                let _ = self.cache.put_unverified_blob(
+                    &manifest_digest.blake3_hex,
+                    &sealed_manifest_bytes,
+                    policy.ceiling.max_storage_bytes,
+                );
+            }
+            if !parent_outputs.is_empty() {
+                self.stage_parent_outputs(
+                    &device_keys,
+                    &job.account_id,
+                    &job.job_id,
+                    &job_key,
+                    parent_outputs,
+                    &workspace_dir,
+                    policy.ceiling.max_storage_bytes,
+                    &mut pinned_hashes,
+                )
+                .await?;
+            }
+            Ok::<EncryptedShardCommand, NodeError>(cmd)
+        }
+        .await;
 
         let exec_cmd = match stage_res {
             Ok(cmd) => cmd,
@@ -1104,6 +1280,7 @@ impl WorkerRuntime {
                             &job.job_id,
                             &job_key,
                             &workspace_dir,
+                            policy.ceiling.max_storage_bytes,
                         )
                         .await?;
                     LeaseExecutionOutcome::Completed(output_digest)
@@ -1134,19 +1311,18 @@ impl WorkerRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn stage_manifest(
+    async fn materialize_manifest_entries(
         &self,
         account_id: &str,
-        job_id: &str,
-        shard_id: &str,
-        job_key: &JobKey,
+        scope_job_id: &str,
+        scope_key: &JobKey,
         manifest: &MerkleManifest,
-        workspace_dir: &Path,
+        target_dir: &Path,
         max_storage_bytes: u64,
         pinned_hashes: &mut Vec<String>,
-    ) -> Result<EncryptedShardCommand, NodeError> {
+        command_spec_path: Option<&str>,
+    ) -> Result<Option<EncryptedShardCommand>, NodeError> {
         let mut command_spec: Option<EncryptedShardCommand> = None;
-        let cmd_path = shard_command_manifest_path(shard_id);
 
         for entry in &manifest.entries {
             let mut chunk_bufs: Vec<Vec<u8>> = Vec::with_capacity(entry.chunks.len());
@@ -1159,12 +1335,12 @@ impl WorkerRuntime {
                 } else {
                     let sealed_bytes = self
                         .cas_transport
-                        .get_chunk(&chunk_digest.blake3_hex)
+                        .get_chunk_scoped(scope_job_id, &chunk_digest.blake3_hex)
                         .await?;
                     let sealed = SealedPayload::from_bytes(&sealed_bytes)?;
-                    let opened = job_key.open_chunk(
+                    let opened = scope_key.open_chunk(
                         account_id,
-                        job_id,
+                        scope_job_id,
                         &chunk_digest.blake3_hex,
                         &sealed,
                     )?;
@@ -1178,10 +1354,9 @@ impl WorkerRuntime {
                 chunk_bufs.push(plaintext);
             }
 
-            let chunk_refs: Vec<&[u8]> = chunk_bufs.iter().map(Vec::as_slice).collect();
-            verify_file_chunks(entry, &chunk_refs)?;
-
-            if entry.path == cmd_path {
+            if command_spec_path == Some(entry.path.as_str()) {
+                let chunk_refs: Vec<&[u8]> = chunk_bufs.iter().map(Vec::as_slice).collect();
+                verify_file_chunks(entry, &chunk_refs)?;
                 let mut combined = Vec::new();
                 for buf in &chunk_bufs {
                     combined.extend_from_slice(buf);
@@ -1189,31 +1364,41 @@ impl WorkerRuntime {
                 command_spec = Some(serde_json::from_slice(&combined)?);
                 continue;
             }
-            if entry.path.starts_with(".orbyn/shards/") {
+            if command_spec_path.is_some() && entry.path.starts_with(".orbyn/shards/") {
                 continue;
             }
 
-            let target = safe_join(workspace_dir, &entry.path)?;
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent).map_err(|source| NodeError::Io {
-                    context: "create staged parent dir",
-                    source,
-                })?;
-            }
-            let mut full = Vec::with_capacity(usize::try_from(entry.size_bytes).unwrap_or(0));
-            for buf in chunk_bufs {
-                full.extend_from_slice(&buf);
-            }
-            std::fs::write(&target, &full).map_err(|source| NodeError::Io {
-                context: "write staged file",
-                source,
-            })?;
-            #[cfg(unix)]
-            if entry.executable {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755));
-            }
+            write_verified_entry(target_dir, entry, chunk_bufs)?;
         }
+
+        Ok(command_spec)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn stage_manifest(
+        &self,
+        account_id: &str,
+        job_id: &str,
+        shard_id: &str,
+        job_key: &JobKey,
+        manifest: &MerkleManifest,
+        workspace_dir: &Path,
+        max_storage_bytes: u64,
+        pinned_hashes: &mut Vec<String>,
+    ) -> Result<EncryptedShardCommand, NodeError> {
+        let cmd_path = shard_command_manifest_path(shard_id);
+        let command_spec = self
+            .materialize_manifest_entries(
+                account_id,
+                job_id,
+                job_key,
+                manifest,
+                workspace_dir,
+                max_storage_bytes,
+                pinned_hashes,
+                Some(&cmd_path),
+            )
+            .await?;
 
         command_spec.ok_or_else(|| {
             NodeError::InvalidInput(format!(
@@ -1222,12 +1407,127 @@ impl WorkerRuntime {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn stage_parent_outputs(
+        &self,
+        device_keys: &DeviceKeys,
+        account_id: &str,
+        job_id: &str,
+        job_key: &JobKey,
+        parent_outputs: &[ShardOutputRef],
+        workspace_dir: &Path,
+        max_storage_bytes: u64,
+        pinned_hashes: &mut Vec<String>,
+    ) -> Result<(), NodeError> {
+        let deps_root = workspace_dir.join(".orbyn-deps");
+        for parent_ref in parent_outputs {
+            validate_single_segment(&parent_ref.parent_shard_id)?;
+
+            let (scope_job_id, parent_key): (&str, JobKey) = if let Some(src_job_id) =
+                parent_ref.source_job_id.as_deref()
+            {
+                let src_sub = parent_ref
+                    .source_submitter_device_id
+                    .as_deref()
+                    .ok_or_else(|| {
+                        NodeError::InvalidInput(format!(
+                            "cached parent output `{}` missing source_submitter_device_id",
+                            parent_ref.parent_shard_id
+                        ))
+                    })?;
+                let src_env = parent_ref.source_wrapped_key.as_ref().ok_or_else(|| {
+                    NodeError::InvalidInput(format!(
+                        "cached parent output `{}` missing source_wrapped_key",
+                        parent_ref.parent_shard_id
+                    ))
+                })?;
+                if !src_env.device_id.is_empty() && src_env.device_id != self.identity.device_id {
+                    return Err(NodeError::Auth(format!(
+                        "parent output `{}` wrapped key targets `{}`, not `{}`",
+                        parent_ref.parent_shard_id, src_env.device_id, self.identity.device_id
+                    )));
+                }
+                let unwrapped = unwrap_envelope(
+                    device_keys,
+                    src_job_id,
+                    src_sub,
+                    src_env,
+                    self.peer_keys.as_ref(),
+                )
+                .await?;
+                (src_job_id, unwrapped)
+            } else {
+                (job_id, job_key.clone())
+            };
+
+            let manifest_hex = &parent_ref.output_digest.blake3_hex;
+            let cached_manifest = self.cache.get_raw(manifest_hex).ok().and_then(|raw| {
+                SealedPayload::from_bytes(&raw).ok().and_then(|sealed| {
+                    parent_key
+                        .open_manifest(account_id, scope_job_id, manifest_hex, &sealed)
+                        .ok()
+                })
+            });
+
+            let parent_manifest = if let Some(m) = cached_manifest {
+                m
+            } else {
+                let sealed_bytes = self
+                    .cas_transport
+                    .get_chunk_scoped(scope_job_id, manifest_hex)
+                    .await?;
+                let sealed = SealedPayload::from_bytes(&sealed_bytes)?;
+                let opened =
+                    parent_key.open_manifest(account_id, scope_job_id, manifest_hex, &sealed)?;
+                if (sealed_bytes.len() as u64) <= max_storage_bytes {
+                    let _ = self.cache.put_unverified_blob(
+                        manifest_hex,
+                        &sealed_bytes,
+                        max_storage_bytes,
+                    );
+                }
+                opened
+            };
+
+            if parent_manifest.total_bytes != parent_ref.output_digest.size_bytes {
+                return Err(CasIntegrityError::TotalBytesMismatch {
+                    expected: parent_ref.output_digest.size_bytes,
+                    actual: parent_manifest.total_bytes,
+                }
+                .into());
+            }
+            if self.cache.contains(manifest_hex) {
+                self.cache.pin(manifest_hex)?;
+                pinned_hashes.push(manifest_hex.clone());
+            }
+
+            let dep_dir = deps_root.join(&parent_ref.parent_shard_id);
+            std::fs::create_dir_all(&dep_dir).map_err(|source| NodeError::Io {
+                context: "create .orbyn-deps parent dir",
+                source,
+            })?;
+            self.materialize_manifest_entries(
+                account_id,
+                scope_job_id,
+                &parent_key,
+                &parent_manifest,
+                &dep_dir,
+                max_storage_bytes,
+                pinned_hashes,
+                None,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     async fn upload_workspace_outputs(
         &self,
         account_id: &str,
         job_id: &str,
         job_key: &JobKey,
         workspace_dir: &Path,
+        max_storage_bytes: u64,
     ) -> Result<Option<CasDigest>, NodeError> {
         let mut files: Vec<(String, bool, Vec<u8>)> = Vec::new();
         collect_workspace_files(workspace_dir, workspace_dir, &mut files)?;
@@ -1251,7 +1551,7 @@ impl WorkerRuntime {
                 .collect();
             let missing: HashSet<String> = self
                 .cas_transport
-                .missing_chunks(hashes)
+                .missing_chunks_scoped(job_id, hashes)
                 .await?
                 .into_iter()
                 .collect();
@@ -1259,16 +1559,34 @@ impl WorkerRuntime {
                 if missing.contains(&chunk.digest.blake3_hex) {
                     let sealed = job_key.seal_chunk(account_id, job_id, &chunk.data)?;
                     self.cas_transport
-                        .put_chunk(&chunk.digest.blake3_hex, sealed.payload.to_bytes())
+                        .put_chunk_scoped(
+                            job_id,
+                            &chunk.digest.blake3_hex,
+                            sealed.payload.to_bytes(),
+                        )
                         .await?;
+                }
+                if (chunk.data.len() as u64) <= max_storage_bytes {
+                    let _ = self.cache.put_verified(
+                        &chunk.digest.blake3_hex,
+                        &chunk.data,
+                        max_storage_bytes,
+                    );
                 }
             }
         }
         let sealed_manifest = job_key.seal_manifest(account_id, job_id, &manifest)?;
         let sealed_bytes = sealed_manifest.to_bytes();
         self.cas_transport
-            .put_chunk(&manifest.root_blake3_hex, sealed_bytes)
+            .put_chunk_scoped(job_id, &manifest.root_blake3_hex, sealed_bytes.clone())
             .await?;
+        if (sealed_bytes.len() as u64) <= max_storage_bytes {
+            let _ = self.cache.put_unverified_blob(
+                &manifest.root_blake3_hex,
+                &sealed_bytes,
+                max_storage_bytes,
+            );
+        }
 
         Ok(Some(CasDigest {
             blake3_hex: manifest.root_blake3_hex,
@@ -1382,6 +1700,7 @@ pub async fn decrypt_all_job_logs(
 pub struct DownloadedShardArtifacts {
     pub shard_id: String,
     pub files_written: Vec<String>,
+    pub bytes_written: u64,
 }
 
 /// Downloads, decrypts, verifies Merkle/BLAKE3 digests, and writes shard outputs into `output_dir`.
@@ -1391,6 +1710,20 @@ pub async fn download_and_verify_artifacts(
     status: &JobStatusResponse,
     job_key: &JobKey,
     output_dir: &Path,
+) -> Result<Vec<DownloadedShardArtifacts>, NodeError> {
+    download_and_verify_artifacts_with_keys(cas, account_id, status, job_key, output_dir, None)
+        .await
+}
+
+/// Downloads, decrypts, and verifies shard outputs into `output_dir`, supporting action-cache-hit
+/// shards via peer-pinned unwrapping of `cached_wrapped_keys` when `peer_unwrapper` is supplied.
+pub async fn download_and_verify_artifacts_with_keys(
+    cas: &dyn CasTransport,
+    account_id: &str,
+    status: &JobStatusResponse,
+    job_key: &JobKey,
+    output_dir: &Path,
+    peer_unwrapper: Option<(&str, &DeviceKeys, &dyn PeerKeyResolver)>,
 ) -> Result<Vec<DownloadedShardArtifacts>, NodeError> {
     std::fs::create_dir_all(output_dir).map_err(|source| NodeError::Io {
         context: "create artifact output directory",
@@ -1403,16 +1736,41 @@ pub async fn download_and_verify_artifacts(
         let Some(digest) = shard.output_digest.as_ref() else {
             continue;
         };
-        let sealed_manifest_bytes = cas.get_chunk(&digest.blake3_hex).await?;
-        let sealed_manifest = SealedPayload::from_bytes(&sealed_manifest_bytes)?;
-        let manifest = job_key.open_manifest(
-            account_id,
-            &status.job_id,
-            &digest.blake3_hex,
-            &sealed_manifest,
-        )?;
+
+        let (scope_job_id, effective_key): (&str, JobKey) = if let Some(cached_job_id) =
+            shard.cached_from_job_id.as_deref()
+        {
+            let (my_device_id, my_keys, peer_keys) = peer_unwrapper.ok_or_else(|| {
+                NodeError::Auth(format!(
+                    "device keys and peer resolver required to decrypt cached shard `{}`",
+                    shard.shard_id
+                ))
+            })?;
+            let cached_sub = shard.cached_submitter_device_id.as_deref().ok_or_else(|| {
+                NodeError::InvalidInput(format!(
+                    "cached shard `{}` missing cached_submitter_device_id",
+                    shard.shard_id
+                ))
+            })?;
+            let envelope = shard
+                .cached_wrapped_keys
+                .iter()
+                .find(|w| w.device_id == my_device_id)
+                .ok_or_else(|| {
+                    NodeError::Auth(format!(
+                        "no cached wrapped key envelope for device `{my_device_id}` on shard `{}`",
+                        shard.shard_id
+                    ))
+                })?;
+            let unwrapped =
+                unwrap_envelope(my_keys, cached_job_id, cached_sub, envelope, peer_keys).await?;
+            (cached_job_id, unwrapped)
+        } else {
+            (&status.job_id, job_key.clone())
+        };
 
         let shard_root = if multi_shard {
+            validate_single_segment(&shard.shard_id)?;
             output_dir.join(&shard.shard_id)
         } else {
             output_dir.to_path_buf()
@@ -1422,49 +1780,43 @@ pub async fn download_and_verify_artifacts(
             source,
         })?;
 
+        let sealed_manifest_bytes = cas
+            .get_chunk_scoped(scope_job_id, &digest.blake3_hex)
+            .await?;
+        let sealed_manifest = SealedPayload::from_bytes(&sealed_manifest_bytes)?;
+        let manifest = effective_key.open_manifest(
+            account_id,
+            scope_job_id,
+            &digest.blake3_hex,
+            &sealed_manifest,
+        )?;
+
         let mut files_written = Vec::with_capacity(manifest.entries.len());
+        let mut bytes_written = 0u64;
         for entry in &manifest.entries {
             let mut chunk_bufs: Vec<Vec<u8>> = Vec::with_capacity(entry.chunks.len());
             for chunk_digest in &entry.chunks {
-                let sealed_bytes = cas.get_chunk(&chunk_digest.blake3_hex).await?;
+                let sealed_bytes = cas
+                    .get_chunk_scoped(scope_job_id, &chunk_digest.blake3_hex)
+                    .await?;
                 let sealed = SealedPayload::from_bytes(&sealed_bytes)?;
-                let opened = job_key.open_chunk(
+                let opened = effective_key.open_chunk(
                     account_id,
-                    &status.job_id,
+                    scope_job_id,
                     &chunk_digest.blake3_hex,
                     &sealed,
                 )?;
                 chunk_bufs.push(opened);
             }
-            let chunk_refs: Vec<&[u8]> = chunk_bufs.iter().map(Vec::as_slice).collect();
-            verify_file_chunks(entry, &chunk_refs)?;
-
-            let target = safe_join(&shard_root, &entry.path)?;
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent).map_err(|source| NodeError::Io {
-                    context: "create artifact parent dir",
-                    source,
-                })?;
-            }
-            let mut full = Vec::with_capacity(usize::try_from(entry.size_bytes).unwrap_or(0));
-            for buf in chunk_bufs {
-                full.extend_from_slice(&buf);
-            }
-            std::fs::write(&target, &full).map_err(|source| NodeError::Io {
-                context: "write artifact file",
-                source,
-            })?;
-            #[cfg(unix)]
-            if entry.executable {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755));
-            }
+            write_verified_entry(&shard_root, entry, chunk_bufs)?;
             files_written.push(entry.path.clone());
+            bytes_written = bytes_written.saturating_add(entry.size_bytes);
         }
 
         downloaded.push(DownloadedShardArtifacts {
             shard_id: shard.shard_id.clone(),
             files_written,
+            bytes_written,
         });
     }
 
@@ -1553,6 +1905,53 @@ pub async fn unwrap_envelope(
     )?)
 }
 
+fn validate_single_segment(seg: &str) -> Result<(), NodeError> {
+    if seg.is_empty()
+        || seg == "."
+        || seg == ".."
+        || seg.contains('/')
+        || seg.contains('\\')
+        || seg.contains(':')
+        || seg.contains('\0')
+    {
+        return Err(NodeError::InvalidInput(format!(
+            "unsafe path segment `{seg}`"
+        )));
+    }
+    Ok(())
+}
+
+fn write_verified_entry(
+    root: &Path,
+    entry: &compute_contracts::MerkleEntry,
+    chunk_bufs: Vec<Vec<u8>>,
+) -> Result<(), NodeError> {
+    let chunk_refs: Vec<&[u8]> = chunk_bufs.iter().map(Vec::as_slice).collect();
+    verify_file_chunks(entry, &chunk_refs)?;
+
+    let target = safe_join(root, &entry.path)?;
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|source| NodeError::Io {
+            context: "create staged parent dir",
+            source,
+        })?;
+    }
+    let mut full = Vec::with_capacity(usize::try_from(entry.size_bytes).unwrap_or(0));
+    for buf in chunk_bufs {
+        full.extend_from_slice(&buf);
+    }
+    std::fs::write(&target, &full).map_err(|source| NodeError::Io {
+        context: "write staged file",
+        source,
+    })?;
+    #[cfg(unix)]
+    if entry.executable {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755));
+    }
+    Ok(())
+}
+
 fn safe_join(root: &Path, rel: &str) -> Result<PathBuf, NodeError> {
     if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') || rel.contains(':') {
         return Err(NodeError::InvalidInput(format!("unsafe path `{rel}`")));
@@ -1581,11 +1980,18 @@ fn collect_workspace_files(
             context: "read workspace entry",
             source,
         })?;
+        let name = entry.file_name();
+        if name == ".orbyn-deps" || name == ".orbyn" {
+            continue;
+        }
         let path = entry.path();
-        let meta = entry.metadata().map_err(|source| NodeError::Io {
+        let meta = std::fs::symlink_metadata(&path).map_err(|source| NodeError::Io {
             context: "stat workspace entry",
             source,
         })?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
         if meta.is_dir() {
             collect_workspace_files(root, &path, out)?;
         } else if meta.is_file() {
@@ -1804,6 +2210,7 @@ mod tests {
                 shard: Box::new(ShardSpec::default()),
                 wrapped_key: Box::new(WrappedKeyEnvelope::default()),
                 sealed_manifest_b64: String::new(),
+                parent_outputs: Vec::new(),
             };
             ws.send(Message::Text(
                 serde_json::to_string(&assign).expect("ser").into(),
@@ -1970,6 +2377,7 @@ mod tests {
                 }),
                 wrapped_key: Box::new(submit_req.wrapped_keys[0].clone()),
                 sealed_manifest_b64: submit_req.sealed_manifest,
+                parent_outputs: Vec::new(),
             };
             ws.send(Message::Text(
                 serde_json::to_string(&assign).expect("ser").into(),
@@ -2138,6 +2546,7 @@ mod tests {
                 }),
                 wrapped_key: Box::new(submit_req.wrapped_keys[0].clone()),
                 sealed_manifest_b64: submit_req.sealed_manifest,
+                parent_outputs: Vec::new(),
             };
             ws.send(Message::Text(
                 serde_json::to_string(&assign).expect("ser").into(),
@@ -2307,6 +2716,7 @@ mod tests {
                 }),
                 wrapped_key: Box::new(submit_req.wrapped_keys[0].clone()),
                 sealed_manifest_b64: submit_req.sealed_manifest,
+                parent_outputs: Vec::new(),
             };
             ws.send(Message::Text(
                 serde_json::to_string(&assign).expect("ser").into(),
@@ -2617,6 +3027,7 @@ mod tests {
                 }),
                 wrapped_key: Box::new(submit_req.wrapped_keys[0].clone()),
                 sealed_manifest_b64: submit_req.sealed_manifest,
+                parent_outputs: Vec::new(),
             };
             ws1.send(Message::Text(
                 serde_json::to_string(&assign).expect("ser").into(),
@@ -2786,6 +3197,7 @@ mod tests {
             }),
             wrapped_key: Box::new(WrappedKeyEnvelope::default()),
             sealed_manifest_b64: String::new(),
+            parent_outputs: Vec::new(),
         };
         runtime
             .handle_server_message(assign)
@@ -2811,6 +3223,10 @@ mod tests {
                     shard_id: "s1".into(),
                     lease_id: 99,
                 },
+                cpu_cores: 1,
+                memory_bytes: 0,
+                vram_bytes: 0,
+                storage_bytes: 0,
                 deadline_tx,
                 cancel_tx,
             },
@@ -2939,6 +3355,10 @@ mod tests {
                     shard_id: "s1".into(),
                     lease_id: 42,
                 },
+                cpu_cores: 1,
+                memory_bytes: 0,
+                vram_bytes: 0,
+                storage_bytes: 0,
                 deadline_tx,
                 cancel_tx,
             },
@@ -2974,5 +3394,263 @@ mod tests {
         assert!(matches!(pause_resp, LocalIpcResponse::PolicyUpdated { .. }));
         assert!(*cancel_rx.borrow(), "IPC Pause must cancel active leases");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stages_parent_outputs_skips_internal_dirs_and_decrypts_cached_artifacts() {
+        use compute_contracts::ShardStatusView;
+
+        let dir = std::env::temp_dir().join(format!("orbyn-worker-unit4-{}", Uuid::new_v4()));
+        let policy_path = dir.join("node-policy.toml");
+        let mut policy = default_policy(dir.to_string_lossy());
+        policy.role = DeviceRole::Node;
+        policy.ceiling = NodeCeiling {
+            max_sandbox: SandboxKind::Process,
+            ..NodeCeiling::default()
+        };
+        policy.sharing_enabled = true;
+        policy.active_budget.sharing_enabled = true;
+        let policy_mgr = PolicyManager::from_policy(policy_path, policy).expect("policy");
+        let cache = CasStore::open(&dir).expect("cache");
+        let cas = Arc::new(MemoryCas::default());
+
+        let submitter1 = DeviceKeys::generate().expect("sub1");
+        let submitter2 = DeviceKeys::generate().expect("sub2");
+        let worker_keys = DeviceKeys::generate().expect("worker");
+        let identity = test_identity(&worker_keys, "http://127.0.0.1:18080");
+        let peer_keys = Arc::new(StaticPeerResolver::from_public_keys([
+            ("sub-1".into(), submitter1.public()),
+            ("sub-2".into(), submitter2.public()),
+            ("node-1".into(), worker_keys.public()),
+        ]));
+
+        let runtime = WorkerRuntime::new(
+            identity,
+            policy_mgr,
+            cache.clone(),
+            cas.clone(),
+            peer_keys.clone(),
+            Arc::new(FakeRunner::new(FakeRunPlan::default())),
+            WorkerConfig::default(),
+            dir.join("work"),
+        );
+
+        // Seal a cached parent output from `job-src` submitted by `sub-1`.
+        let src_key = JobKey::generate().expect("src key");
+        let parent_files = [ManifestInputFile {
+            path: "bin/out.txt",
+            executable: true,
+            data: b"cached-parent-data",
+        }];
+        let (parent_manifest, parent_chunks) =
+            build_merkle_manifest(&parent_files, MAX_CHUNK_BYTES).expect("manifest");
+        for chunk in &parent_chunks {
+            let sealed = src_key
+                .seal_chunk("acct-1", "job-src", &chunk.data)
+                .expect("seal chunk");
+            cas.put_chunk(&chunk.digest.blake3_hex, sealed.payload.to_bytes())
+                .await
+                .expect("put chunk");
+        }
+        let sealed_parent_manifest = src_key
+            .seal_manifest("acct-1", "job-src", &parent_manifest)
+            .expect("seal manifest");
+        cas.put_chunk(
+            &parent_manifest.root_blake3_hex,
+            sealed_parent_manifest.to_bytes(),
+        )
+        .await
+        .expect("put manifest");
+
+        let wrap_to = |recipient: &DevicePublic| {
+            let w = wrap_job_key(
+                &submitter1,
+                recipient,
+                CONTEXT_WRAP_V1,
+                b"job-src",
+                &src_key,
+            )
+            .expect("wrap");
+            WrappedKeyEnvelope {
+                device_id: String::new(),
+                ephemeral_public: B64.encode(w.ephemeral),
+                ciphertext: B64.encode(w.sealed.to_bytes()),
+                sender_signing_key: B64.encode(submitter1.public().signing),
+                signature: B64.encode(w.signature),
+            }
+        };
+        let mut node_env = wrap_to(&worker_keys.public());
+        node_env.device_id = "node-1".into();
+        let mut sub2_env = wrap_to(&submitter2.public());
+        sub2_env.device_id = "sub-2".into();
+
+        let ws_dir = dir.join("staging-test");
+        std::fs::create_dir_all(&ws_dir).expect("mkdir");
+        let mut pinned = Vec::new();
+        let cur_key = JobKey::generate().expect("cur key");
+        let parent_refs = [ShardOutputRef {
+            parent_shard_id: "shard-a".into(),
+            output_digest: CasDigest {
+                blake3_hex: parent_manifest.root_blake3_hex.clone(),
+                size_bytes: parent_manifest.total_bytes,
+            },
+            source_job_id: Some("job-src".into()),
+            source_submitter_device_id: Some("sub-1".into()),
+            source_wrapped_key: Some(node_env),
+        }];
+        runtime
+            .stage_parent_outputs(
+                &worker_keys,
+                "acct-1",
+                "job-cur",
+                &cur_key,
+                &parent_refs,
+                &ws_dir,
+                10 * 1024 * 1024,
+                &mut pinned,
+            )
+            .await
+            .expect("stage parent outputs");
+        assert_eq!(
+            std::fs::read(ws_dir.join(".orbyn-deps/shard-a/bin/out.txt")).expect("read staged"),
+            b"cached-parent-data"
+        );
+        assert!(cache.contains(&parent_chunks[0].digest.blake3_hex));
+
+        // Reject unsafe parent_shard_id traversal segments.
+        let bad_refs = [ShardOutputRef {
+            parent_shard_id: "../escape".into(),
+            output_digest: parent_refs[0].output_digest.clone(),
+            ..ShardOutputRef::default()
+        }];
+        assert!(
+            runtime
+                .stage_parent_outputs(
+                    &worker_keys,
+                    "acct-1",
+                    "job-cur",
+                    &cur_key,
+                    &bad_refs,
+                    &ws_dir,
+                    10 * 1024 * 1024,
+                    &mut pinned,
+                )
+                .await
+                .is_err()
+        );
+
+        // upload_workspace_outputs skips `.orbyn-deps` and `.orbyn` and caches produced chunks.
+        std::fs::create_dir_all(ws_dir.join(".orbyn")).expect("mkdir .orbyn");
+        std::fs::write(ws_dir.join(".orbyn/secret.txt"), b"skip-me").expect("write .orbyn");
+        std::fs::write(ws_dir.join("produced.txt"), b"fresh-output").expect("write produced");
+        let out_digest = runtime
+            .upload_workspace_outputs("acct-1", "job-cur", &cur_key, &ws_dir, 10 * 1024 * 1024)
+            .await
+            .expect("upload outputs")
+            .expect("some digest");
+        assert!(cache.contains(&out_digest.blake3_hex));
+        let expected_chunk_hex = blake3::hash(b"fresh-output").to_hex().to_string();
+        assert!(cache.contains(&expected_chunk_hex));
+        let sealed_out_manifest = cas
+            .get_chunk(&out_digest.blake3_hex)
+            .await
+            .expect("get out");
+        let opened_out = cur_key
+            .open_manifest(
+                "acct-1",
+                "job-cur",
+                &out_digest.blake3_hex,
+                &SealedPayload::from_bytes(&sealed_out_manifest).expect("sealed"),
+            )
+            .expect("open out manifest");
+        let paths: Vec<&str> = opened_out.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, vec!["produced.txt"]);
+
+        // download_and_verify_artifacts_with_keys decrypts cached shard via peer-pinned unwrap.
+        let status = JobStatusResponse {
+            job_id: "job-cur".into(),
+            shards: vec![ShardStatusView {
+                shard_id: "shard-a".into(),
+                state: ShardState::Completed,
+                output_digest: Some(CasDigest {
+                    blake3_hex: parent_manifest.root_blake3_hex.clone(),
+                    size_bytes: parent_manifest.total_bytes,
+                }),
+                cache_hit: true,
+                cached_from_job_id: Some("job-src".into()),
+                cached_submitter_device_id: Some("sub-1".into()),
+                cached_wrapped_keys: vec![sub2_env],
+                ..ShardStatusView::default()
+            }],
+            ..JobStatusResponse::default()
+        };
+        let dl_dir = dir.join("downloaded");
+        let downloaded = download_and_verify_artifacts_with_keys(
+            cas.as_ref(),
+            "acct-1",
+            &status,
+            &cur_key,
+            &dl_dir,
+            Some(("sub-2", &submitter2, peer_keys.as_ref())),
+        )
+        .await
+        .expect("download cached artifacts");
+        assert_eq!(downloaded.len(), 1);
+        assert_eq!(
+            std::fs::read(dl_dir.join("bin/out.txt")).expect("read dl"),
+            b"cached-parent-data"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn populate_action_key_hashes_propagates_topologically() {
+        let mut shards = vec![
+            ShardSpec {
+                shard_id: "b".into(),
+                use_action_cache: true,
+                ..ShardSpec::default()
+            },
+            ShardSpec {
+                shard_id: "a".into(),
+                use_action_cache: true,
+                ..ShardSpec::default()
+            },
+        ];
+        let edges = vec![ShardEdge {
+            parent_shard_id: "a".into(),
+            child_shard_id: "b".into(),
+        }];
+        let mut cmds = HashMap::from([
+            (
+                "a".to_string(),
+                EncryptedShardCommand {
+                    image: None,
+                    command: vec!["echo".into(), "a".into()],
+                    env: vec![],
+                },
+            ),
+            (
+                "b".to_string(),
+                EncryptedShardCommand {
+                    image: None,
+                    command: vec!["echo".into(), "b".into()],
+                    env: vec![],
+                },
+            ),
+        ]);
+
+        let mut shards_v1 = shards.clone();
+        populate_action_key_hashes(&mut shards_v1, &edges, &cmds, &"0".repeat(64))
+            .expect("hash v1");
+        assert_eq!(shards_v1[0].action_key_hash.len(), 64);
+        assert_eq!(shards_v1[1].action_key_hash.len(), 64);
+
+        // Changing parent `a`'s command must invalidate child `b`'s action_key_hash.
+        cmds.get_mut("a").expect("a").command = vec!["echo".into(), "a2".into()];
+        populate_action_key_hashes(&mut shards, &edges, &cmds, &"0".repeat(64)).expect("hash v2");
+        assert_ne!(shards[1].action_key_hash, shards_v1[1].action_key_hash);
+        assert_ne!(shards[0].action_key_hash, shards_v1[0].action_key_hash);
     }
 }

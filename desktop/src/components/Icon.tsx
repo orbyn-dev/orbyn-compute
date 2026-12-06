@@ -116,6 +116,10 @@ export const ICONS = {
   x: [{ t: "path", d: "M7 7l10 10M17 7L7 17" }],
   right: [{ t: "path", d: "M9.5 6l6 6-6 6" }],
   down: [{ t: "path", d: "M7 10l5 5 5-5" }],
+  sidebar: [
+    { t: "rect", x: "3.5", y: "4.5", width: "17", height: "15", rx: "2.5" },
+    { t: "path", d: "M9.5 4.5v15" },
+  ],
 } satisfies Record<string, IconShape[]>;
 
 export type IconName = keyof typeof ICONS;

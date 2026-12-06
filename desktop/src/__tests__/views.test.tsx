@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
-import { App } from "../App";
+import { App, SIDEBAR_WIDTH_KEY } from "../App";
 import { bridge, isTauriRuntime } from "../lib/bridge";
 import { FleetView } from "../views/FleetView";
 import { JobsView } from "../views/JobsView";
@@ -478,14 +478,126 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     expect(scrollToSpy).toHaveBeenCalledTimes(4);
   });
 
-  it("shows daemon.node_name in sidebar footer and auto-polls live telemetry", async () => {
-    const status = makeDaemonStatus({ node_name: "studio-m4-sidebar" });
-    const bridgeApi = makeMockBridge(status);
+  it("renders Engineering sidebar without brand/footer boxes, hides zero lease count, and shows status dot + active leases", async () => {
+    const idleStatus = makeDaemonStatus({
+      capabilities: {
+        ...makeDaemonStatus().capabilities,
+        active_lease_count: 0,
+      },
+      active_leases: [],
+    });
+    const bridgeIdle = makeMockBridge(idleStatus);
+    const { container, rerender } = render(<App bridgeApi={bridgeIdle} />);
 
+    const aside = await screen.findByLabelText("Primary navigation");
+    expect(container.querySelector(".side-brand")).toBeNull();
+    expect(container.querySelector(".side-foot")).toBeNull();
+    expect(container.querySelector(".side-status")).toBeNull();
+
+    expect(within(aside).getByText("Compute")).toBeInTheDocument();
+    const machineBtn = within(aside).getByRole("button", { name: /This Machine/i });
+    expect(machineBtn.querySelector(".n")).toBeNull();
+    expect(machineBtn.querySelector(".dot.green")).not.toBeNull();
+    expect(within(aside).queryByText("Both")).not.toBeInTheDocument();
+
+    const settingsBtn = within(aside).getByRole("button", { name: /^Settings$/i });
+    expect(settingsBtn).toHaveClass("nav", "bottom");
+
+    // When paused/offline with active leases, dot turns amber and lease count appears in .n.
+    const busyPaused = makeDaemonStatus({
+      running: true,
+      status: "paused",
+      sharing_enabled: false,
+      capabilities: {
+        ...makeDaemonStatus().capabilities,
+        active_lease_count: 3,
+      },
+    });
+    const bridgeBusy = makeMockBridge(busyPaused);
+    rerender(<App bridgeApi={bridgeBusy} />);
+    await waitFor(() => {
+      const updatedMachine = within(aside).getByRole("button", { name: /This Machine/i });
+      expect(updatedMachine.querySelector(".dot.amber")).not.toBeNull();
+      expect(updatedMachine.querySelector(".n")).toHaveTextContent("3");
+    });
+  });
+
+  it("toggles sidebar collapse via top-bar button and Cmd/Ctrl+Backslash shortcut", async () => {
+    const bridgeApi = makeMockBridge();
+    const { container } = render(<App bridgeApi={bridgeApi} />);
+
+    const appRoot = container.querySelector(".app");
+    expect(appRoot).not.toBeNull();
+    expect(appRoot).not.toHaveClass("side-hidden");
+
+    const toggleBtn = await screen.findByRole("button", { name: "Toggle sidebar" });
+    expect(toggleBtn).toHaveAttribute("aria-expanded", "true");
+
+    await userEvent.click(toggleBtn);
+    expect(appRoot).toHaveClass("side-hidden");
+    expect(toggleBtn).toHaveAttribute("aria-expanded", "false");
+
+    // Shortcut Cmd+\ restores sidebar, but is ignored when focus is inside an input.
+    const nodeNameInput = screen.getByLabelText("Node name");
+    nodeNameInput.focus();
+    fireEvent.keyDown(nodeNameInput, { key: "\\", metaKey: true });
+    expect(appRoot).toHaveClass("side-hidden");
+
+    nodeNameInput.blur();
+    fireEvent.keyDown(window, { key: "\\", metaKey: true });
+    expect(appRoot).not.toHaveClass("side-hidden");
+    expect(toggleBtn).toHaveAttribute("aria-expanded", "true");
+  });
+
+  it("resizes sidebar via rail, persists width, and resets to 224px on double-click", async () => {
+    localStorage.setItem(SIDEBAR_WIDTH_KEY, "300");
+    const bridgeApi = makeMockBridge();
+    const { container } = render(<App bridgeApi={bridgeApi} />);
+
+    const appRoot = container.querySelector(".app") as HTMLElement;
+    expect(appRoot.style.getPropertyValue("--side-w")).toBe("300px");
+
+    const rail = await screen.findByRole("separator", { name: "Resize sidebar" });
+    fireEvent.keyDown(rail, { key: "ArrowRight" });
+    expect(appRoot.style.getPropertyValue("--side-w")).toBe("312px");
+    expect(localStorage.getItem(SIDEBAR_WIDTH_KEY)).toBe("312");
+
+    fireEvent.doubleClick(rail);
+    expect(appRoot.style.getPropertyValue("--side-w")).toBe("224px");
+    expect(localStorage.getItem(SIDEBAR_WIDTH_KEY)).toBe("224");
+  });
+
+  it("opens Cmd+K Quick Jump palette, filters, navigates, runs actions, and closes on Escape", async () => {
+    const online = makeDaemonStatus();
+    const bridgeApi = makeMockBridge(online);
     render(<App bridgeApi={bridgeApi} />);
 
-    const nav = await screen.findByLabelText("Primary navigation");
-    expect(within(nav).getByText("studio-m4-sidebar")).toBeInTheDocument();
+    await screen.findByRole("heading", { level: 1, name: "This Machine" });
+
+    // Open via Quick jump button in sidebar.
+    await userEvent.click(screen.getByRole("button", { name: /Quick jump/i }));
+    const dialog = screen.getByRole("dialog", { name: "Quick jump palette" });
+    const searchInput = within(dialog).getByLabelText("Quick jump search");
+    expect(searchInput).toHaveFocus();
+
+    // Filter to Fleet and press Enter to navigate.
+    await userEvent.type(searchInput, "fleet");
+    fireEvent.keyDown(dialog, { key: "Enter" });
+    expect(screen.queryByRole("dialog", { name: "Quick jump palette" })).not.toBeInTheDocument();
+    expect(await screen.findByRole("heading", { level: 1, name: "Fleet" })).toBeInTheDocument();
+
+    // Re-open with Cmd+K, navigate with ArrowDown, run Pause, and check Escape close.
+    fireEvent.keyDown(window, { key: "k", metaKey: true });
+    const dialog2 = screen.getByRole("dialog", { name: "Quick jump palette" });
+    const searchInput2 = within(dialog2).getByLabelText("Quick jump search");
+    await userEvent.type(searchInput2, "pause");
+    fireEvent.keyDown(dialog2, { key: "Enter" });
+    expect(bridgeApi.controlLocalNode).toHaveBeenCalledWith("pause");
+
+    fireEvent.keyDown(window, { key: "k", metaKey: true });
+    const dialog3 = screen.getByRole("dialog", { name: "Quick jump palette" });
+    fireEvent.keyDown(dialog3, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Quick jump palette" })).not.toBeInTheDocument();
   });
 
   it("auto-polls daemon every 2s in Tauri runtime and fleet every 3s while visible", async () => {

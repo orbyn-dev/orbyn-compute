@@ -1,8 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon, type IconName } from "./components/Icon";
 import { endBoot } from "./lib/bootSplash";
 import { bridge, isTauriRuntime, type ComputeBridge } from "./lib/bridge";
-import { roleLabel, statusLabel } from "./lib/format";
 import {
   chooseTheme,
   readDarkTheme,
@@ -20,6 +19,11 @@ import { SettingsView } from "./views/SettingsView";
 
 export type NavTab = "fleet" | "machine" | "jobs" | "settings";
 
+export const SIDEBAR_WIDTH_KEY = "orbyn-compute-sidebar-width";
+export const SIDEBAR_DEFAULT_WIDTH = 224;
+export const SIDEBAR_MIN_WIDTH = 180;
+export const SIDEBAR_MAX_WIDTH = 420;
+
 const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: IconName }> = [
   { id: "fleet", label: "Fleet", icon: "cpu" },
   { id: "machine", label: "This Machine", icon: "laptop" },
@@ -32,15 +36,63 @@ const SETTINGS_ITEM: { id: NavTab; label: string; icon: IconName } = {
   icon: "gear",
 };
 
+interface PaletteCommand {
+  id: string;
+  label: string;
+  keywords: string;
+  hint: string;
+  icon: IconName;
+  run: () => void;
+}
+
+export function clampSidebarWidth(width: number): number {
+  if (!Number.isFinite(width)) return SIDEBAR_DEFAULT_WIDTH;
+  return Math.min(SIDEBAR_MAX_WIDTH, Math.max(SIDEBAR_MIN_WIDTH, Math.round(width)));
+}
+
+function readStoredSidebarWidth(): number {
+  try {
+    const raw = localStorage.getItem(SIDEBAR_WIDTH_KEY);
+    if (!raw) return SIDEBAR_DEFAULT_WIDTH;
+    return clampSidebarWidth(Number(raw));
+  } catch {
+    return SIDEBAR_DEFAULT_WIDTH;
+  }
+}
+
+function writeStoredSidebarWidth(width: number): void {
+  try {
+    localStorage.setItem(SIDEBAR_WIDTH_KEY, String(clampSidebarWidth(width)));
+  } catch {
+    // Ignore storage errors in restricted environments.
+  }
+}
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!target || typeof target !== "object") return false;
+  const el = target as { tagName?: string; isContentEditable?: boolean };
+  const tag = el.tagName?.toUpperCase();
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(el.isContentEditable);
+}
+
 export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
   const [tab, setTab] = useState<NavTab>("machine");
   const [daemon, setDaemon] = useState<DaemonStatusView | null>(null);
   const [daemonError, setDaemonError] = useState<string | null>(null);
   const [themeChoice, setThemeChoice] = useState<ThemeChoice>(() => readStoredChoice());
   const [darkTheme, setDarkThemeState] = useState<DarkTheme>(() => readDarkTheme());
+  const [sidebarHidden, setSidebarHidden] = useState(false);
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => readStoredSidebarWidth());
+  const [draggingRail, setDraggingRail] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [paletteQuery, setPaletteQuery] = useState("");
+  const [paletteIndex, setPaletteIndex] = useState(0);
+
   const sheetRef = useRef<HTMLElement>(null);
+  const paletteInputRef = useRef<HTMLInputElement>(null);
   const refreshInFlightRef = useRef(false);
   const daemonSeqRef = useRef(0);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     const sheet = sheetRef.current;
@@ -51,6 +103,12 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
       sheet.scrollTop = 0;
     }
   }, [tab]);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+    };
+  }, []);
 
   const refreshDaemon = useCallback(
     async (force = false) => {
@@ -92,17 +150,19 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
     let stopEvent: (() => void) | undefined;
     let active = true;
 
-    void bridgeApi.onPolicyUpdated(() => {
-      if (active) {
-        void refreshDaemon(true);
-      }
-    }).then((unlisten) => {
-      if (active) {
-        stopEvent = unlisten;
-      } else {
-        unlisten();
-      }
-    });
+    void bridgeApi
+      .onPolicyUpdated(() => {
+        if (active) {
+          void refreshDaemon(true);
+        }
+      })
+      .then((unlisten) => {
+        if (active) {
+          stopEvent = unlisten;
+        } else {
+          unlisten();
+        }
+      });
 
     return () => {
       active = false;
@@ -126,6 +186,47 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
     };
   }, [refreshDaemon]);
 
+  const openPalette = useCallback(() => {
+    setPaletteQuery("");
+    setPaletteIndex(0);
+    setPaletteOpen(true);
+  }, []);
+
+  useEffect(() => {
+    if (paletteOpen) {
+      paletteInputRef.current?.focus();
+    }
+  }, [paletteOpen]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((prev) => {
+          if (!prev) {
+            setPaletteQuery("");
+            setPaletteIndex(0);
+          }
+          return !prev;
+        });
+        return;
+      }
+
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        !e.altKey &&
+        (e.key === "\\" || e.code === "Backslash") &&
+        !isEditableTarget(e.target)
+      ) {
+        e.preventDefault();
+        setSidebarHidden((prev) => !prev);
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
   const handleThemeChange = (choice: ThemeChoice) => {
     chooseTheme(choice);
     setThemeChoice(choice);
@@ -136,58 +237,239 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
     setDarkThemeState(dark);
   };
 
-  const dotClass = !daemon?.running
-    ? ""
-    : daemon.status === "revoked"
-      ? "red"
-      : daemon.sharing_enabled
-        ? "on"
-        : "amber";
+  const handleRailPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    dragCleanupRef.current?.();
+
+    const startX = e.clientX;
+    const startWidth = sidebarWidth;
+    let latestWidth = startWidth;
+    setDraggingRail(true);
+
+    const onMove = (ev: PointerEvent) => {
+      latestWidth = clampSidebarWidth(startWidth + (ev.clientX - startX));
+      setSidebarWidth(latestWidth);
+    };
+
+    const stop = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", stop);
+      window.removeEventListener("pointercancel", stop);
+      dragCleanupRef.current = null;
+      setDraggingRail(false);
+      writeStoredSidebarWidth(latestWidth);
+    };
+
+    dragCleanupRef.current = stop;
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", stop);
+    window.addEventListener("pointercancel", stop);
+  };
+
+  const handleRailDoubleClick = () => {
+    setSidebarWidth(SIDEBAR_DEFAULT_WIDTH);
+    writeStoredSidebarWidth(SIDEBAR_DEFAULT_WIDTH);
+  };
+
+  const handleRailKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      const next = clampSidebarWidth(sidebarWidth - 12);
+      setSidebarWidth(next);
+      writeStoredSidebarWidth(next);
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      const next = clampSidebarWidth(sidebarWidth + 12);
+      setSidebarWidth(next);
+      writeStoredSidebarWidth(next);
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      setSidebarWidth(SIDEBAR_DEFAULT_WIDTH);
+      writeStoredSidebarWidth(SIDEBAR_DEFAULT_WIDTH);
+    }
+  };
+
+  const canControlNode = Boolean(
+    daemon && daemon.running && daemon.role !== "client" && daemon.status !== "revoked",
+  );
+
+  const paletteCommands = useMemo<PaletteCommand[]>(() => {
+    const cmds: PaletteCommand[] = [
+      {
+        id: "nav-fleet",
+        label: "Fleet",
+        keywords: "nodes machines remote cluster",
+        hint: "Jump",
+        icon: "cpu",
+        run: () => setTab("fleet"),
+      },
+      {
+        id: "nav-machine",
+        label: "This Machine",
+        keywords: "local node telemetry cpu ram gpu leases",
+        hint: "Jump",
+        icon: "laptop",
+        run: () => setTab("machine"),
+      },
+      {
+        id: "nav-jobs",
+        label: "Jobs & Logs",
+        keywords: "shards encrypted logs tasks",
+        hint: "Jump",
+        icon: "term",
+        run: () => setTab("jobs"),
+      },
+      {
+        id: "nav-settings",
+        label: "Settings",
+        keywords: "account theme appearance mcp about",
+        hint: "Jump",
+        icon: "gear",
+        run: () => setTab("settings"),
+      },
+      {
+        id: "act-toggle-sidebar",
+        label: sidebarHidden ? "Show sidebar" : "Hide sidebar",
+        keywords: "toggle sidebar collapse expand",
+        hint: "⌘\\",
+        icon: "sidebar",
+        run: () => setSidebarHidden((prev) => !prev),
+      },
+      {
+        id: "act-refresh",
+        label: "Refresh daemon status",
+        keywords: "reload sync telemetry ipc",
+        hint: "Action",
+        icon: "refresh",
+        run: () => {
+          void refreshDaemon(true);
+        },
+      },
+    ];
+
+    if (canControlNode) {
+      cmds.push(
+        {
+          id: "act-pause",
+          label: "Pause sharing",
+          keywords: "pause node stop leases",
+          hint: "Node",
+          icon: "pause",
+          run: () => {
+            void bridgeApi.controlLocalNode("pause").then(() => refreshDaemon(true));
+          },
+        },
+        {
+          id: "act-resume",
+          label: "Resume sharing",
+          keywords: "resume start node sharing",
+          hint: "Node",
+          icon: "play",
+          run: () => {
+            void bridgeApi.controlLocalNode("resume").then(() => refreshDaemon(true));
+          },
+        },
+      );
+    }
+
+    return cmds;
+  }, [bridgeApi, canControlNode, refreshDaemon, sidebarHidden]);
+
+  const filteredPalette = useMemo(() => {
+    const q = paletteQuery.trim().toLowerCase();
+    if (!q) return paletteCommands;
+    return paletteCommands.filter(
+      (cmd) =>
+        cmd.label.toLowerCase().includes(q) || cmd.keywords.toLowerCase().includes(q),
+    );
+  }, [paletteCommands, paletteQuery]);
+
+  const clampedPaletteIndex =
+    filteredPalette.length === 0 ? 0 : Math.min(paletteIndex, filteredPalette.length - 1);
+
+  const runPaletteItem = (cmd: PaletteCommand) => {
+    setPaletteOpen(false);
+    cmd.run();
+  };
+
+  const handlePaletteKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      setPaletteOpen(false);
+      return;
+    }
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      if (filteredPalette.length > 0) {
+        setPaletteIndex((clampedPaletteIndex + 1) % filteredPalette.length);
+      }
+      return;
+    }
+    if (e.key === "ArrowUp") {
+      e.preventDefault();
+      if (filteredPalette.length > 0) {
+        setPaletteIndex(
+          (clampedPaletteIndex - 1 + filteredPalette.length) % filteredPalette.length,
+        );
+      }
+      return;
+    }
+    if (e.key === "Enter") {
+      e.preventDefault();
+      const target = filteredPalette[clampedPaletteIndex];
+      if (target) {
+        runPaletteItem(target);
+      }
+    }
+  };
 
   const browserPreview = !isTauriRuntime();
-
-  const statusText = !daemon
-    ? "Checking daemon..."
-    : !daemon.running
-      ? browserPreview
-        ? "Daemon offline (browser preview)"
-        : "Daemon offline"
-      : daemon.sharing_enabled
-        ? "Sharing on"
-        : daemon.role === "client"
-          ? "Client-only"
-          : statusLabel(daemon.status);
+  const activeLeaseCount = daemon
+    ? (daemon.capabilities.active_lease_count ?? daemon.active_leases.length)
+    : 0;
+  const machineReady = Boolean(
+    daemon &&
+      daemon.running &&
+      daemon.sharing_enabled &&
+      daemon.status === "ready" &&
+      !daemon.cache.disk_pressure,
+  );
 
   return (
-    <div className="app">
+    <div
+      className={`app${sidebarHidden ? " side-hidden" : ""}`}
+      style={{ "--side-w": `${sidebarWidth}px` } as React.CSSProperties}
+    >
+      <div className="tb" data-tauri-drag-region="">
+        <button
+          type="button"
+          className="tbi"
+          aria-label="Toggle sidebar"
+          aria-expanded={!sidebarHidden}
+          title="Toggle sidebar (⌘\)"
+          onClick={() => setSidebarHidden((prev) => !prev)}
+        >
+          <Icon name="sidebar" size={16} />
+        </button>
+      </div>
+
       <aside className="side" aria-label="Primary navigation">
-        <div className="side-brand" data-tauri-drag-region="">
-          <svg className="brand-mark" viewBox="0 0 512 512" aria-hidden="true">
-            <circle
-              cx="256"
-              cy="256"
-              r="140"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="36"
-            />
-            <circle cx="256" cy="116" r="34" fill="currentColor" />
-            <circle cx="377" cy="326" r="34" fill="currentColor" />
-            <circle cx="135" cy="326" r="34" fill="currentColor" />
-          </svg>
-          <span>Orbyn Compute</span>
-        </div>
+        <button
+          type="button"
+          className="search"
+          aria-label="Quick jump"
+          onClick={openPalette}
+        >
+          <Icon name="search" size={13} />
+          <span>Quick jump</span>
+          <kbd>⌘K</kbd>
+        </button>
 
         <nav className="side-nav">
+          <div className="grp">Compute</div>
           {NAV_ITEMS.map((item) => {
             const active = tab === item.id;
-            const hasWarning = item.id === "machine" && Boolean(daemon?.cache.disk_pressure);
-            const badge =
-              item.id === "machine" && daemon
-                ? hasWarning
-                  ? "!"
-                  : roleLabel(daemon.role)
-                : null;
             return (
               <button
                 key={item.id}
@@ -198,9 +480,13 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
               >
                 <Icon name={item.icon} />
                 <span className="lbl">{item.label}</span>
-                {badge && (
-                  <span className={`n ${hasWarning ? "amber" : ""}`}>
-                    {badge}
+                {item.id === "machine" && daemon && (
+                  <span className="nav-right">
+                    {activeLeaseCount > 0 && <span className="n">{activeLeaseCount}</span>}
+                    <span
+                      className={`dot ${machineReady ? "green" : "amber"}`}
+                      aria-label={machineReady ? "Node ready" : "Node paused or offline"}
+                    />
                   </span>
                 )}
               </button>
@@ -216,22 +502,21 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
             <span className="lbl">{SETTINGS_ITEM.label}</span>
           </button>
         </nav>
-
-        <div className="side-foot">
-          <div className="side-status">
-            <span className={`dot ${dotClass}`} />
-            <div className="meta">
-              <b>{statusText}</b>
-              <small>
-                {daemon?.node_name ??
-                  (daemon?.auth.logged_in
-                    ? (daemon.auth.device_name ?? "Signed in")
-                    : "Not signed in")}
-              </small>
-            </div>
-          </div>
-        </div>
       </aside>
+
+      <div
+        className={`sbrail${draggingRail ? " dragging" : ""}`}
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize sidebar"
+        aria-valuemin={SIDEBAR_MIN_WIDTH}
+        aria-valuemax={SIDEBAR_MAX_WIDTH}
+        aria-valuenow={sidebarWidth}
+        tabIndex={0}
+        onPointerDown={handleRailPointerDown}
+        onDoubleClick={handleRailDoubleClick}
+        onKeyDown={handleRailKeyDown}
+      />
 
       <main ref={sheetRef} className="sheet">
         {daemon && !daemon.running && (
@@ -290,6 +575,61 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
           />
         )}
       </main>
+
+      {paletteOpen && (
+        <div
+          className="cmdk-backdrop"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) {
+              setPaletteOpen(false);
+            }
+          }}
+        >
+          <div
+            className="cmdk"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Quick jump palette"
+            onKeyDown={handlePaletteKeyDown}
+          >
+            <div className="cmdk-head">
+              <Icon name="search" size={14} />
+              <input
+                ref={paletteInputRef}
+                type="text"
+                aria-label="Quick jump search"
+                placeholder="Jump to view or run action..."
+                value={paletteQuery}
+                onChange={(e) => {
+                  setPaletteQuery(e.target.value);
+                  setPaletteIndex(0);
+                }}
+              />
+            </div>
+            <div className="cmdk-list" role="listbox" aria-label="Quick jump results">
+              {filteredPalette.length === 0 ? (
+                <div className="cmdk-empty">No matching views or actions</div>
+              ) : (
+                filteredPalette.map((cmd, idx) => (
+                  <button
+                    key={cmd.id}
+                    type="button"
+                    role="option"
+                    aria-selected={idx === clampedPaletteIndex}
+                    className={`cmdk-item${idx === clampedPaletteIndex ? " on" : ""}`}
+                    onMouseEnter={() => setPaletteIndex(idx)}
+                    onClick={() => runPaletteItem(cmd)}
+                  >
+                    <Icon name={cmd.icon} small />
+                    <span>{cmd.label}</span>
+                    <span className="cmdk-hint">{cmd.hint}</span>
+                  </button>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

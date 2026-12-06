@@ -399,6 +399,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
+ "blake3",
  "clap",
  "compute-contracts",
  "compute-core",
@@ -406,11 +407,13 @@ dependencies = [
  "compute-hub",
  "compute-mcp",
  "compute-node",
+ "reqwest",
  "serde",
  "serde_json",
  "sqlx",
  "thiserror",
  "tokio",
+ "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -438,6 +441,7 @@ dependencies = [
 name = "compute-crypto"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "blake3",
  "chacha20poly1305",
  "compute-contracts",
@@ -508,6 +512,7 @@ name = "compute-node"
 version = "0.1.0"
 dependencies = [
  "argon2",
+ "axum",
  "base64 0.22.1",
  "blake3",
  "compute-contracts",

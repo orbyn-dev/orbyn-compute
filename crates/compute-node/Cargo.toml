@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+axum.workspace = true
 base64.workspace = true
 blake3.workspace = true
 compute-contracts.workspace = true

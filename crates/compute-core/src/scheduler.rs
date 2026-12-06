@@ -392,6 +392,7 @@ mod tests {
                 disk_pressure: false,
                 has_container_runtime: true,
                 warm_cas_digests: vec![],
+                lan_endpoint: None,
             },
             budget: NodeBudget {
                 sharing_enabled: true,

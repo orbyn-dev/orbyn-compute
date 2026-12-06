@@ -143,6 +143,7 @@ fn ready_caps() -> NodeCapabilities {
         disk_pressure: false,
         has_container_runtime: true,
         warm_cas_digests: vec![],
+        lan_endpoint: None,
     }
 }
 
@@ -257,6 +258,7 @@ async fn connect_and_auth_node(
                 signed_at_unix: now,
                 signature_b64: URL_SAFE_NO_PAD.encode(sig),
                 bearer_token: Some(token.into()),
+                scoped_cert: None,
                 role,
                 capabilities: ready_caps(),
                 active_budget: budget,
@@ -842,6 +844,7 @@ async fn startup_grace_45s_reattach_and_engine_outage_120s_vs_401_revoke() {
                 signed_at_unix: now,
                 signature_b64: URL_SAFE_NO_PAD.encode(sig),
                 bearer_token: Some("tok-n1".into()),
+                scoped_cert: None,
                 role: DeviceRole::Node,
                 capabilities: ready_caps(),
                 active_budget: ready_budget(true),

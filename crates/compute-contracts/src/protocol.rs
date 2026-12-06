@@ -51,6 +51,26 @@ pub struct ActiveLeaseRef {
     pub lease_id: u64,
 }
 
+/// Trusted-device-issued scoped compute-only worker certificate (`version = 1`, `scopes = ["compute:worker"]`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct ScopedWorkerCert {
+    pub version: u32,
+    pub account_id: String,
+    pub worker_device_id: String,
+    pub worker_signing_key_b64: String,
+    pub worker_agreement_key_b64: String,
+    pub issuer_device_id: String,
+    pub issuer_signing_key_b64: String,
+    pub scopes: Vec<String>,
+    #[ts(type = "number")]
+    pub issued_at_unix: i64,
+    #[ts(type = "number")]
+    pub expires_at_unix: i64,
+    pub issuer_signature_b64: String,
+}
+
 /// Node handshake proof signing `(account_id, device_id, nonce, signed_at_unix)` under
 /// `orbyn/compute-connect/v1`.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -66,6 +86,9 @@ pub struct NodeConnectProof {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub bearer_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub scoped_cert: Option<ScopedWorkerCert>,
     pub role: DeviceRole,
     pub capabilities: NodeCapabilities,
     pub active_budget: NodeBudget,
@@ -84,6 +107,7 @@ impl fmt::Debug for NodeConnectProof {
                 "bearer_token",
                 &self.bearer_token.as_ref().map(|_| "[redacted]"),
             )
+            .field("scoped_cert", &self.scoped_cert)
             .field("role", &self.role)
             .field("capabilities", &self.capabilities)
             .field("active_budget", &self.active_budget)
@@ -120,6 +144,7 @@ pub enum ShardFailureKind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[ts(export)]
+#[allow(clippy::large_enum_variant)]
 pub enum NodeClientMessage {
     Authenticate {
         proof: NodeConnectProof,
@@ -432,4 +457,27 @@ pub struct RemoteNodeControlRequest {
 #[ts(export)]
 pub struct RemoteBudgetUpdateRequest {
     pub budget: NodeBudget,
+}
+
+/// `POST /v1/workers/scoped` request registering a trusted-device-signed compute-only worker.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct RegisterScopedWorkerRequest {
+    pub cert: ScopedWorkerCert,
+}
+
+/// Registered scoped compute-only worker summary returned by `/v1/workers/scoped`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct ScopedWorkerView {
+    pub worker_device_id: String,
+    pub issuer_device_id: String,
+    pub scopes: Vec<String>,
+    pub expires_at: String,
+    pub revoked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cert: Option<ScopedWorkerCert>,
 }

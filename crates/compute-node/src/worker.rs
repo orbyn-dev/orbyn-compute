@@ -1,7 +1,9 @@
 //! Outbound Hub WebSocket worker loop, self-fencing watchdog, and E2E shard execution.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -10,14 +12,16 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use compute_contracts::{
     ActiveLeaseRef, CasDigest, DeviceRole, JobSpec, JobStatusResponse, LeaseGrant,
     LogsPageResponse, MerkleManifest, NodeBudget, NodeClientMessage, NodeConnectProof,
-    NodeControlAction, NodeServerMessage, ShardEdge, ShardFailureKind, ShardOutputRef, ShardSpec,
-    ShardState, SubmitJobRequest, WrappedKeyEnvelope,
+    NodeControlAction, NodeServerMessage, PolitenessMode, ScopedWorkerCert, ScopedWorkerView,
+    ShardEdge, ShardFailureKind, ShardOutputRef, ShardSpec, ShardState, SubmitJobRequest,
+    WrappedKeyEnvelope,
 };
 use compute_core::dag::DagPlan;
 use compute_crypto::{
     CONTEXT_WRAP_V1, CasIntegrityError, DeviceKeys, DevicePublic, JobKey, MAX_CHUNK_BYTES,
     ManifestInputFile, SealedPayload, build_merkle_manifest, compute_action_key_hash,
-    sign_connect_proof, unwrap_job_key, verify_file_chunks, wrap_job_key,
+    sign_connect_proof, unwrap_job_key, verify_file_chunks, verify_scoped_worker_cert,
+    wrap_job_key,
 };
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -35,6 +39,7 @@ use crate::client::{
 use crate::error::NodeError;
 use crate::platform::{clamp_budget_to_host, probe_capabilities};
 use crate::policy::PolicyManager;
+use crate::politeness::{IdleProbe, OsIdleProbe};
 use crate::runner::{RunJobRequest, RunOutcome, SandboxRunner};
 
 const DEFAULT_HEARTBEAT_SECS: u64 = 10;
@@ -43,33 +48,55 @@ const DEFAULT_SELF_FENCE_MARGIN_SECS: u64 = 5;
 const DEFAULT_RECONNECT_MIN_SECS: u64 = 1;
 const DEFAULT_RECONNECT_MAX_SECS: u64 = 60;
 const DEFAULT_JOB_TIMEOUT_SECS: u64 = 1800;
+const DEFAULT_POLITENESS_POLL_SECS: u64 = 2;
+const DEFAULT_IDLE_AFTER_SECS: u64 = 300;
+const DEFAULT_IDLE_PROBE_TIMEOUT_SECS: u64 = 2;
 const MAX_OUTGOING_QUEUE: usize = 4096;
 /// Default TTL for cached Engine trusted-device signing keys.
 pub const DEFAULT_PEER_KEY_CACHE_TTL: Duration = Duration::from_secs(60);
 
-/// Resolves pinned Ed25519 signing public keys for trusted peer devices on this account.
+/// Resolves pinned Ed25519 signing and X25519 agreement public keys for trusted peer devices on this account.
 pub trait PeerKeyResolver: Send + Sync {
     fn resolve_signing_key<'a>(
         &'a self,
         submitter_device_id: &'a str,
     ) -> BoxFuture<'a, Result<[u8; 32], NodeError>>;
+
+    fn resolve_agreement_key<'a>(
+        &'a self,
+        device_id: &'a str,
+    ) -> BoxFuture<'a, Result<[u8; 32], NodeError>>;
 }
+
+type StaticPeerEntry = ([u8; 32], Option<[u8; 32]>);
 
 /// In-memory pinned peer device key resolver for tests and deterministic harnesses.
 #[derive(Default)]
 pub struct StaticPeerResolver {
-    keys: RwLock<HashMap<String, [u8; 32]>>,
+    keys: RwLock<HashMap<String, StaticPeerEntry>>,
 }
 
 impl StaticPeerResolver {
     pub fn new(entries: impl IntoIterator<Item = (String, [u8; 32])>) -> Self {
         Self {
-            keys: RwLock::new(entries.into_iter().collect()),
+            keys: RwLock::new(
+                entries
+                    .into_iter()
+                    .map(|(id, sig)| (id, (sig, None)))
+                    .collect(),
+            ),
         }
     }
 
     pub fn from_public_keys(entries: impl IntoIterator<Item = (String, DevicePublic)>) -> Self {
-        Self::new(entries.into_iter().map(|(id, pk)| (id, pk.signing)))
+        Self {
+            keys: RwLock::new(
+                entries
+                    .into_iter()
+                    .map(|(id, pk)| (id, (pk.signing, Some(pk.agreement))))
+                    .collect(),
+            ),
+        }
     }
 }
 
@@ -83,26 +110,49 @@ impl PeerKeyResolver for StaticPeerResolver {
                 .keys
                 .read()
                 .map_err(|_| NodeError::Auth("static peer resolver lock poisoned".into()))?;
-            guard.get(submitter_device_id).copied().ok_or_else(|| {
-                NodeError::Auth(format!(
-                    "submitter device `{submitter_device_id}` is not a trusted device"
-                ))
-            })
+            guard
+                .get(submitter_device_id)
+                .map(|(sig, _)| *sig)
+                .ok_or_else(|| {
+                    NodeError::Auth(format!(
+                        "submitter device `{submitter_device_id}` is not a trusted device"
+                    ))
+                })
+        })
+    }
+
+    fn resolve_agreement_key<'a>(
+        &'a self,
+        device_id: &'a str,
+    ) -> BoxFuture<'a, Result<[u8; 32], NodeError>> {
+        Box::pin(async move {
+            let guard = self
+                .keys
+                .read()
+                .map_err(|_| NodeError::Auth("static peer resolver lock poisoned".into()))?;
+            guard
+                .get(device_id)
+                .and_then(|(_, agr)| *agr)
+                .ok_or_else(|| {
+                    NodeError::Auth(format!(
+                        "peer device `{device_id}` missing pinned agreement key"
+                    ))
+                })
         })
     }
 }
 
 struct CachedPeerKeys {
-    keys: HashMap<String, [u8; 32]>,
+    keys: HashMap<String, DevicePublic>,
     fetched_at: tokio::time::Instant,
 }
 
-/// Caches `Trusted` account device signing keys from the Engine API and drops removed devices on refresh.
+/// Caches `Trusted` account device public keys from the Engine API and drops removed devices on refresh.
 pub struct EnginePeerResolver {
     engine: Arc<dyn EngineAuthClient>,
     session_token: Zeroizing<String>,
     self_device_id: String,
-    self_signing_key: [u8; 32],
+    self_public: DevicePublic,
     ttl: Duration,
     cache: Mutex<Option<CachedPeerKeys>>,
     refresh_lock: tokio::sync::Mutex<()>,
@@ -118,7 +168,7 @@ impl EnginePeerResolver {
             engine,
             session_token: Zeroizing::new(identity.session_token.clone()),
             self_device_id: identity.device_id.clone(),
-            self_signing_key: keys.public().signing,
+            self_public: keys.public(),
             ttl: DEFAULT_PEER_KEY_CACHE_TTL,
             cache: Mutex::new(None),
             refresh_lock: tokio::sync::Mutex::new(()),
@@ -145,13 +195,17 @@ impl EnginePeerResolver {
             if dev.state != "trusted" {
                 continue;
             }
-            if let Ok(raw) = B64.decode(&dev.signing_key)
-                && let Ok(key) = <[u8; 32]>::try_from(raw.as_slice())
+            if let (Ok(sig_raw), Ok(agr_raw)) =
+                (B64.decode(&dev.signing_key), B64.decode(&dev.agreement_key))
+                && let (Ok(signing), Ok(agreement)) = (
+                    <[u8; 32]>::try_from(sig_raw.as_slice()),
+                    <[u8; 32]>::try_from(agr_raw.as_slice()),
+                )
             {
-                fresh.insert(dev.id, key);
+                fresh.insert(dev.id, DevicePublic { signing, agreement });
             }
         }
-        fresh.insert(self.self_device_id.clone(), self.self_signing_key);
+        fresh.insert(self.self_device_id.clone(), self.self_public);
         let mut guard = self
             .cache
             .lock()
@@ -177,9 +231,9 @@ impl PeerKeyResolver for EnginePeerResolver {
                     .map_err(|_| NodeError::Auth("peer key cache lock poisoned".into()))?;
                 if let Some(entry) = guard.as_ref()
                     && entry.fetched_at.elapsed() < self.ttl
-                    && let Some(key) = entry.keys.get(submitter_device_id)
+                    && let Some(pk) = entry.keys.get(submitter_device_id)
                 {
-                    return Ok(*key);
+                    return Ok(pk.signing);
                 }
             }
             self.refresh().await?;
@@ -189,10 +243,43 @@ impl PeerKeyResolver for EnginePeerResolver {
                 .map_err(|_| NodeError::Auth("peer key cache lock poisoned".into()))?;
             guard
                 .as_ref()
-                .and_then(|entry| entry.keys.get(submitter_device_id).copied())
+                .and_then(|entry| entry.keys.get(submitter_device_id).map(|pk| pk.signing))
                 .ok_or_else(|| {
                     NodeError::Auth(format!(
                         "submitter device `{submitter_device_id}` is not a trusted device on this account"
+                    ))
+                })
+        })
+    }
+
+    fn resolve_agreement_key<'a>(
+        &'a self,
+        device_id: &'a str,
+    ) -> BoxFuture<'a, Result<[u8; 32], NodeError>> {
+        Box::pin(async move {
+            {
+                let guard = self
+                    .cache
+                    .lock()
+                    .map_err(|_| NodeError::Auth("peer key cache lock poisoned".into()))?;
+                if let Some(entry) = guard.as_ref()
+                    && entry.fetched_at.elapsed() < self.ttl
+                    && let Some(pk) = entry.keys.get(device_id)
+                {
+                    return Ok(pk.agreement);
+                }
+            }
+            self.refresh().await?;
+            let guard = self
+                .cache
+                .lock()
+                .map_err(|_| NodeError::Auth("peer key cache lock poisoned".into()))?;
+            guard
+                .as_ref()
+                .and_then(|entry| entry.keys.get(device_id).map(|pk| pk.agreement))
+                .ok_or_else(|| {
+                    NodeError::Auth(format!(
+                        "peer device `{device_id}` is not a trusted device on this account"
                     ))
                 })
         })
@@ -280,6 +367,56 @@ pub fn trusted_recipients_from_devices(
         recipients.push((self_device_id.to_owned(), self_public));
     }
     recipients
+}
+
+/// Verifies active [`ScopedWorkerView`] certificates against trusted Engine device signing keys
+/// and returns `(worker_device_id, DevicePublic)` pairs safe to include as `JobKey` recipients.
+pub fn verified_scoped_recipients(
+    devices: &[EngineDeviceRecord],
+    scoped_workers: &[ScopedWorkerView],
+    now_unix: i64,
+) -> Vec<(String, DevicePublic)> {
+    let trusted_signing: HashMap<&str, [u8; 32]> = devices
+        .iter()
+        .filter(|d| d.state == "trusted")
+        .filter_map(|d| {
+            let raw = B64.decode(d.signing_key.trim()).ok()?;
+            let key: [u8; 32] = raw.as_slice().try_into().ok()?;
+            Some((d.id.as_str(), key))
+        })
+        .collect();
+
+    let mut out = Vec::new();
+    for view in scoped_workers {
+        if view.revoked {
+            continue;
+        }
+        let Some(cert) = &view.cert else {
+            continue;
+        };
+        if cert.worker_device_id != view.worker_device_id {
+            continue;
+        }
+        let Some(issuer_signing) = trusted_signing.get(cert.issuer_device_id.as_str()) else {
+            continue;
+        };
+        if verify_scoped_worker_cert(cert, issuer_signing, now_unix).is_err() {
+            continue;
+        }
+        if let (Ok(sig_raw), Ok(agr_raw)) = (
+            B64.decode(cert.worker_signing_key_b64.trim()),
+            B64.decode(cert.worker_agreement_key_b64.trim()),
+        ) && let (Ok(signing), Ok(agreement)) = (
+            <[u8; 32]>::try_from(sig_raw.as_slice()),
+            <[u8; 32]>::try_from(agr_raw.as_slice()),
+        ) {
+            out.push((
+                cert.worker_device_id.clone(),
+                DevicePublic { signing, agreement },
+            ));
+        }
+    }
+    out
 }
 
 /// Computes topological `action_key_hash` values across `shards` and `edges` and populates
@@ -444,15 +581,51 @@ pub async fn prepare_and_upload_job(
     ))
 }
 
-/// Configuration timers for the worker WebSocket loop and self-fencing watchdog.
-#[derive(Clone, Debug)]
+/// Optional pinned peer LAN CAS endpoint hint checked prior to Hub CAS downloads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LanPeerHint {
+    pub device_id: String,
+    pub endpoint: String,
+}
+
+/// Configuration timers and optional politeness/LAN/scoped-worker settings for [`WorkerRuntime`].
+#[derive(Clone)]
 pub struct WorkerConfig {
     pub heartbeat_interval: Duration,
     pub ws_idle_timeout: Duration,
     pub self_fence_margin: Duration,
     pub reconnect_min: Duration,
     pub reconnect_max: Duration,
+    pub politeness_poll_interval: Duration,
+    pub idle_after_secs: u64,
+    pub idle_probe_timeout: Duration,
+    pub pause_on_battery: bool,
     pub docker_available: bool,
+    pub idle_probe: Arc<dyn IdleProbe>,
+    pub lan_endpoint: Option<String>,
+    pub lan_peers: Vec<LanPeerHint>,
+    pub scoped_cert: Option<ScopedWorkerCert>,
+}
+
+impl fmt::Debug for WorkerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkerConfig")
+            .field("heartbeat_interval", &self.heartbeat_interval)
+            .field("ws_idle_timeout", &self.ws_idle_timeout)
+            .field("self_fence_margin", &self.self_fence_margin)
+            .field("reconnect_min", &self.reconnect_min)
+            .field("reconnect_max", &self.reconnect_max)
+            .field("politeness_poll_interval", &self.politeness_poll_interval)
+            .field("idle_after_secs", &self.idle_after_secs)
+            .field("idle_probe_timeout", &self.idle_probe_timeout)
+            .field("pause_on_battery", &self.pause_on_battery)
+            .field("docker_available", &self.docker_available)
+            .field("idle_probe", &"IdleProbe(..)")
+            .field("lan_endpoint", &self.lan_endpoint)
+            .field("lan_peers", &self.lan_peers)
+            .field("scoped_cert", &self.scoped_cert)
+            .finish()
+    }
 }
 
 impl Default for WorkerConfig {
@@ -463,7 +636,15 @@ impl Default for WorkerConfig {
             self_fence_margin: Duration::from_secs(DEFAULT_SELF_FENCE_MARGIN_SECS),
             reconnect_min: Duration::from_secs(DEFAULT_RECONNECT_MIN_SECS),
             reconnect_max: Duration::from_secs(DEFAULT_RECONNECT_MAX_SECS),
+            politeness_poll_interval: Duration::from_secs(DEFAULT_POLITENESS_POLL_SECS),
+            idle_after_secs: DEFAULT_IDLE_AFTER_SECS,
+            idle_probe_timeout: Duration::from_secs(DEFAULT_IDLE_PROBE_TIMEOUT_SECS),
+            pause_on_battery: false,
             docker_available: false,
+            idle_probe: Arc::new(OsIdleProbe),
+            lan_endpoint: None,
+            lan_peers: Vec::new(),
+            scoped_cert: None,
         }
     }
 }
@@ -477,6 +658,7 @@ struct RunningLeaseHandle {
     storage_bytes: u64,
     deadline_tx: watch::Sender<u64>,
     cancel_tx: watch::Sender<bool>,
+    preempt_cancelled: Arc<AtomicBool>,
 }
 
 /// Long-lived worker daemon coordinating WebSocket sessions, self-fencing, and E2E shard runs.
@@ -493,6 +675,7 @@ pub struct WorkerRuntime {
     active_leases: Arc<Mutex<HashMap<(String, u64), RunningLeaseHandle>>>,
     outgoing: OutgoingQueue,
     heartbeat_wake: Arc<Notify>,
+    preempted: Arc<AtomicBool>,
 }
 
 impl WorkerRuntime {
@@ -519,7 +702,13 @@ impl WorkerRuntime {
             active_leases: Arc::new(Mutex::new(HashMap::new())),
             outgoing: OutgoingQueue::default(),
             heartbeat_wake: Arc::new(Notify::new()),
+            preempted: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Returns true if the worker is currently preempted by local politeness or battery policy.
+    pub fn is_preempted(&self) -> bool {
+        self.preempted.load(Ordering::SeqCst)
     }
 
     /// Wakes the WebSocket loop to emit an immediate `Heartbeat` with updated policy/leases.
@@ -542,10 +731,12 @@ impl WorkerRuntime {
                 .as_str()
                 .into_client_request()
                 .map_err(|e| NodeError::Transport(e.to_string()))?;
-            let auth_header = format!("Bearer {}", self.identity.session_token)
-                .parse()
-                .map_err(|_| NodeError::Auth("invalid session token characters".into()))?;
-            req.headers_mut().insert("Authorization", auth_header);
+            if self.config.scoped_cert.is_none() && !self.identity.session_token.trim().is_empty() {
+                let auth_header = format!("Bearer {}", self.identity.session_token)
+                    .parse()
+                    .map_err(|_| NodeError::Auth("invalid session token characters".into()))?;
+                req.headers_mut().insert("Authorization", auth_header);
+            }
 
             match tokio_tungstenite::connect_async(req).await {
                 Ok((ws_stream, _)) => {
@@ -647,6 +838,7 @@ impl WorkerRuntime {
                 signed_at_unix,
                 signature_b64: B64.encode(sig),
                 bearer_token: None,
+                scoped_cert: self.config.scoped_cert.clone(),
                 role,
                 capabilities: caps,
                 active_budget: budget,
@@ -690,6 +882,9 @@ impl WorkerRuntime {
         // 4. Steady-state bidirectional loop.
         let mut hb_tick = tokio::time::interval(self.config.heartbeat_interval);
         hb_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut politeness_tick = tokio::time::interval(self.config.politeness_poll_interval);
+        politeness_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        politeness_tick.tick().await;
         let mut last_rx = tokio::time::Instant::now();
 
         loop {
@@ -723,6 +918,9 @@ impl WorkerRuntime {
                 _ = hb_tick.tick() => {
                     self.send_heartbeat(&mut stream).await?;
                 }
+                _ = politeness_tick.tick() => {
+                    self.evaluate_politeness().await;
+                }
                 _ = self.heartbeat_wake.notified() => {
                     self.send_heartbeat(&mut stream).await?;
                 }
@@ -749,6 +947,61 @@ impl WorkerRuntime {
         }
     }
 
+    async fn sample_idle_probe(&self) -> (Option<u64>, bool) {
+        let probe = self.config.idle_probe.clone();
+        let task = tokio::task::spawn_blocking(move || (probe.idle_secs(), probe.on_battery()));
+        match tokio::time::timeout(self.config.idle_probe_timeout, task).await {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(_)) | Err(_) => {
+                tracing::warn!("idle/battery probe timed out or failed; using safe fallback");
+                (None, false)
+            }
+        }
+    }
+
+    async fn evaluate_politeness(&self) -> (bool, bool, bool) {
+        let snap = self.policy.snapshot().await;
+        let needs_probe = snap.role.can_share()
+            && snap.sharing_enabled
+            && (snap.active_budget.politeness_mode == PolitenessMode::IdleOnly
+                || self.config.pause_on_battery);
+        if !needs_probe {
+            if self.preempted.swap(false, Ordering::SeqCst) {
+                self.trigger_heartbeat();
+            }
+            return (false, false, false);
+        }
+
+        let (idle_secs, on_battery) = self.sample_idle_probe().await;
+        let user_idle = idle_secs.is_some_and(|s| s >= self.config.idle_after_secs);
+        let should_preempt = (snap.active_budget.politeness_mode == PolitenessMode::IdleOnly
+            && !user_idle)
+            || (self.config.pause_on_battery && on_battery);
+        let prev = self.preempted.swap(should_preempt, Ordering::SeqCst);
+        if should_preempt {
+            let newly_preempted = self.preempt_active_leases();
+            if !prev || newly_preempted {
+                self.trigger_heartbeat();
+            }
+        } else if prev {
+            self.trigger_heartbeat();
+        }
+        (should_preempt, user_idle, on_battery)
+    }
+
+    fn preempt_active_leases(&self) -> bool {
+        let mut newly_preempted = false;
+        if let Ok(guard) = self.active_leases.lock() {
+            for handle in guard.values() {
+                if !handle.preempt_cancelled.swap(true, Ordering::SeqCst) {
+                    newly_preempted = true;
+                }
+                let _ = handle.cancel_tx.send(true);
+            }
+        }
+        newly_preempted
+    }
+
     async fn probe_status_snapshot(
         &self,
     ) -> Result<
@@ -761,13 +1014,36 @@ impl WorkerRuntime {
         NodeError,
     > {
         let snap = self.policy.snapshot().await;
+        let (idle_secs, on_battery) = self.sample_idle_probe().await;
+        let user_idle = idle_secs.is_some_and(|s| s >= self.config.idle_after_secs);
+        let should_preempt = snap.role.can_share()
+            && snap.sharing_enabled
+            && ((snap.active_budget.politeness_mode == PolitenessMode::IdleOnly && !user_idle)
+                || (self.config.pause_on_battery && on_battery));
+        self.preempted.store(should_preempt, Ordering::SeqCst);
+
         let disk_pressure = self.cache.disk_pressure(snap.ceiling.min_free_disk_bytes);
-        let caps = probe_capabilities(
+        let mut caps = probe_capabilities(
             self.config.docker_available,
             self.cache.warm_digests(),
             disk_pressure,
         );
+        caps.user_idle = user_idle;
+        caps.on_battery = on_battery;
+        caps.lan_endpoint = self.config.lan_endpoint.clone();
+
         let mut budget = clamp_budget_to_host(&snap.active_budget, &caps);
+        if should_preempt {
+            budget.sharing_enabled = false;
+        }
+        let effective_role = if self.config.scoped_cert.is_some() {
+            DeviceRole::Node
+        } else {
+            snap.role
+        };
+        if !effective_role.can_share() {
+            budget.sharing_enabled = false;
+        }
         let (active_leases, used_cpu, used_mem, used_vram, used_storage) = {
             let guard = self
                 .active_leases
@@ -791,7 +1067,7 @@ impl WorkerRuntime {
         budget.free_memory_bytes = budget.free_memory_bytes.saturating_sub(used_mem);
         budget.free_vram_bytes = budget.free_vram_bytes.saturating_sub(used_vram);
         budget.free_storage_bytes = budget.free_storage_bytes.saturating_sub(used_storage);
-        Ok((snap.role, caps, budget, active_leases))
+        Ok((effective_role, caps, budget, active_leases))
     }
 
     async fn build_heartbeat_message(&self) -> Result<NodeClientMessage, NodeError> {
@@ -895,6 +1171,18 @@ impl WorkerRuntime {
                     });
                     return Ok(());
                 }
+                let (preempted_now, _, _) = self.evaluate_politeness().await;
+                if preempted_now {
+                    self.outgoing.push(NodeClientMessage::ShardFailed {
+                        job_id: lease.job_id,
+                        shard_id: lease.shard_id,
+                        lease_id: lease.lease_id,
+                        failure_kind: ShardFailureKind::NodePaused,
+                        exit_code: None,
+                        message: Some("preempted by local politeness policy".into()),
+                    });
+                    return Ok(());
+                }
                 if self.cache.disk_pressure(snap.ceiling.min_free_disk_bytes) {
                     self.outgoing.push(NodeClientMessage::ShardFailed {
                         job_id: lease.job_id,
@@ -934,6 +1222,7 @@ impl WorkerRuntime {
     ) {
         let (deadline_tx, mut deadline_rx) = watch::channel(lease.expires_at_unix_ms);
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        let preempt_cancelled = Arc::new(AtomicBool::new(false));
         let key = (lease.shard_id.clone(), lease.lease_id);
         let handle = RunningLeaseHandle {
             lease_ref: ActiveLeaseRef {
@@ -947,6 +1236,7 @@ impl WorkerRuntime {
             storage_bytes: shard.constraints.min_storage_bytes,
             deadline_tx,
             cancel_tx: cancel_tx.clone(),
+            preempt_cancelled: preempt_cancelled.clone(),
         };
         if let Ok(mut guard) = self.active_leases.lock() {
             guard.insert(key.clone(), handle);
@@ -1044,15 +1334,41 @@ impl WorkerRuntime {
                     }
                 }
                 Ok(LeaseExecutionOutcome::Cancelled) => {
-                    tracing::info!(
-                        job_id = %lease.job_id,
-                        shard_id = %lease.shard_id,
-                        lease_id = lease.lease_id,
-                        "shard execution cancelled or self-fenced; output discarded"
-                    );
+                    if preempt_cancelled.load(Ordering::SeqCst) {
+                        if let Ok(hb) = runtime.build_heartbeat_message().await {
+                            runtime.outgoing.push(hb);
+                        }
+                        runtime.outgoing.push(NodeClientMessage::ShardFailed {
+                            job_id: lease.job_id,
+                            shard_id: lease.shard_id,
+                            lease_id: lease.lease_id,
+                            failure_kind: ShardFailureKind::NodePaused,
+                            exit_code: None,
+                            message: Some("preempted by local politeness policy".into()),
+                        });
+                    } else {
+                        tracing::info!(
+                            job_id = %lease.job_id,
+                            shard_id = %lease.shard_id,
+                            lease_id = lease.lease_id,
+                            "shard execution cancelled or self-fenced; output discarded"
+                        );
+                    }
                 }
                 Err(err) => {
-                    if !*cancel_rx.borrow() {
+                    if preempt_cancelled.load(Ordering::SeqCst) && *cancel_rx.borrow() {
+                        if let Ok(hb) = runtime.build_heartbeat_message().await {
+                            runtime.outgoing.push(hb);
+                        }
+                        runtime.outgoing.push(NodeClientMessage::ShardFailed {
+                            job_id: lease.job_id,
+                            shard_id: lease.shard_id,
+                            lease_id: lease.lease_id,
+                            failure_kind: ShardFailureKind::NodePaused,
+                            exit_code: None,
+                            message: Some("preempted by local politeness policy".into()),
+                        });
+                    } else if !*cancel_rx.borrow() {
                         if let Ok(hb) = runtime.build_heartbeat_message().await {
                             runtime.outgoing.push(hb);
                         }
@@ -1313,6 +1629,25 @@ impl WorkerRuntime {
         Ok(final_outcome)
     }
 
+    async fn try_fetch_chunk_from_lan(&self, blake3_hex: &str) -> Option<Vec<u8>> {
+        if self.config.lan_peers.is_empty() {
+            return None;
+        }
+        let keys = self.identity.decode_keys().ok()?;
+        let client = crate::lan::LanPeerClient::new(&self.identity.device_id, keys)
+            .ok()?
+            .with_peer_keys(self.peer_keys.clone());
+        for hint in &self.config.lan_peers {
+            if let Ok(plaintext) = client
+                .fetch_cas_chunk_verified(&hint.endpoint, &hint.device_id, blake3_hex)
+                .await
+            {
+                return Some(plaintext);
+            }
+        }
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn materialize_manifest_entries(
         &self,
@@ -1335,6 +1670,16 @@ impl WorkerRuntime {
 
                 let plaintext = if self.cache.contains(&chunk_digest.blake3_hex) {
                     self.cache.get_verified(&chunk_digest.blake3_hex)?
+                } else if let Some(lan_plain) = self
+                    .try_fetch_chunk_from_lan(&chunk_digest.blake3_hex)
+                    .await
+                {
+                    self.cache.put_verified(
+                        &chunk_digest.blake3_hex,
+                        &lan_plain,
+                        max_storage_bytes,
+                    )?;
+                    lan_plain
                 } else {
                     let sealed_bytes = self
                         .cas_transport
@@ -1908,7 +2253,7 @@ pub async fn unwrap_envelope(
     )?)
 }
 
-fn validate_single_segment(seg: &str) -> Result<(), NodeError> {
+pub(crate) fn validate_single_segment(seg: &str) -> Result<(), NodeError> {
     if seg.is_empty()
         || seg == "."
         || seg == ".."
@@ -1924,7 +2269,7 @@ fn validate_single_segment(seg: &str) -> Result<(), NodeError> {
     Ok(())
 }
 
-fn write_verified_entry(
+pub(crate) fn write_verified_entry(
     root: &Path,
     entry: &compute_contracts::MerkleEntry,
     chunk_bufs: Vec<Vec<u8>>,
@@ -1969,7 +2314,7 @@ fn safe_join(root: &Path, rel: &str) -> Result<PathBuf, NodeError> {
     Ok(out)
 }
 
-fn collect_workspace_files(
+pub(crate) fn collect_workspace_files(
     root: &Path,
     dir: &Path,
     out: &mut Vec<(String, bool, Vec<u8>)>,
@@ -2043,7 +2388,7 @@ fn jittered_backoff(min_delay: Duration, max_delay: Duration, attempt: u32) -> D
     base.mul_f64(0.8 + 0.4 * jitter).min(max_delay)
 }
 
-fn now_unix_secs() -> i64 {
+pub(crate) fn now_unix_secs() -> i64 {
     i64::try_from(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -3232,6 +3577,7 @@ mod tests {
                 storage_bytes: 0,
                 deadline_tx,
                 cancel_tx,
+                preempt_cancelled: Arc::new(AtomicBool::new(false)),
             },
         );
         runtime.reconcile_reattached_leases(&[]);
@@ -3364,6 +3710,7 @@ mod tests {
                 storage_bytes: 0,
                 deadline_tx,
                 cancel_tx,
+                preempt_cancelled: Arc::new(AtomicBool::new(false)),
             },
         );
 
@@ -3740,5 +4087,467 @@ mod tests {
             "no workspace directory should be created for invalid IDs"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn politeness_idle_only_and_battery_preempt_and_resume_cleanly() {
+        use crate::politeness::MockIdleProbe;
+
+        let dir = std::env::temp_dir().join(format!("orbyn-polite-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let keys = DeviceKeys::generate().expect("keys");
+        let identity = StoredDeviceIdentity {
+            account_id: "acct-1".into(),
+            device_id: "dev-idle".into(),
+            device_name: "workstation".into(),
+            email: "u@example.com".into(),
+            engine_url: "https://api.orbyn.dev".into(),
+            hub_url: "https://compute.orbyn.dev".into(),
+            session_token: "tok".into(),
+            device_keys_b64: B64.encode(keys.to_bytes().as_slice()),
+        };
+
+        let mut pol = crate::policy::default_policy(dir.to_string_lossy());
+        pol.role = DeviceRole::Both;
+        pol.sharing_enabled = true;
+        pol.ceiling.allowed_politeness_modes =
+            vec![PolitenessMode::IdleOnly, PolitenessMode::Shared];
+        pol.active_budget.sharing_enabled = true;
+        pol.active_budget.politeness_mode = PolitenessMode::IdleOnly;
+        let policy = PolicyManager::from_policy(dir.join("node-policy.toml"), pol).expect("policy");
+        let cache = CasStore::open(&dir).expect("cas");
+
+        let probe = Arc::new(MockIdleProbe::new(Some(600), false));
+        let cfg = WorkerConfig {
+            idle_probe: probe.clone(),
+            idle_after_secs: 300,
+            pause_on_battery: true,
+            lan_endpoint: Some("http://192.168.1.42:9443".into()),
+            ..WorkerConfig::default()
+        };
+        let runtime = WorkerRuntime::new(
+            identity,
+            policy,
+            cache,
+            Arc::new(MemoryCas::default()),
+            Arc::new(StaticPeerResolver::default()),
+            Arc::new(FakeRunner::new(FakeRunPlan::default())),
+            cfg,
+            dir.join("work"),
+        );
+
+        let (_role, caps, budget, _) = runtime.probe_status_snapshot().await.expect("snap");
+        assert!(caps.user_idle);
+        assert!(!caps.on_battery);
+        assert_eq!(
+            caps.lan_endpoint.as_deref(),
+            Some("http://192.168.1.42:9443")
+        );
+        assert!(budget.sharing_enabled);
+        assert!(!runtime.is_preempted());
+
+        // User returns -> active lease is preempted and LeaseAssign is rejected with NodePaused.
+        let (deadline_tx, _) = watch::channel(now_unix_ms() + 30_000);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let preempt_flag = Arc::new(AtomicBool::new(false));
+        runtime.active_leases.lock().expect("lock").insert(
+            ("s1".into(), 11),
+            RunningLeaseHandle {
+                lease_ref: ActiveLeaseRef {
+                    job_id: "j1".into(),
+                    shard_id: "s1".into(),
+                    lease_id: 11,
+                },
+                cpu_cores: 1,
+                memory_bytes: 0,
+                vram_bytes: 0,
+                storage_bytes: 0,
+                deadline_tx,
+                cancel_tx,
+                preempt_cancelled: preempt_flag.clone(),
+            },
+        );
+
+        probe.set_idle_secs(Some(5));
+        let (preempted, user_idle, _) = runtime.evaluate_politeness().await;
+        assert!(preempted);
+        assert!(!user_idle);
+        assert!(*cancel_rx.borrow());
+        assert!(preempt_flag.load(Ordering::SeqCst));
+
+        // Incoming LeaseAssign while preempted is rejected with NodePaused.
+        runtime
+            .handle_server_message(NodeServerMessage::LeaseAssign {
+                lease: Box::new(LeaseGrant {
+                    lease_id: 12,
+                    job_id: "j2".into(),
+                    shard_id: "s2".into(),
+                    device_id: "dev-idle".into(),
+                    ..LeaseGrant::default()
+                }),
+                job: Box::new(JobSpec::default()),
+                shard: Box::new(ShardSpec::default()),
+                wrapped_key: Box::new(WrappedKeyEnvelope::default()),
+                sealed_manifest_b64: String::new(),
+                parent_outputs: Vec::new(),
+            })
+            .await
+            .expect("reject lease");
+        match runtime.outgoing.pop_front().expect("msg") {
+            NodeClientMessage::ShardFailed {
+                failure_kind: ShardFailureKind::NodePaused,
+                lease_id: 12,
+                ..
+            } => {}
+            other => panic!("expected NodePaused ShardFailed, got {other:?}"),
+        }
+
+        // Idle returns -> preemption clears; battery guard still preempts when on_battery=true.
+        probe.set_idle_secs(Some(400));
+        let (preempted2, user_idle2, _) = runtime.evaluate_politeness().await;
+        assert!(!preempted2);
+        assert!(user_idle2);
+
+        probe.set_on_battery(true);
+        let (preempted3, _, on_bat) = runtime.evaluate_politeness().await;
+        assert!(preempted3);
+        assert!(on_bat);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn evaluate_politeness_skips_probe_when_unneeded_and_bounds_stalled_probe() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingProbe {
+            calls: AtomicUsize,
+            stall: Duration,
+        }
+        impl IdleProbe for CountingProbe {
+            fn idle_secs(&self) -> Option<u64> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if !self.stall.is_zero() {
+                    std::thread::sleep(self.stall);
+                }
+                Some(10)
+            }
+            fn on_battery(&self) -> bool {
+                false
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("orbyn-probe-bound-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let keys = DeviceKeys::generate().expect("keys");
+        let identity = StoredDeviceIdentity {
+            account_id: "acct-1".into(),
+            device_id: "dev-ded".into(),
+            device_name: "srv".into(),
+            email: "u@example.com".into(),
+            engine_url: "https://api.orbyn.dev".into(),
+            hub_url: "https://compute.orbyn.dev".into(),
+            session_token: "tok".into(),
+            device_keys_b64: B64.encode(keys.to_bytes().as_slice()),
+        };
+        let mut pol = crate::policy::default_policy(dir.to_string_lossy());
+        pol.role = DeviceRole::Node;
+        pol.sharing_enabled = true;
+        pol.ceiling.allowed_politeness_modes =
+            vec![PolitenessMode::Dedicated, PolitenessMode::IdleOnly];
+        pol.active_budget.sharing_enabled = true;
+        pol.active_budget.politeness_mode = PolitenessMode::Dedicated;
+        let policy = PolicyManager::from_policy(dir.join("node-policy.toml"), pol).expect("policy");
+        let cache = CasStore::open(&dir).expect("cas");
+
+        let probe = Arc::new(CountingProbe {
+            calls: AtomicUsize::new(0),
+            stall: Duration::ZERO,
+        });
+        let cfg = WorkerConfig {
+            idle_probe: probe.clone(),
+            pause_on_battery: false,
+            ..WorkerConfig::default()
+        };
+        let runtime = WorkerRuntime::new(
+            identity.clone(),
+            policy.clone(),
+            cache.clone(),
+            Arc::new(MemoryCas::default()),
+            Arc::new(StaticPeerResolver::default()),
+            Arc::new(FakeRunner::new(FakeRunPlan::default())),
+            cfg,
+            dir.join("work"),
+        );
+
+        // Dedicated mode with pause_on_battery=false must short-circuit without calling probe.
+        let (preempted, _, _) = runtime.evaluate_politeness().await;
+        assert!(!preempted);
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 0);
+
+        // Switch to IdleOnly with a stalled probe -> bounded by idle_probe_timeout!
+        let mut idle_budget = policy.snapshot().await.active_budget;
+        idle_budget.politeness_mode = PolitenessMode::IdleOnly;
+        policy
+            .apply_budget_update(&idle_budget)
+            .await
+            .expect("idle");
+        let stalled = Arc::new(CountingProbe {
+            calls: AtomicUsize::new(0),
+            stall: Duration::from_secs(5),
+        });
+        let rt_stalled = WorkerRuntime::new(
+            identity,
+            policy,
+            cache,
+            Arc::new(MemoryCas::default()),
+            Arc::new(StaticPeerResolver::default()),
+            Arc::new(FakeRunner::new(FakeRunPlan::default())),
+            WorkerConfig {
+                idle_probe: stalled.clone(),
+                idle_probe_timeout: Duration::from_millis(50),
+                ..WorkerConfig::default()
+            },
+            dir.join("work2"),
+        );
+        let started = std::time::Instant::now();
+        let (preempted2, user_idle, _) = rt_stalled.evaluate_politeness().await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(preempted2);
+        assert!(!user_idle);
+        assert_eq!(stalled.calls.load(Ordering::SeqCst), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn worker_stages_lan_encrypted_chunk_and_falls_back_to_hub_cas_on_miss() {
+        use crate::lan::{LanServer, LanServerState};
+
+        let dir = std::env::temp_dir().join(format!("orbyn-lan-stage-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let sub_keys = DeviceKeys::generate().expect("sub");
+        let peer_keys_dev = DeviceKeys::generate().expect("peer");
+        let worker_keys = DeviceKeys::generate().expect("worker");
+
+        let resolver = Arc::new(StaticPeerResolver::from_public_keys([
+            ("sub-1".into(), sub_keys.public()),
+            ("peer-1".into(), peer_keys_dev.public()),
+            ("worker-1".into(), worker_keys.public()),
+        ]));
+
+        // Start peer LAN server holding ONLY chunk_a.
+        let peer_dir = dir.join("peer");
+        let mut peer_pol = crate::policy::default_policy(peer_dir.to_string_lossy());
+        peer_pol.role = DeviceRole::Both;
+        peer_pol.sharing_enabled = true;
+        let peer_policy = PolicyManager::from_policy(peer_dir.join("node-policy.toml"), peer_pol)
+            .expect("peer policy");
+        let peer_cache = CasStore::open(&peer_dir).expect("peer cas");
+        let lan_data = b"chunk-served-over-encrypted-lan";
+        let lan_hash = blake3::hash(lan_data).to_hex().to_string();
+        peer_cache
+            .put_verified(&lan_hash, lan_data, 10 * 1024 * 1024)
+            .expect("put lan chunk");
+
+        let peer_id = StoredDeviceIdentity {
+            account_id: "acct-1".into(),
+            device_id: "peer-1".into(),
+            device_name: "peer".into(),
+            email: "u@example.com".into(),
+            engine_url: "https://api.orbyn.dev".into(),
+            hub_url: "https://compute.orbyn.dev".into(),
+            session_token: String::new(),
+            device_keys_b64: B64.encode(peer_keys_dev.to_bytes().as_slice()),
+        };
+        let lan_server = LanServer::bind(
+            "127.0.0.1:0".parse().expect("addr"),
+            LanServerState::new(
+                peer_id,
+                peer_policy,
+                peer_cache,
+                resolver.clone(),
+                Arc::new(FakeRunner::new(FakeRunPlan::default())),
+                peer_dir.join("work"),
+            ),
+        )
+        .await
+        .expect("bind lan");
+        let lan_ep = lan_server.endpoint_url();
+        let (lan_tx, lan_rx) = watch::channel(false);
+        let lan_task = tokio::spawn(async move {
+            let _ = lan_server.serve(lan_rx).await;
+        });
+
+        // Hub CAS holds ONLY chunk_b (JobKey-sealed); chunk_a is NOT in Hub CAS!
+        let hub_data = b"chunk-only-in-hub-cas";
+        let hub_hash = blake3::hash(hub_data).to_hex().to_string();
+        let job_key = JobKey::generate().expect("job key");
+        let hub_sealed = job_key
+            .seal_chunk("acct-1", "job-lan-fb", hub_data)
+            .expect("seal hub");
+        let hub_cas = Arc::new(MemoryCas::default());
+        hub_cas
+            .put_chunk_scoped("job-lan-fb", &hub_hash, hub_sealed.payload.to_bytes())
+            .await
+            .expect("put hub");
+
+        let (manifest, _) = build_merkle_manifest(
+            &[
+                ManifestInputFile {
+                    path: "a.txt",
+                    executable: false,
+                    data: lan_data,
+                },
+                ManifestInputFile {
+                    path: "b.txt",
+                    executable: false,
+                    data: hub_data,
+                },
+            ],
+            MAX_CHUNK_BYTES,
+        )
+        .expect("manifest");
+
+        let w_dir = dir.join("worker");
+        let w_pol = crate::policy::default_policy(w_dir.to_string_lossy());
+        let w_policy =
+            PolicyManager::from_policy(w_dir.join("node-policy.toml"), w_pol).expect("w policy");
+        let w_cache = CasStore::open(&w_dir).expect("w cas");
+        let runtime = WorkerRuntime::new(
+            StoredDeviceIdentity {
+                account_id: "acct-1".into(),
+                device_id: "worker-1".into(),
+                device_name: "worker".into(),
+                email: "u@example.com".into(),
+                engine_url: "https://api.orbyn.dev".into(),
+                hub_url: "https://compute.orbyn.dev".into(),
+                session_token: "tok".into(),
+                device_keys_b64: B64.encode(worker_keys.to_bytes().as_slice()),
+            },
+            w_policy,
+            w_cache,
+            hub_cas,
+            resolver,
+            Arc::new(FakeRunner::new(FakeRunPlan::default())),
+            WorkerConfig {
+                lan_peers: vec![LanPeerHint {
+                    device_id: "peer-1".into(),
+                    endpoint: lan_ep,
+                }],
+                ..WorkerConfig::default()
+            },
+            w_dir.join("work"),
+        );
+
+        let stage_dir = dir.join("staged");
+        std::fs::create_dir_all(&stage_dir).expect("mkdir stage");
+        let mut pins = Vec::new();
+        runtime
+            .materialize_manifest_entries(
+                "acct-1",
+                "job-lan-fb",
+                &job_key,
+                &manifest,
+                &stage_dir,
+                10 * 1024 * 1024,
+                &mut pins,
+                None,
+            )
+            .await
+            .expect("materialize from LAN + Hub fallback");
+
+        assert_eq!(std::fs::read(stage_dir.join("a.txt")).expect("a"), lan_data);
+        assert_eq!(std::fs::read(stage_dir.join("b.txt")).expect("b"), hub_data);
+
+        let _ = lan_tx.send(true);
+        let _ = lan_task.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verified_scoped_recipients_filters_untrusted_expired_and_tampered() {
+        let issuer = DeviceKeys::generate().expect("issuer");
+        let other = DeviceKeys::generate().expect("other");
+        let worker_ok = DeviceKeys::generate().expect("worker ok");
+        let worker_bad = DeviceKeys::generate().expect("worker bad");
+        let now = 1_700_000_000_i64;
+
+        let devices = vec![EngineDeviceRecord {
+            id: "dev-issuer".into(),
+            name: "issuer".into(),
+            platform: "macos".into(),
+            app: Some("compute".into()),
+            state: "trusted".into(),
+            signing_key: B64.encode(issuer.public().signing),
+            agreement_key: B64.encode(issuer.public().agreement),
+            current: true,
+        }];
+
+        let valid_cert = compute_crypto::sign_scoped_worker_cert(
+            &issuer,
+            &ScopedWorkerCert {
+                version: 1,
+                account_id: "acct".into(),
+                worker_device_id: "w-ok".into(),
+                worker_signing_key_b64: B64.encode(worker_ok.public().signing),
+                worker_agreement_key_b64: B64.encode(worker_ok.public().agreement),
+                issuer_device_id: "dev-issuer".into(),
+                issuer_signing_key_b64: B64.encode(issuer.public().signing),
+                scopes: vec!["compute:worker".into()],
+                issued_at_unix: now,
+                expires_at_unix: now + 3600,
+                issuer_signature_b64: String::new(),
+            },
+        )
+        .expect("sign ok");
+
+        let untrusted_issuer_cert = compute_crypto::sign_scoped_worker_cert(
+            &other,
+            &ScopedWorkerCert {
+                version: 1,
+                account_id: "acct".into(),
+                worker_device_id: "w-evil".into(),
+                worker_signing_key_b64: B64.encode(worker_bad.public().signing),
+                worker_agreement_key_b64: B64.encode(worker_bad.public().agreement),
+                issuer_device_id: "dev-other".into(),
+                issuer_signing_key_b64: B64.encode(other.public().signing),
+                scopes: vec!["compute:worker".into()],
+                issued_at_unix: now,
+                expires_at_unix: now + 3600,
+                issuer_signature_b64: String::new(),
+            },
+        )
+        .expect("sign evil");
+
+        let views = vec![
+            ScopedWorkerView {
+                worker_device_id: "w-ok".into(),
+                issuer_device_id: "dev-issuer".into(),
+                scopes: vec!["compute:worker".into()],
+                expires_at: "2026-12-07T00:00:00Z".into(),
+                revoked: false,
+                cert: Some(valid_cert.clone()),
+            },
+            ScopedWorkerView {
+                worker_device_id: "w-ok".into(),
+                issuer_device_id: "dev-issuer".into(),
+                scopes: vec!["compute:worker".into()],
+                expires_at: "2026-12-07T00:00:00Z".into(),
+                revoked: true,
+                cert: Some(valid_cert),
+            },
+            ScopedWorkerView {
+                worker_device_id: "w-evil".into(),
+                issuer_device_id: "dev-other".into(),
+                scopes: vec!["compute:worker".into()],
+                expires_at: "2026-12-07T00:00:00Z".into(),
+                revoked: false,
+                cert: Some(untrusted_issuer_cert),
+            },
+        ];
+
+        let verified = verified_scoped_recipients(&devices, &views, now);
+        assert_eq!(verified, vec![("w-ok".into(), worker_ok.public())]);
     }
 }

@@ -4,11 +4,14 @@
 
 pub mod cas;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use compute_contracts::{CasDigest, MerkleManifest};
+use compute_contracts::{CasDigest, MerkleManifest, ScopedWorkerCert};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hkdf::Hkdf;
+use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use thiserror::Error;
@@ -36,6 +39,14 @@ pub const CONTEXT_WRAP_V1: &str = "orbyn/compute/wrap/v1";
 pub const CONNECT_CONTEXT: &str = "orbyn/compute-connect/v1";
 /// Domain-separation prefix for canonical Action Cache keys.
 pub const ACTION_KEY_DOMAIN_V1: &[u8] = b"orbyn/compute-action-key/v1";
+/// Domain-separation context for trusted-device-issued scoped compute-only worker certificates.
+pub const CONTEXT_SCOPED_WORKER_CERT_V1: &[u8] = b"orbyn/compute-scoped-worker-cert/v1";
+/// Domain-separation context for mutual Ed25519 LAN peer HTTP requests.
+pub const CONTEXT_LAN_AUTH_V1: &[u8] = b"orbyn/compute-lan/v1";
+/// Domain-separation context for `Authorization: OrbynScoped` CAS HTTP requests.
+pub const CONTEXT_SCOPED_HTTP_V1: &[u8] = b"orbyn/compute-scoped-http/v1";
+/// Domain-separation context for ephemeral X25519 + XChaCha20-Poly1305 LAN CAS chunk responses.
+pub const CONTEXT_LAN_CAS_V1: &str = "orbyn/compute-lan-cas/v1";
 
 /// Computes a canonical 64-character lowercase BLAKE3 hex action cache key.
 ///
@@ -103,9 +114,13 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// Joins a domain-separation `context` and `aad` with a length prefix so distinct
 /// `(context, aad)` pairs never collide.
 pub(crate) fn bind_context(context: &str, aad: &[u8]) -> Vec<u8> {
+    bind_context_bytes(context.as_bytes(), aad)
+}
+
+pub(crate) fn bind_context_bytes(context: &[u8], aad: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + context.len() + aad.len());
     out.extend_from_slice(&(context.len() as u64).to_be_bytes());
-    out.extend_from_slice(context.as_bytes());
+    out.extend_from_slice(context);
     out.extend_from_slice(aad);
     out
 }
@@ -600,6 +615,297 @@ pub fn verify_connect_proof(
     .map_err(|_| CryptoError::Signature)
 }
 
+fn decode_b64_32(b64: &str) -> Result<[u8; 32], CryptoError> {
+    let raw = B64
+        .decode(b64.trim())
+        .map_err(|_| CryptoError::InvalidKey)?;
+    raw.try_into().map_err(|_| CryptoError::InvalidKey)
+}
+
+fn scoped_worker_cert_transcript(cert: &ScopedWorkerCert) -> Vec<u8> {
+    let mut out = Vec::with_capacity(256);
+    out.extend_from_slice(&cert.version.to_be_bytes());
+    push_len_prefixed(&mut out, cert.account_id.as_bytes());
+    push_len_prefixed(&mut out, cert.worker_device_id.as_bytes());
+    push_len_prefixed(&mut out, cert.worker_signing_key_b64.as_bytes());
+    push_len_prefixed(&mut out, cert.worker_agreement_key_b64.as_bytes());
+    push_len_prefixed(&mut out, cert.issuer_device_id.as_bytes());
+    push_len_prefixed(&mut out, cert.issuer_signing_key_b64.as_bytes());
+    out.extend_from_slice(&(cert.scopes.len() as u64).to_be_bytes());
+    for scope in &cert.scopes {
+        push_len_prefixed(&mut out, scope.as_bytes());
+    }
+    out.extend_from_slice(&cert.issued_at_unix.to_be_bytes());
+    out.extend_from_slice(&cert.expires_at_unix.to_be_bytes());
+    out
+}
+
+fn validate_scoped_worker_cert_shape(
+    cert: &ScopedWorkerCert,
+) -> Result<([u8; 32], [u8; 32]), CryptoError> {
+    if cert.version != 1 {
+        return Err(CryptoError::Signature);
+    }
+    if cert.scopes.len() != 1 || cert.scopes[0] != "compute:worker" {
+        return Err(CryptoError::Signature);
+    }
+    if cert.account_id.is_empty()
+        || cert.worker_device_id.is_empty()
+        || cert.issuer_device_id.is_empty()
+        || cert.expires_at_unix <= cert.issued_at_unix
+    {
+        return Err(CryptoError::Signature);
+    }
+    let worker_signing = decode_b64_32(&cert.worker_signing_key_b64)?;
+    let _ = VerifyingKey::from_bytes(&worker_signing).map_err(|_| CryptoError::InvalidKey)?;
+    let _worker_agreement = decode_b64_32(&cert.worker_agreement_key_b64)?;
+    let issuer_signing = decode_b64_32(&cert.issuer_signing_key_b64)?;
+    let _ = VerifyingKey::from_bytes(&issuer_signing).map_err(|_| CryptoError::InvalidKey)?;
+    Ok((worker_signing, issuer_signing))
+}
+
+/// Signs a [`ScopedWorkerCert`] (`version = 1`, `scopes = ["compute:worker"]`) with `issuer_keys`.
+pub fn sign_scoped_worker_cert(
+    issuer_keys: &DeviceKeys,
+    cert: &ScopedWorkerCert,
+) -> Result<ScopedWorkerCert, CryptoError> {
+    let mut signed = cert.clone();
+    signed.issuer_signing_key_b64 = B64.encode(issuer_keys.public().signing);
+    validate_scoped_worker_cert_shape(&signed)?;
+    let transcript = scoped_worker_cert_transcript(&signed);
+    let payload = bind_context_bytes(CONTEXT_SCOPED_WORKER_CERT_V1, &transcript);
+    let sig = issuer_keys.signing.sign(&payload).to_bytes();
+    signed.issuer_signature_b64 = B64.encode(sig);
+    Ok(signed)
+}
+
+/// Verifies a [`ScopedWorkerCert`] against `pinned_issuer_signing_key` and `now_unix` using `verify_strict`.
+pub fn verify_scoped_worker_cert(
+    cert: &ScopedWorkerCert,
+    pinned_issuer_signing_key: &[u8; 32],
+    now_unix: i64,
+) -> Result<(), CryptoError> {
+    let (_, cert_issuer_signing) = validate_scoped_worker_cert_shape(cert)?;
+    if cert.issued_at_unix > now_unix.saturating_add(60) || cert.expires_at_unix <= now_unix {
+        return Err(CryptoError::Signature);
+    }
+    if !constant_time_eq(&cert_issuer_signing, pinned_issuer_signing_key) {
+        return Err(CryptoError::Signature);
+    }
+    let sig_vec = B64
+        .decode(cert.issuer_signature_b64.trim())
+        .map_err(|_| CryptoError::Signature)?;
+    let sig_bytes: [u8; 64] = sig_vec.try_into().map_err(|_| CryptoError::Signature)?;
+    let key =
+        VerifyingKey::from_bytes(pinned_issuer_signing_key).map_err(|_| CryptoError::InvalidKey)?;
+    let transcript = scoped_worker_cert_transcript(cert);
+    let payload = bind_context_bytes(CONTEXT_SCOPED_WORKER_CERT_V1, &transcript);
+    key.verify_strict(&payload, &Signature::from_bytes(&sig_bytes))
+        .map_err(|_| CryptoError::Signature)
+}
+
+fn lan_request_transcript(
+    method: &str,
+    path: &str,
+    timestamp_unix: i64,
+    nonce: &str,
+    body_blake3_hex: &str,
+) -> Vec<u8> {
+    let mut out =
+        Vec::with_capacity(64 + method.len() + path.len() + nonce.len() + body_blake3_hex.len());
+    push_len_prefixed(&mut out, CONTEXT_LAN_AUTH_V1);
+    push_len_prefixed(&mut out, method.as_bytes());
+    push_len_prefixed(&mut out, path.as_bytes());
+    out.extend_from_slice(&timestamp_unix.to_be_bytes());
+    push_len_prefixed(&mut out, nonce.as_bytes());
+    push_len_prefixed(&mut out, body_blake3_hex.as_bytes());
+    out
+}
+
+/// Signs an authenticated LAN HTTP request under [`CONTEXT_LAN_AUTH_V1`].
+pub fn sign_lan_request(
+    keys: &DeviceKeys,
+    method: &str,
+    path: &str,
+    timestamp_unix: i64,
+    nonce: &str,
+    body_blake3_hex: &str,
+) -> [u8; 64] {
+    let transcript = lan_request_transcript(method, path, timestamp_unix, nonce, body_blake3_hex);
+    keys.signing.sign(&transcript).to_bytes()
+}
+
+/// Verifies an authenticated LAN HTTP request using `verify_strict`.
+pub fn verify_lan_request(
+    signing_key: &[u8; 32],
+    method: &str,
+    path: &str,
+    timestamp_unix: i64,
+    nonce: &str,
+    body_blake3_hex: &str,
+    signature: &[u8; 64],
+) -> Result<(), CryptoError> {
+    let key = VerifyingKey::from_bytes(signing_key).map_err(|_| CryptoError::InvalidKey)?;
+    let transcript = lan_request_transcript(method, path, timestamp_unix, nonce, body_blake3_hex);
+    key.verify_strict(&transcript, &Signature::from_bytes(signature))
+        .map_err(|_| CryptoError::Signature)
+}
+
+/// Signed `Authorization: OrbynScoped <base64url(json)>` CAS authentication payload.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScopedWorkerHttpAuth {
+    pub worker_device_id: String,
+    pub account_id: String,
+    pub timestamp_unix: i64,
+    pub nonce: String,
+    pub method: String,
+    pub path: String,
+    pub signature_b64: String,
+}
+
+fn scoped_http_transcript(auth: &ScopedWorkerHttpAuth) -> Vec<u8> {
+    let mut out = Vec::with_capacity(128);
+    push_len_prefixed(&mut out, CONTEXT_SCOPED_HTTP_V1);
+    push_len_prefixed(&mut out, auth.worker_device_id.as_bytes());
+    push_len_prefixed(&mut out, auth.account_id.as_bytes());
+    out.extend_from_slice(&auth.timestamp_unix.to_be_bytes());
+    push_len_prefixed(&mut out, auth.nonce.as_bytes());
+    push_len_prefixed(&mut out, auth.method.as_bytes());
+    push_len_prefixed(&mut out, auth.path.as_bytes());
+    out
+}
+
+/// Signs an `Authorization: OrbynScoped` CAS HTTP auth payload with the worker's Ed25519 key.
+pub fn sign_scoped_http_auth(
+    worker_keys: &DeviceKeys,
+    worker_device_id: &str,
+    account_id: &str,
+    timestamp_unix: i64,
+    nonce: &str,
+    method: &str,
+    path: &str,
+) -> ScopedWorkerHttpAuth {
+    let mut payload = ScopedWorkerHttpAuth {
+        worker_device_id: worker_device_id.to_owned(),
+        account_id: account_id.to_owned(),
+        timestamp_unix,
+        nonce: nonce.to_owned(),
+        method: method.to_owned(),
+        path: path.to_owned(),
+        signature_b64: String::new(),
+    };
+    let transcript = scoped_http_transcript(&payload);
+    let sig = worker_keys.signing.sign(&transcript).to_bytes();
+    payload.signature_b64 = B64.encode(sig);
+    payload
+}
+
+/// Verifies an `Authorization: OrbynScoped` CAS HTTP auth payload using `verify_strict`.
+pub fn verify_scoped_http_auth(
+    worker_signing_key: &[u8; 32],
+    auth: &ScopedWorkerHttpAuth,
+) -> Result<(), CryptoError> {
+    if auth.worker_device_id.is_empty()
+        || auth.account_id.is_empty()
+        || auth.nonce.is_empty()
+        || auth.method.is_empty()
+        || auth.path.is_empty()
+    {
+        return Err(CryptoError::Signature);
+    }
+    let sig_vec = B64
+        .decode(auth.signature_b64.trim())
+        .map_err(|_| CryptoError::Signature)?;
+    let sig_bytes: [u8; 64] = sig_vec.try_into().map_err(|_| CryptoError::Signature)?;
+    let key = VerifyingKey::from_bytes(worker_signing_key).map_err(|_| CryptoError::InvalidKey)?;
+    let transcript = scoped_http_transcript(auth);
+    key.verify_strict(&transcript, &Signature::from_bytes(&sig_bytes))
+        .map_err(|_| CryptoError::Signature)
+}
+
+/// Canonical AAD for encrypted LAN CAS chunk responses:
+/// `(sender_device_id, recipient_device_id, blake3_hex, req_nonce)`.
+pub fn lan_cas_aad(
+    sender_device_id: &str,
+    recipient_device_id: &str,
+    blake3_hex: &str,
+    req_nonce: &str,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        32 + sender_device_id.len()
+            + recipient_device_id.len()
+            + blake3_hex.len()
+            + req_nonce.len(),
+    );
+    push_len_prefixed(&mut out, sender_device_id.as_bytes());
+    push_len_prefixed(&mut out, recipient_device_id.as_bytes());
+    push_len_prefixed(&mut out, blake3_hex.as_bytes());
+    push_len_prefixed(&mut out, req_nonce.as_bytes());
+    out
+}
+
+/// Seals a LAN CAS chunk response to `recipient_agreement_key` using ephemeral X25519 +
+/// HKDF-SHA256 + XChaCha20-Poly1305 (`ephemeral_x25519_pub (32B) || nonce (24B) || ciphertext`).
+pub fn seal_lan_cas_chunk(
+    recipient_agreement_key: &[u8; 32],
+    sender_device_id: &str,
+    recipient_device_id: &str,
+    blake3_hex: &str,
+    req_nonce: &str,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let ephemeral_secret = StaticSecret::from(random::<32>()?);
+    let ephemeral = PublicKey::from(&ephemeral_secret).to_bytes();
+    let shared = ephemeral_secret.diffie_hellman(&PublicKey::from(*recipient_agreement_key));
+    if !shared.was_contributory() {
+        return Err(CryptoError::InvalidKey);
+    }
+    let aead_key = derive_wrapping_key(
+        shared.as_bytes(),
+        &ephemeral,
+        recipient_agreement_key,
+        CONTEXT_LAN_CAS_V1,
+    )?;
+    let aad = lan_cas_aad(sender_device_id, recipient_device_id, blake3_hex, req_nonce);
+    let sealed = aead_key.seal(CONTEXT_LAN_CAS_V1, &aad, plaintext)?;
+    let mut out = Vec::with_capacity(32 + NONCE_LEN + sealed.ciphertext.len());
+    out.extend_from_slice(&ephemeral);
+    out.extend_from_slice(&sealed.to_bytes());
+    Ok(out)
+}
+
+/// Opens a sealed LAN CAS chunk response created by [`seal_lan_cas_chunk`].
+pub fn open_lan_cas_chunk(
+    recipient_keys: &DeviceKeys,
+    sender_device_id: &str,
+    recipient_device_id: &str,
+    blake3_hex: &str,
+    req_nonce: &str,
+    wire_bytes: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    if wire_bytes.len() < 32 + NONCE_LEN {
+        return Err(CryptoError::Open);
+    }
+    let (ephemeral_slice, sealed_slice) = wire_bytes.split_at(32);
+    let ephemeral: [u8; 32] = ephemeral_slice.try_into().map_err(|_| CryptoError::Open)?;
+    let sealed = SealedPayload::from_bytes(sealed_slice)?;
+    let shared = recipient_keys
+        .agreement
+        .diffie_hellman(&PublicKey::from(ephemeral));
+    if !shared.was_contributory() {
+        return Err(CryptoError::InvalidKey);
+    }
+    let aead_key = derive_wrapping_key(
+        shared.as_bytes(),
+        &ephemeral,
+        &recipient_keys.public().agreement,
+        CONTEXT_LAN_CAS_V1,
+    )?;
+    let aad = lan_cas_aad(sender_device_id, recipient_device_id, blake3_hex, req_nonce);
+    aead_key.open(CONTEXT_LAN_CAS_V1, &aad, &sealed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -870,5 +1176,191 @@ mod tests {
             &[("a", "hash-a"), ("b", "hash-b")],
         );
         assert_ne!(h1, h_diff);
+    }
+
+    #[test]
+    fn scoped_worker_cert_sign_and_verify_enforces_constraints() -> R {
+        let issuer = DeviceKeys::generate()?;
+        let worker = DeviceKeys::generate()?;
+        let now = 1_700_000_000_i64;
+
+        let unsigned = ScopedWorkerCert {
+            version: 1,
+            account_id: "acct-1".into(),
+            worker_device_id: "worker-1".into(),
+            worker_signing_key_b64: B64.encode(worker.public().signing),
+            worker_agreement_key_b64: B64.encode(worker.public().agreement),
+            issuer_device_id: "dev-issuer".into(),
+            issuer_signing_key_b64: String::new(),
+            scopes: vec!["compute:worker".into()],
+            issued_at_unix: now,
+            expires_at_unix: now + 3600,
+            issuer_signature_b64: String::new(),
+        };
+
+        let cert = sign_scoped_worker_cert(&issuer, &unsigned)?;
+        verify_scoped_worker_cert(&cert, &issuer.public().signing, now)?;
+        verify_scoped_worker_cert(&cert, &issuer.public().signing, now + 3599)?;
+
+        // Expired
+        assert_eq!(
+            verify_scoped_worker_cert(&cert, &issuer.public().signing, now + 3600),
+            Err(CryptoError::Signature)
+        );
+        // Future issued_at beyond +60s clock skew
+        assert_eq!(
+            verify_scoped_worker_cert(&cert, &issuer.public().signing, now - 61),
+            Err(CryptoError::Signature)
+        );
+        // Wrong pinned issuer key
+        assert_eq!(
+            verify_scoped_worker_cert(&cert, &worker.public().signing, now),
+            Err(CryptoError::Signature)
+        );
+        // Tampered worker_device_id
+        let mut tampered_id = cert.clone();
+        tampered_id.worker_device_id = "worker-evil".into();
+        assert_eq!(
+            verify_scoped_worker_cert(&tampered_id, &issuer.public().signing, now),
+            Err(CryptoError::Signature)
+        );
+        // Wrong version
+        let mut bad_ver = cert.clone();
+        bad_ver.version = 2;
+        assert_eq!(
+            verify_scoped_worker_cert(&bad_ver, &issuer.public().signing, now),
+            Err(CryptoError::Signature)
+        );
+        // Wrong scopes
+        let mut bad_scope = cert.clone();
+        bad_scope.scopes = vec!["compute:worker".into(), "zones:read".into()];
+        assert_eq!(
+            verify_scoped_worker_cert(&bad_scope, &issuer.public().signing, now),
+            Err(CryptoError::Signature)
+        );
+        // Invalid worker pubkey bytes
+        let mut bad_key = cert;
+        bad_key.worker_signing_key_b64 = "short".into();
+        assert_eq!(
+            verify_scoped_worker_cert(&bad_key, &issuer.public().signing, now),
+            Err(CryptoError::InvalidKey)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn lan_request_and_scoped_http_signatures_verify_and_reject_tamper() -> R {
+        let keys = DeviceKeys::generate()?;
+        let pubk = keys.public();
+        let ts = 1_700_000_000_i64;
+        let body_hash = blake3::hash(b"hello-lan").to_hex().to_string();
+
+        let sig = sign_lan_request(&keys, "POST", "/lan/v1/jobs/run", ts, "nonce-1", &body_hash);
+        verify_lan_request(
+            &pubk.signing,
+            "POST",
+            "/lan/v1/jobs/run",
+            ts,
+            "nonce-1",
+            &body_hash,
+            &sig,
+        )?;
+        assert_eq!(
+            verify_lan_request(
+                &pubk.signing,
+                "GET",
+                "/lan/v1/jobs/run",
+                ts,
+                "nonce-1",
+                &body_hash,
+                &sig
+            ),
+            Err(CryptoError::Signature)
+        );
+        assert_eq!(
+            verify_lan_request(
+                &pubk.signing,
+                "POST",
+                "/lan/v1/jobs/run",
+                ts + 1,
+                "nonce-1",
+                &body_hash,
+                &sig
+            ),
+            Err(CryptoError::Signature)
+        );
+
+        let scoped_auth = sign_scoped_http_auth(
+            &keys,
+            "worker-1",
+            "acct-1",
+            ts,
+            "nonce-2",
+            "GET",
+            "/v1/cas/abc",
+        );
+        verify_scoped_http_auth(&pubk.signing, &scoped_auth)?;
+        let mut tampered = scoped_auth;
+        tampered.path = "/v1/jobs".into();
+        assert_eq!(
+            verify_scoped_http_auth(&pubk.signing, &tampered),
+            Err(CryptoError::Signature)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn lan_cas_chunk_seal_and_open_enforces_aad_and_key_binding() -> R {
+        let recipient = DeviceKeys::generate()?;
+        let other = DeviceKeys::generate()?;
+        let plaintext = b"super-secret-lan-cas-plaintext-chunk";
+        let hash = blake3::hash(plaintext).to_hex().to_string();
+
+        let sealed = seal_lan_cas_chunk(
+            &recipient.public().agreement,
+            "sender-1",
+            "recip-1",
+            &hash,
+            "nonce-1",
+            plaintext,
+        )?;
+        assert!(
+            !sealed.windows(plaintext.len()).any(|w| w == plaintext),
+            "wire bytes must not expose plaintext"
+        );
+
+        let opened =
+            open_lan_cas_chunk(&recipient, "sender-1", "recip-1", &hash, "nonce-1", &sealed)?;
+        assert_eq!(opened, plaintext);
+
+        // Wrong recipient key, sender, recipient_id, hash, or req_nonce must fail AEAD open.
+        assert_eq!(
+            open_lan_cas_chunk(&other, "sender-1", "recip-1", &hash, "nonce-1", &sealed),
+            Err(CryptoError::Open)
+        );
+        assert_eq!(
+            open_lan_cas_chunk(&recipient, "sender-2", "recip-1", &hash, "nonce-1", &sealed),
+            Err(CryptoError::Open)
+        );
+        assert_eq!(
+            open_lan_cas_chunk(&recipient, "sender-1", "recip-2", &hash, "nonce-1", &sealed),
+            Err(CryptoError::Open)
+        );
+        assert_eq!(
+            open_lan_cas_chunk(
+                &recipient,
+                "sender-1",
+                "recip-1",
+                &"0".repeat(64),
+                "nonce-1",
+                &sealed
+            ),
+            Err(CryptoError::Open)
+        );
+        assert_eq!(
+            open_lan_cas_chunk(&recipient, "sender-1", "recip-1", &hash, "nonce-2", &sealed),
+            Err(CryptoError::Open)
+        );
+        Ok(())
     }
 }

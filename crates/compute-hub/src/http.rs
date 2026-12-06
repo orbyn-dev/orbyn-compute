@@ -5,20 +5,22 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State};
 use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
+use chrono::Utc;
 use compute_contracts::{
     ApiError, CasMissingRequest, CasMissingResponse, DeviceRole, JobListResponse,
     JobStatusResponse, LogsPageResponse, NodeControlAction, NodeListResponse, NodeServerMessage,
-    NodeStatus, RemoteBudgetUpdateRequest, RemoteNodeControlRequest, SubmitJobRequest,
+    NodeStatus, RegisterScopedWorkerRequest, RemoteBudgetUpdateRequest, RemoteNodeControlRequest,
+    ScopedWorkerView, SubmitJobRequest,
 };
-use compute_crypto::MAX_CHUNK_BYTES;
+use compute_crypto::{MAX_CHUNK_BYTES, verify_scoped_worker_cert};
 use serde::Deserialize;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 
 use crate::HubState;
-use crate::auth::AuthUser;
+use crate::auth::{AuthUser, CasAuth};
 use crate::db;
 use crate::error::{HubError, api_error};
 use crate::ws;
@@ -52,6 +54,14 @@ pub fn router(state: HubState) -> Router {
         .route("/v1/nodes", get(list_nodes))
         .route("/v1/nodes/{id}/control", post(control_node))
         .route("/v1/nodes/{id}/budget", put(update_node_budget))
+        .route(
+            "/v1/workers/scoped",
+            get(list_scoped_workers).post(register_scoped_worker),
+        )
+        .route(
+            "/v1/workers/scoped/{worker_device_id}",
+            delete(revoke_scoped_worker),
+        )
         .route("/v1/cas/missing", post(cas_missing))
         .layer(DefaultBodyLimit::max(JSON_BODY_LIMIT));
 
@@ -286,6 +296,48 @@ async fn update_node_budget(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn register_scoped_worker(
+    State(state): State<HubState>,
+    AuthUser(session): AuthUser,
+    JsonBody(req): JsonBody<RegisterScopedWorkerRequest>,
+) -> Result<(StatusCode, Json<ScopedWorkerView>), HubError> {
+    if req.cert.account_id != session.account_id || req.cert.issuer_device_id != session.device_id {
+        return Err(HubError::Unauthorized);
+    }
+    crate::cas::validate_scope_id(&req.cert.worker_device_id).map_err(|_| {
+        HubError::BadRequest("worker_device_id must be 1..=128 ASCII [A-Za-z0-9_-]".into())
+    })?;
+    let now_unix = Utc::now().timestamp();
+    verify_scoped_worker_cert(&req.cert, &session.signing_key, now_unix)
+        .map_err(|_| HubError::BadRequest("invalid or expired scoped worker certificate".into()))?;
+    let view = db::register_scoped_worker(&state.pool, &req.cert).await?;
+    Ok((StatusCode::CREATED, Json(view)))
+}
+
+async fn list_scoped_workers(
+    State(state): State<HubState>,
+    AuthUser(session): AuthUser,
+) -> Result<Json<Vec<ScopedWorkerView>>, HubError> {
+    let workers = db::list_scoped_workers(&state.pool, &session.account_id).await?;
+    Ok(Json(workers))
+}
+
+async fn revoke_scoped_worker(
+    State(state): State<HubState>,
+    AuthUser(session): AuthUser,
+    Path(worker_device_id): Path<String>,
+) -> Result<StatusCode, HubError> {
+    crate::cas::validate_scope_id(&worker_device_id).map_err(|_| {
+        HubError::BadRequest("worker_device_id must be 1..=128 ASCII [A-Za-z0-9_-]".into())
+    })?;
+    db::revoke_scoped_worker(&state.pool, &session.account_id, &worker_device_id).await?;
+    let cancel_targets = db::revoke_node_and_leases(&state.pool, &worker_device_id).await?;
+    state.live_nodes.send_cancellations(&cancel_targets);
+    state.live_nodes.disconnect(&worker_device_id);
+    state.notify_scheduler();
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct CasScopeQuery {
     #[serde(default)]
@@ -303,7 +355,7 @@ impl CasScopeQuery {
 
 async fn cas_missing(
     State(state): State<HubState>,
-    AuthUser(session): AuthUser,
+    auth: CasAuth,
     Query(query): Query<CasScopeQuery>,
     JsonBody(req): JsonBody<CasMissingRequest>,
 ) -> Result<Json<CasMissingResponse>, HubError> {
@@ -311,7 +363,7 @@ async fn cas_missing(
         .cas
         .find_missing_in_scope(
             &state.pool,
-            &session.account_id,
+            &auth.account_id,
             query.normalized(),
             &req.digests,
         )
@@ -321,7 +373,7 @@ async fn cas_missing(
 
 async fn put_cas_chunk(
     State(state): State<HubState>,
-    AuthUser(session): AuthUser,
+    auth: CasAuth,
     Path(hash): Path<String>,
     Query(query): Query<CasScopeQuery>,
     req: Request,
@@ -343,7 +395,7 @@ async fn put_cas_chunk(
         .cas
         .put_chunk_in_scope(
             &state.pool,
-            &session.account_id,
+            &auth.account_id,
             query.normalized(),
             &hash,
             &bytes,
@@ -354,13 +406,13 @@ async fn put_cas_chunk(
 
 async fn get_cas_chunk(
     State(state): State<HubState>,
-    AuthUser(session): AuthUser,
+    auth: CasAuth,
     Path(hash): Path<String>,
     Query(query): Query<CasScopeQuery>,
 ) -> Result<Response, HubError> {
     let bytes = state
         .cas
-        .get_chunk_in_scope(&state.pool, &session.account_id, query.normalized(), &hash)
+        .get_chunk_in_scope(&state.pool, &auth.account_id, query.normalized(), &hash)
         .await?;
     Ok((
         StatusCode::OK,

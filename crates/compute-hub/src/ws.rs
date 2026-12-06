@@ -14,11 +14,12 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Utc;
 use compute_contracts::{
-    ActiveLeaseRef, ApiError, NodeClientMessage, NodeConnectChallenge, NodeConnectProof,
-    NodeServerMessage, NodeStatus,
+    ActiveLeaseRef, ApiError, DeviceRole, NodeClientMessage, NodeConnectChallenge,
+    NodeConnectProof, NodeServerMessage, NodeStatus,
 };
+use compute_crypto::verify_scoped_worker_cert;
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::HubState;
 use crate::auth::{DeviceState, VerifyError, extract_bearer};
@@ -36,6 +37,7 @@ struct LiveEntry {
     conn_id: u64,
     account_id: String,
     tx: mpsc::Sender<NodeServerMessage>,
+    disconnect_tx: watch::Sender<bool>,
 }
 
 /// In-memory registry of live WebSocket connections keyed by `device_id`,
@@ -57,7 +59,14 @@ impl LiveNodes {
         &self,
         account_id: &str,
         device_id: &str,
-    ) -> Result<(u64, mpsc::Receiver<NodeServerMessage>), &'static str> {
+    ) -> Result<
+        (
+            u64,
+            mpsc::Receiver<NodeServerMessage>,
+            watch::Receiver<bool>,
+        ),
+        &'static str,
+    > {
         let mut guard = self
             .by_device
             .write()
@@ -73,15 +82,33 @@ impl LiveNodes {
         }
         let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = mpsc::channel(OUTBOUND_CHANNEL_CAP);
-        guard.insert(
+        let (disconnect_tx, disconnect_rx) = watch::channel(false);
+        if let Some(prev) = guard.insert(
             device_id.to_owned(),
             LiveEntry {
                 conn_id,
                 account_id: account_id.to_owned(),
                 tx,
+                disconnect_tx,
             },
-        );
-        Ok((conn_id, rx))
+        ) {
+            let _ = prev.disconnect_tx.send(true);
+        }
+        Ok((conn_id, rx, disconnect_rx))
+    }
+
+    /// Forces an active WebSocket for `device_id` (e.g. a revoked scoped worker) to disconnect.
+    pub fn disconnect(&self, device_id: &str) -> bool {
+        let sender = {
+            let Ok(guard) = self.by_device.read() else {
+                return false;
+            };
+            guard.get(device_id).map(|e| e.disconnect_tx.clone())
+        };
+        match sender {
+            Some(tx) => tx.send(true).is_ok(),
+            None => false,
+        }
     }
 
     /// Removes the connection only if `conn_id` still matches the active registration.
@@ -205,88 +232,227 @@ async fn handle_socket(socket: WebSocket, state: HubState, upgrade_bearer: Optio
         None => return,
     };
 
-    let Some(bearer) = proof
-        .bearer_token
-        .clone()
-        .filter(|t| !t.trim().is_empty())
-        .or(upgrade_bearer)
-    else {
-        close_with_error(&mut sink, 1008, "unauthorized", "Missing bearer token.").await;
-        return;
-    };
+    enum WsAuthKind {
+        Bearer(String),
+        Scoped,
+    }
 
-    let session = match state.verifier.check_session(&bearer).await {
-        Ok(s) => s,
-        Err(VerifyError::Unauthorized) => {
+    let (auth_account_id, auth_device_id, auth_kind) = if let Some(cert) = &proof.scoped_cert {
+        if proof
+            .bearer_token
+            .as_ref()
+            .is_some_and(|t| !t.trim().is_empty())
+            || upgrade_bearer.is_some()
+        {
             close_with_error(
                 &mut sink,
                 1008,
                 "unauthorized",
-                "Invalid or revoked session.",
+                "Scoped worker handshake cannot combine bearer token and scoped_cert.",
             )
             .await;
             return;
         }
-        Err(VerifyError::TransientUnavailable(_)) => {
+        if proof.role != DeviceRole::Node {
             close_with_error(
                 &mut sink,
-                1013,
-                "engine_unavailable",
-                "Authentication service unavailable; retry shortly.",
+                1008,
+                "unauthorized",
+                "Scoped workers must connect strictly with role=node.",
             )
             .await;
             return;
         }
-    };
-
-    if session.device_state != DeviceState::Trusted {
-        close_with_error(
-            &mut sink,
-            1008,
-            "device_not_trusted",
-            "Device is not trusted yet.",
-        )
-        .await;
-        return;
-    }
-
-    if session.account_id != proof.account_id || session.device_id != proof.device_id {
-        close_with_error(
-            &mut sink,
-            1008,
-            "unauthorized",
-            "Proof identity does not match bearer session.",
-        )
-        .await;
-        return;
-    }
-
-    if !verify_proof_crypto(&proof, &nonce, &challenge, &session.signing_key) {
-        close_with_error(
-            &mut sink,
-            1008,
-            "invalid_signature",
-            "Connect proof challenge, timestamp, or signature is invalid.",
-        )
-        .await;
-        return;
-    }
-
-    let (conn_id, mut out_rx) = match state
-        .live_nodes
-        .register(&session.account_id, &session.device_id)
-    {
-        Ok(pair) => pair,
-        Err(reason) => {
-            close_with_error(&mut sink, 1008, "too_many_connections", reason).await;
+        if cert.account_id != proof.account_id || cert.worker_device_id != proof.device_id {
+            close_with_error(
+                &mut sink,
+                1008,
+                "unauthorized",
+                "Proof identity does not match scoped worker certificate.",
+            )
+            .await;
             return;
         }
+        let row = match db::get_active_scoped_worker(
+            &state.pool,
+            &cert.worker_device_id,
+            &cert.account_id,
+        )
+        .await
+        {
+            Ok(Some(r)) => r,
+            Ok(None) => {
+                close_with_error(
+                    &mut sink,
+                    1008,
+                    "unauthorized",
+                    "Scoped worker certificate is unknown, expired, or revoked.",
+                )
+                .await;
+                return;
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "failed checking scoped worker");
+                close_with_error(
+                    &mut sink,
+                    1011,
+                    "internal",
+                    "Failed to verify scoped worker.",
+                )
+                .await;
+                return;
+            }
+        };
+        if cert != &row.cert || cert.worker_signing_key_b64 != row.worker_signing_key_b64 {
+            close_with_error(
+                &mut sink,
+                1008,
+                "unauthorized",
+                "Scoped worker certificate mismatch.",
+            )
+            .await;
+            return;
+        }
+        let Ok(issuer_key_vec) = URL_SAFE_NO_PAD.decode(row.issuer_signing_key_b64.trim()) else {
+            close_with_error(&mut sink, 1008, "unauthorized", "Invalid issuer key.").await;
+            return;
+        };
+        let Ok(issuer_signing): Result<[u8; 32], _> = issuer_key_vec.try_into() else {
+            close_with_error(
+                &mut sink,
+                1008,
+                "unauthorized",
+                "Invalid issuer key length.",
+            )
+            .await;
+            return;
+        };
+        if verify_scoped_worker_cert(cert, &issuer_signing, Utc::now().timestamp()).is_err() {
+            close_with_error(
+                &mut sink,
+                1008,
+                "unauthorized",
+                "Invalid or expired scoped worker certificate.",
+            )
+            .await;
+            return;
+        }
+        let Ok(worker_key_vec) = URL_SAFE_NO_PAD.decode(cert.worker_signing_key_b64.trim()) else {
+            close_with_error(&mut sink, 1008, "unauthorized", "Invalid worker key.").await;
+            return;
+        };
+        let Ok(worker_signing): Result<[u8; 32], _> = worker_key_vec.try_into() else {
+            close_with_error(
+                &mut sink,
+                1008,
+                "unauthorized",
+                "Invalid worker key length.",
+            )
+            .await;
+            return;
+        };
+        if !verify_proof_crypto(&proof, &nonce, &challenge, &worker_signing) {
+            close_with_error(
+                &mut sink,
+                1008,
+                "invalid_signature",
+                "Connect proof challenge, timestamp, or signature is invalid.",
+            )
+            .await;
+            return;
+        }
+        (
+            cert.account_id.clone(),
+            cert.worker_device_id.clone(),
+            WsAuthKind::Scoped,
+        )
+    } else {
+        let Some(bearer) = proof
+            .bearer_token
+            .clone()
+            .filter(|t| !t.trim().is_empty())
+            .or(upgrade_bearer)
+        else {
+            close_with_error(&mut sink, 1008, "unauthorized", "Missing bearer token.").await;
+            return;
+        };
+
+        let session = match state.verifier.check_session(&bearer).await {
+            Ok(s) => s,
+            Err(VerifyError::Unauthorized) => {
+                close_with_error(
+                    &mut sink,
+                    1008,
+                    "unauthorized",
+                    "Invalid or revoked session.",
+                )
+                .await;
+                return;
+            }
+            Err(VerifyError::TransientUnavailable(_)) => {
+                close_with_error(
+                    &mut sink,
+                    1013,
+                    "engine_unavailable",
+                    "Authentication service unavailable; retry shortly.",
+                )
+                .await;
+                return;
+            }
+        };
+
+        if session.device_state != DeviceState::Trusted {
+            close_with_error(
+                &mut sink,
+                1008,
+                "device_not_trusted",
+                "Device is not trusted yet.",
+            )
+            .await;
+            return;
+        }
+
+        if session.account_id != proof.account_id || session.device_id != proof.device_id {
+            close_with_error(
+                &mut sink,
+                1008,
+                "unauthorized",
+                "Proof identity does not match bearer session.",
+            )
+            .await;
+            return;
+        }
+
+        if !verify_proof_crypto(&proof, &nonce, &challenge, &session.signing_key) {
+            close_with_error(
+                &mut sink,
+                1008,
+                "invalid_signature",
+                "Connect proof challenge, timestamp, or signature is invalid.",
+            )
+            .await;
+            return;
+        }
+        (
+            session.account_id,
+            session.device_id,
+            WsAuthKind::Bearer(bearer),
+        )
     };
+
+    let (conn_id, mut out_rx, mut disconnect_rx) =
+        match state.live_nodes.register(&auth_account_id, &auth_device_id) {
+            Ok(triple) => triple,
+            Err(reason) => {
+                close_with_error(&mut sink, 1008, "too_many_connections", reason).await;
+                return;
+            }
+        };
 
     let initial_status = match db::upsert_connected_node(
         &state.pool,
-        &session.account_id,
-        &session.device_id,
+        &auth_account_id,
+        &auth_device_id,
         proof.role,
         &proof.capabilities,
         proof.active_budget.clone(),
@@ -296,7 +462,7 @@ async fn handle_socket(socket: WebSocket, state: HubState, upgrade_bearer: Optio
         Ok(st) => st,
         Err(err) => {
             tracing::error!(error = %err, "failed to upsert node on WS auth");
-            state.live_nodes.unregister(&session.device_id, conn_id);
+            state.live_nodes.unregister(&auth_device_id, conn_id);
             close_with_error(&mut sink, 1011, "internal", "Failed to register node.").await;
             return;
         }
@@ -309,7 +475,7 @@ async fn handle_socket(socket: WebSocket, state: HubState, upgrade_bearer: Optio
     };
     let (reattached, superseded) = match db::reattach_leases(
         &state.pool,
-        &session.device_id,
+        &auth_device_id,
         &proof.active_leases,
         state.config.lease_ttl_secs,
         startup_grace,
@@ -326,7 +492,7 @@ async fn handle_socket(socket: WebSocket, state: HubState, upgrade_bearer: Optio
     if send_msg(
         &mut sink,
         &NodeServerMessage::Authenticated {
-            device_id: session.device_id.clone(),
+            device_id: auth_device_id.clone(),
             status: initial_status,
             reattached_leases: reattached,
         },
@@ -334,7 +500,7 @@ async fn handle_socket(socket: WebSocket, state: HubState, upgrade_bearer: Optio
     .await
     .is_err()
     {
-        cleanup_disconnect(&state, &session.device_id, conn_id, false).await;
+        cleanup_disconnect(&state, &auth_device_id, conn_id, false).await;
         return;
     }
 
@@ -371,6 +537,19 @@ async fn handle_socket(socket: WebSocket, state: HubState, upgrade_bearer: Optio
     let mut revoked = false;
     loop {
         tokio::select! {
+            changed = disconnect_rx.changed() => {
+                if changed.is_ok() && *disconnect_rx.borrow() {
+                    revoked = true;
+                    close_with_error(
+                        &mut sink,
+                        1008,
+                        "unauthorized",
+                        "Worker credential revoked.",
+                    )
+                    .await;
+                    break;
+                }
+            }
             outbound = out_rx.recv() => {
                 let Some(msg) = outbound else {
                     break;
@@ -388,7 +567,7 @@ async fn handle_socket(socket: WebSocket, state: HubState, upgrade_bearer: Optio
                                 handle_client_message(
                                     &state,
                                     &mut sink,
-                                    &session.device_id,
+                                    &auth_device_id,
                                     proof.role,
                                     client_msg,
                                 )
@@ -430,7 +609,7 @@ async fn handle_socket(socket: WebSocket, state: HubState, upgrade_bearer: Optio
             }
             _ = ping_interval.tick() => {
                 if last_rx.elapsed() >= state.config.ws_idle_timeout() {
-                    tracing::info!(device_id = %session.device_id, "closing idle node WebSocket");
+                    tracing::info!(device_id = %auth_device_id, "closing idle node WebSocket");
                     let _ = sink.send(Message::Close(Some(CloseFrame {
                         code: 1001,
                         reason: "idle timeout".into(),
@@ -443,46 +622,80 @@ async fn handle_socket(socket: WebSocket, state: HubState, upgrade_bearer: Optio
                 }
             }
             _ = recheck_interval.tick() => {
-                match state.verifier.check_session(&bearer).await {
-                    Ok(checked) if checked.device_state == DeviceState::Trusted => {
-                        transient_outage_since = None;
-                        let _ = db::touch_node_session_checked(&state.pool, &session.device_id).await;
-                    }
-                    Ok(_) | Err(VerifyError::Unauthorized) => {
-                        revoked = true;
-                        match db::revoke_node_and_leases(&state.pool, &session.device_id).await {
-                            Ok(cancel_targets) => {
-                                state.live_nodes.send_cancellations(&cancel_targets);
-                                state.notify_scheduler();
+                match &auth_kind {
+                    WsAuthKind::Bearer(bearer) => {
+                        match state.verifier.check_session(bearer).await {
+                            Ok(checked) if checked.device_state == DeviceState::Trusted => {
+                                transient_outage_since = None;
+                                let _ = db::touch_node_session_checked(&state.pool, &auth_device_id).await;
                             }
-                            Err(err) => {
-                                tracing::error!(device_id = %session.device_id, error = %err, "failed revoking node leases");
+                            Ok(_) | Err(VerifyError::Unauthorized) => {
+                                revoked = true;
+                                match db::revoke_node_and_leases(&state.pool, &auth_device_id).await {
+                                    Ok(cancel_targets) => {
+                                        state.live_nodes.send_cancellations(&cancel_targets);
+                                        state.notify_scheduler();
+                                    }
+                                    Err(err) => {
+                                        tracing::error!(device_id = %auth_device_id, error = %err, "failed revoking node leases");
+                                    }
+                                }
+                                close_with_error(
+                                    &mut sink,
+                                    1008,
+                                    "unauthorized",
+                                    "Device session revoked or no longer trusted.",
+                                )
+                                .await;
+                                break;
+                            }
+                            Err(VerifyError::TransientUnavailable(_)) => {
+                                let started = transient_outage_since.get_or_insert_with(Instant::now);
+                                if started.elapsed() >= state.config.engine_outage_grace() {
+                                    tracing::warn!(
+                                        device_id = %auth_device_id,
+                                        "orbyn-engine outage exceeded grace window; closing node WebSocket"
+                                    );
+                                    close_with_error(
+                                        &mut sink,
+                                        1013,
+                                        "engine_unavailable",
+                                        "Authentication service unreachable past grace window.",
+                                    )
+                                    .await;
+                                    break;
+                                }
                             }
                         }
-                        close_with_error(
-                            &mut sink,
-                            1008,
-                            "unauthorized",
-                            "Device session revoked or no longer trusted.",
-                        )
-                        .await;
-                        break;
                     }
-                    Err(VerifyError::TransientUnavailable(_)) => {
-                        let started = transient_outage_since.get_or_insert_with(Instant::now);
-                        if started.elapsed() >= state.config.engine_outage_grace() {
-                            tracing::warn!(
-                                device_id = %session.device_id,
-                                "orbyn-engine outage exceeded grace window; closing node WebSocket"
-                            );
-                            close_with_error(
-                                &mut sink,
-                                1013,
-                                "engine_unavailable",
-                                "Authentication service unreachable past grace window.",
-                            )
-                            .await;
-                            break;
+                    WsAuthKind::Scoped => {
+                        match db::get_active_scoped_worker(&state.pool, &auth_device_id, &auth_account_id).await {
+                            Ok(Some(_)) => {
+                                let _ = db::touch_node_session_checked(&state.pool, &auth_device_id).await;
+                            }
+                            Ok(None) => {
+                                revoked = true;
+                                match db::revoke_node_and_leases(&state.pool, &auth_device_id).await {
+                                    Ok(cancel_targets) => {
+                                        state.live_nodes.send_cancellations(&cancel_targets);
+                                        state.notify_scheduler();
+                                    }
+                                    Err(err) => {
+                                        tracing::error!(device_id = %auth_device_id, error = %err, "failed revoking scoped worker leases");
+                                    }
+                                }
+                                close_with_error(
+                                    &mut sink,
+                                    1008,
+                                    "unauthorized",
+                                    "Scoped worker expired or revoked.",
+                                )
+                                .await;
+                                break;
+                            }
+                            Err(err) => {
+                                tracing::warn!(device_id = %auth_device_id, error = %err, "failed checking scoped worker status");
+                            }
                         }
                     }
                 }
@@ -490,7 +703,7 @@ async fn handle_socket(socket: WebSocket, state: HubState, upgrade_bearer: Optio
         }
     }
 
-    cleanup_disconnect(&state, &session.device_id, conn_id, revoked).await;
+    cleanup_disconnect(&state, &auth_device_id, conn_id, revoked).await;
 }
 
 async fn cleanup_disconnect(state: &HubState, device_id: &str, conn_id: u64, revoked: bool) {
@@ -851,7 +1064,7 @@ mod tests {
         let registry = LiveNodes::new();
         let mut receivers = Vec::new();
         for i in 0..MAX_WS_PER_ACCOUNT {
-            let (_id, rx) = registry
+            let (_id, rx, _disc) = registry
                 .register("acct-1", &format!("dev-{i}"))
                 .expect("within 128 cap");
             receivers.push(rx);
@@ -859,11 +1072,11 @@ mod tests {
         assert!(registry.register("acct-1", "dev-128").is_err());
 
         // Reconnecting an existing device_id replaces its slot cleanly without exceeding cap.
-        let (cid, _rx) = registry
+        let (cid, _rx, _disc) = registry
             .register("acct-1", "dev-0")
             .expect("existing device reconnect");
         assert!(registry.unregister("dev-0", cid));
-        let (_cid2, _rx2) = registry
+        let (_cid2, _rx2, _disc2) = registry
             .register("acct-1", "dev-128")
             .expect("slot freed by unregister");
 

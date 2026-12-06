@@ -145,6 +145,7 @@ mod tests {
                 signed_at_unix: 1_700_000_000,
                 signature_b64: "c2ln".into(),
                 bearer_token: Some("super-secret-bearer-token".into()),
+                scoped_cert: None,
                 role: DeviceRole::Node,
                 capabilities: NodeCapabilities::default(),
                 active_budget: NodeBudget::default(),
@@ -395,5 +396,65 @@ mod tests {
 
         let ok_val = serde_json::to_value(LocalIpcResponse::Ok { message: None }).expect("ok");
         assert!(!ok_val.as_object().expect("object").contains_key("message"));
+    }
+
+    #[test]
+    fn unit6_ts_optional_fields_and_scoped_worker_dtos_round_trip() {
+        let caps_val = serde_json::to_value(NodeCapabilities::default()).expect("caps");
+        assert!(
+            !caps_val
+                .as_object()
+                .expect("object")
+                .contains_key("lan_endpoint")
+        );
+
+        let proof_val = serde_json::to_value(NodeConnectProof::default()).expect("proof");
+        assert!(
+            !proof_val
+                .as_object()
+                .expect("object")
+                .contains_key("scoped_cert")
+        );
+
+        let cert = ScopedWorkerCert {
+            version: 1,
+            account_id: "acct-1".into(),
+            worker_device_id: "worker-gpu-1".into(),
+            worker_signing_key_b64: "d3Nr".into(),
+            worker_agreement_key_b64: "d2Fr".into(),
+            issuer_device_id: "dev-trusted".into(),
+            issuer_signing_key_b64: "aXNr".into(),
+            scopes: vec!["compute:worker".into()],
+            issued_at_unix: 1_700_000_000,
+            expires_at_unix: 1_700_086_400,
+            issuer_signature_b64: "c2ln".into(),
+        };
+        let req = RegisterScopedWorkerRequest { cert: cert.clone() };
+        let req_json = serde_json::to_string(&req).expect("serialize");
+        let parsed: RegisterScopedWorkerRequest =
+            serde_json::from_str(&req_json).expect("roundtrip");
+        assert_eq!(parsed, req);
+
+        let view = ScopedWorkerView {
+            worker_device_id: "worker-gpu-1".into(),
+            issuer_device_id: "dev-trusted".into(),
+            scopes: vec!["compute:worker".into()],
+            expires_at: "2026-12-07T00:00:00Z".into(),
+            revoked: false,
+            cert: Some(cert),
+        };
+        let view_json = serde_json::to_string(&view).expect("serialize view");
+        assert_eq!(
+            serde_json::from_str::<ScopedWorkerView>(&view_json).expect("roundtrip view"),
+            view
+        );
+        let default_view_val =
+            serde_json::to_value(ScopedWorkerView::default()).expect("default view");
+        assert!(
+            !default_view_val
+                .as_object()
+                .expect("object")
+                .contains_key("cert")
+        );
     }
 }

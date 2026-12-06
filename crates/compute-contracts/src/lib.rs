@@ -141,6 +141,7 @@ mod tests {
             proof: NodeConnectProof {
                 account_id: "acct-1".into(),
                 device_id: "dev-1".into(),
+                device_name: Some("linux-srv".into()),
                 nonce_b64: "bm9uY2U".into(),
                 signed_at_unix: 1_700_000_000,
                 signature_b64: "c2ln".into(),
@@ -222,6 +223,7 @@ mod tests {
             active_budget: NodeBudget::default(),
             sharing_enabled: true,
             data_dir: "/var/lib/orbyn-compute".into(),
+            node_name: Some("mac-studio".into()),
         };
         let policy_json = serde_json::to_string(&policy_file).expect("serialize policy");
         let parsed_policy: NodePolicyFile =
@@ -455,6 +457,66 @@ mod tests {
                 .as_object()
                 .expect("object")
                 .contains_key("cert")
+        );
+    }
+
+    #[test]
+    fn telemetry_and_node_name_optional_fields_omit_none_and_round_trip() {
+        let caps_val = serde_json::to_value(NodeCapabilities::default()).expect("caps");
+        let caps_obj = caps_val.as_object().expect("object");
+        for key in [
+            "cpu_usage_percent",
+            "memory_used_bytes",
+            "gpu_usage_percent",
+            "vram_used_bytes",
+            "active_lease_count",
+        ] {
+            assert!(!caps_obj.contains_key(key), "key `{key}` should be omitted");
+        }
+
+        let live_caps = NodeCapabilities {
+            cpu_usage_percent: Some(42),
+            memory_used_bytes: Some(8 * 1024 * 1024 * 1024),
+            gpu_usage_percent: Some(75),
+            vram_used_bytes: Some(4 * 1024 * 1024 * 1024),
+            active_lease_count: Some(2),
+            ..NodeCapabilities::default()
+        };
+        let caps_json = serde_json::to_string(&live_caps).expect("serialize live caps");
+        assert_eq!(
+            serde_json::from_str::<NodeCapabilities>(&caps_json).expect("roundtrip live caps"),
+            live_caps
+        );
+
+        let daemon_val = serde_json::to_value(DaemonStatusView::default()).expect("daemon");
+        assert!(
+            !daemon_val
+                .as_object()
+                .expect("object")
+                .contains_key("node_name")
+        );
+
+        let rename_req = LocalIpcRequest::SetNodeName {
+            name: "studio-m4".into(),
+        };
+        let rename_json = serde_json::to_string(&rename_req).expect("serialize rename");
+        assert_eq!(
+            serde_json::from_str::<LocalIpcRequest>(&rename_json).expect("roundtrip rename"),
+            rename_req
+        );
+
+        let hb_default = NodeClientMessage::Heartbeat {
+            capabilities: NodeCapabilities::default(),
+            active_budget: NodeBudget::default(),
+            active_leases: Vec::new(),
+            device_name: None,
+        };
+        let hb_val = serde_json::to_value(&hb_default).expect("hb default");
+        assert!(
+            !hb_val
+                .as_object()
+                .expect("object")
+                .contains_key("device_name")
         );
     }
 }

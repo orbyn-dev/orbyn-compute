@@ -7,6 +7,7 @@ export const GIB = 1024 ** 3;
 export function makeDaemonStatus(overrides: Partial<DaemonStatusView> = {}): DaemonStatusView {
   const base: DaemonStatusView = {
     running: true,
+    node_name: "mac-studio",
     role: "both",
     status: "ready",
     sharing_enabled: true,
@@ -56,6 +57,9 @@ export function makeDaemonStatus(overrides: Partial<DaemonStatusView> = {}): Dae
       disk_pressure: false,
       has_container_runtime: true,
       warm_cas_digests: [],
+      cpu_usage_percent: 24,
+      memory_used_bytes: 16 * GIB,
+      active_lease_count: 0,
     },
     cache: {
       data_dir: "/tmp/orbyn-compute",
@@ -98,6 +102,7 @@ export function makeMockBridge(
     active_budget: status.active_budget,
     sharing_enabled: status.sharing_enabled,
     data_dir: status.cache.data_dir,
+    node_name: status.node_name,
   });
 
   return {
@@ -107,6 +112,10 @@ export function makeMockBridge(
     setSharing: vi.fn(async (enabled: boolean) => ({
       ...policyFromStatus(initialStatus),
       sharing_enabled: enabled,
+    })),
+    setNodeName: vi.fn(async (name: string) => ({
+      ...policyFromStatus(initialStatus),
+      node_name: name,
     })),
     updateBudget: vi.fn(async (budget) => ({
       ...policyFromStatus(initialStatus),

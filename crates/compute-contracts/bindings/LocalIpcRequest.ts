@@ -5,4 +5,4 @@ import type { NodeControlAction } from "./NodeControlAction";
 /**
  * Local daemon IPC requests (Unix socket `0600` on Unix; user-ACL Named Pipe on Windows).
  */
-export type LocalIpcRequest = { "op": "get_daemon_status" } | { "op": "set_sharing", enabled: boolean, } | { "op": "update_budget", budget: NodeBudget, } | { "op": "control_node", action: NodeControlAction, } | { "op": "get_cache_status" } | { "op": "prune_cache", target_free_bytes?: number, } | { "op": "get_auth_status" } | { "op": "login", engine_url: string, email: string, password: string, device_name: string, } | { "op": "logout", forget_keys: boolean, };
+export type LocalIpcRequest = { "op": "get_daemon_status" } | { "op": "set_sharing", enabled: boolean, } | { "op": "set_node_name", name: string, } | { "op": "update_budget", budget: NodeBudget, } | { "op": "control_node", action: NodeControlAction, } | { "op": "get_cache_status" } | { "op": "prune_cache", target_free_bytes?: number, } | { "op": "get_auth_status" } | { "op": "login", engine_url: string, email: string, password: string, device_name: string, } | { "op": "logout", forget_keys: boolean, };

@@ -227,7 +227,7 @@ stateDiagram-v2
 - `orbyn-compute login` / `devices [approve <id> | remove <id>]` / `logout [--forget]`
 - `orbyn-compute node init --role node|both --mode dedicated|shared|idle-only --cpu <N|%> --ram <size> --storage <size> --min-free-disk <size> --sandbox container|process`
 - `orbyn-compute node limits show | set ...` (`--ceiling` required locally to raise hard caps)
-- `orbyn-compute share on|off`, `node start|pause|drain`, `service install|uninstall|status|logs`, `cache status|prune`
+- `orbyn-compute share on|off`, `node start|pause|drain|rename <name>`, `service install|uninstall|status|logs`, `cache status|prune`
 - `orbyn-compute nodes`, `run [--os ...] [--gpu ...] [--node ...] [--sync .] -- <cmd...>`, `fanout ...`, `dag ...`, `jobs`, `status <id>`, `logs <id> [-f]`, `artifacts <id> -o <dir>`, `cancel <id>`
 - `orbyn-compute mcp [--stdio | --http 127.0.0.1:<port>]`, `mcp print-config`
 - `orbyn-compute hub migrate|serve`

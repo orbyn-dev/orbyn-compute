@@ -54,11 +54,23 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     vi.mocked(bridgeOnline.listFleetNodes).mockResolvedValue({
       nodes: [
         {
-          device_id: "dev_linux_srv_01",
+          device_id: "550e8400-e29b-41d4-a716-446655440001",
           name: "linux-srv",
           role: "node",
           status: "ready",
-          capabilities: online.capabilities,
+          capabilities: {
+            ...online.capabilities,
+            os: "linux",
+            arch: "x86_64",
+            cpu_usage_percent: 65,
+            memory_used_bytes: 24 * GIB,
+            total_memory_bytes: 64 * GIB,
+            gpu_devices: ["NVIDIA RTX 4090"],
+            total_vram_bytes: 24 * GIB,
+            vram_used_bytes: 8 * GIB,
+            gpu_usage_percent: 72,
+            active_lease_count: 3,
+          },
           budget: { ...online.active_budget, max_cpu_cores: 16, free_cpu_cores: 12 },
         },
         {
@@ -66,7 +78,13 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
           name: "mac-air",
           role: "client",
           status: "offline",
-          capabilities: online.capabilities,
+          capabilities: {
+            ...online.capabilities,
+            cpu_usage_percent: 12,
+            memory_used_bytes: 6 * GIB,
+            total_memory_bytes: 16 * GIB,
+            active_lease_count: 0,
+          },
           budget: { ...online.active_budget, max_cpu_cores: 1, free_cpu_cores: 0 },
         },
       ],
@@ -76,16 +94,32 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     expect(await screen.findByText("linux-srv")).toBeInTheDocument();
     expect(screen.getByText("mac-air")).toBeInTheDocument();
     expect(screen.getByText("Local-only")).toBeInTheDocument();
+    expect(screen.getByText("Live")).toBeInTheDocument();
+    expect(screen.getByText("65%")).toBeInTheDocument();
+    expect(screen.getByText("24 GiB / 64 GiB")).toBeInTheDocument();
+    expect(screen.getByText(/NVIDIA RTX 4090 · 72%/)).toBeInTheDocument();
+    expect(screen.getByText(/8 GiB \/ 24 GiB VRAM/)).toBeInTheDocument();
+    expect(screen.getByText("3 active leases")).toBeInTheDocument();
+    expect(screen.getByRole("progressbar", { name: "CPU usage linux-srv" })).toHaveAttribute(
+      "aria-valuenow",
+      "65",
+    );
+
+    const table = screen.getByRole("table");
+    expect(within(table).getByRole("columnheader", { name: "Controls" })).toHaveClass("col-right");
 
     await userEvent.click(screen.getByRole("button", { name: "Pause" }));
-    expect(bridgeOnline.remoteControlNode).toHaveBeenCalledWith("dev_linux_srv_01", "pause");
+    expect(bridgeOnline.remoteControlNode).toHaveBeenCalledWith(
+      "550e8400-e29b-41d4-a716-446655440001",
+      "pause",
+    );
 
     await userEvent.click(screen.getByRole("button", { name: "Budget" }));
     fireEvent.change(screen.getByLabelText("CPU cores"), { target: { value: "8" } });
     fireEvent.change(screen.getByLabelText("RAM (GiB)"), { target: { value: "4" } });
     await userEvent.click(screen.getByRole("button", { name: "Apply Remote Budget" }));
     expect(bridgeOnline.remoteUpdateBudget).toHaveBeenCalledWith(
-      "dev_linux_srv_01",
+      "550e8400-e29b-41d4-a716-446655440001",
       expect.objectContaining({
         max_cpu_cores: 8,
         free_cpu_cores: 8,
@@ -442,5 +476,54 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     expect(screen.queryByText("No matching settings")).not.toBeInTheDocument();
     expect(scrollToSpy).toHaveBeenLastCalledWith({ top: 0 });
     expect(scrollToSpy).toHaveBeenCalledTimes(4);
+  });
+
+  it("shows daemon.node_name in sidebar footer and auto-polls live telemetry", async () => {
+    const status = makeDaemonStatus({ node_name: "studio-m4-sidebar" });
+    const bridgeApi = makeMockBridge(status);
+
+    render(<App bridgeApi={bridgeApi} />);
+
+    const nav = await screen.findByLabelText("Primary navigation");
+    expect(within(nav).getByText("studio-m4-sidebar")).toBeInTheDocument();
+  });
+
+  it("auto-polls daemon every 2s in Tauri runtime and fleet every 3s while visible", async () => {
+    vi.useFakeTimers();
+    const originalTauri = (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+    Object.defineProperty(window, "__TAURI_INTERNALS__", {
+      configurable: true,
+      value: {},
+    });
+
+    try {
+      const online = makeDaemonStatus();
+      const bridgeApi = makeMockBridge(online);
+
+      const { unmount } = render(<App bridgeApi={bridgeApi} />);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(bridgeApi.getDaemonStatus).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(bridgeApi.getDaemonStatus).toHaveBeenCalledTimes(2);
+      unmount();
+
+      render(<FleetView daemon={online} bridgeApi={bridgeApi} />);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(bridgeApi.listFleetNodes).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(bridgeApi.listFleetNodes).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+      if (originalTauri === undefined) {
+        delete (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+      } else {
+        Object.defineProperty(window, "__TAURI_INTERNALS__", {
+          configurable: true,
+          value: originalTauri,
+        });
+      }
+    }
   });
 });

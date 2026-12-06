@@ -453,6 +453,7 @@ async fn handle_socket(socket: WebSocket, state: HubState, upgrade_bearer: Optio
         &state.pool,
         &auth_account_id,
         &auth_device_id,
+        proof.device_name.as_deref(),
         proof.role,
         &proof.capabilities,
         proof.active_budget.clone(),
@@ -813,11 +814,13 @@ async fn handle_client_message(
             capabilities,
             active_budget,
             active_leases,
+            device_name,
         } => {
             if let Ok(status) = db::update_node_heartbeat(
                 &state.pool,
                 device_id,
                 role,
+                device_name.as_deref(),
                 &capabilities,
                 active_budget,
             )

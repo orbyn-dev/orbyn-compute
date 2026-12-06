@@ -351,6 +351,7 @@ button {
 .ph .acts {
   margin-left: auto;
   display: flex;
+  align-items: center;
   gap: var(--sp-6);
   align-self: center;
   flex-wrap: wrap;
@@ -682,7 +683,8 @@ input[type="range"].range {
 .bh {
   display: flex;
   justify-content: space-between;
-  align-items: baseline;
+  align-items: center;
+  gap: var(--sp-10);
   font-size: var(--fs-12);
   color: var(--t3);
   padding: var(--sp-6) 0;
@@ -939,6 +941,139 @@ input[type="range"].range {
 .inline-note {
   font-size: var(--fs-12);
   color: var(--t3);
+  align-self: center;
+}
+
+.table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.data-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+}
+
+.data-table th,
+.data-table td {
+  text-align: left;
+  vertical-align: middle;
+  padding: var(--sp-10) var(--sp-8);
+  min-width: 0;
+}
+
+.data-table th:first-child,
+.data-table td:first-child {
+  padding-left: var(--sp-4);
+}
+
+.data-table th:last-child,
+.data-table td:last-child {
+  padding-right: var(--sp-4);
+}
+
+.data-table thead th {
+  color: var(--t3);
+  font-size: var(--fs-11-5);
+  font-weight: var(--fw-regular);
+  padding-top: 0;
+  padding-bottom: var(--sp-6);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.data-table tbody tr.data-row {
+  border-top: var(--bw) solid var(--line);
+}
+
+.data-table tbody tr.data-row:last-child {
+  border-bottom: var(--bw) solid var(--line);
+}
+
+.data-table tbody tr.drawer-row td {
+  padding: 0;
+  border-top: 0;
+}
+
+.data-table th.col-right,
+.data-table td.col-right {
+  text-align: right;
+}
+
+.row-acts {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--sp-6);
+  flex-wrap: wrap;
+}
+
+.truncate {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.meter-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-8);
+}
+
+.meter-row .meter {
+  flex: 1;
+  min-width: 0;
+}
+
+.tele-card {
+  background: var(--raise);
+  border-radius: var(--r-12);
+  padding: var(--sp-12) var(--sp-14);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-6);
+  min-width: 0;
+}
+
+.tele-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-8);
+  color: var(--t3);
+  font-size: var(--fs-12);
+}
+
+.tele-val {
+  font-size: var(--fs-18);
+  font-weight: var(--fw-medium);
+  color: var(--t1);
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tele-sub {
+  font-size: var(--fs-11-5);
+  color: var(--t3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rename-form {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-6);
+}
+
+.rename-form .field {
+  height: var(--sp-30);
+  width: 220px;
+  min-width: 0;
 }
 
 @media (max-width: 960px) {

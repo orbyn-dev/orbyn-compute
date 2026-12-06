@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Icon } from "../components/Icon";
 import { Toggle } from "../components/Toggle";
 import { bridge, type ComputeBridge } from "../lib/bridge";
@@ -94,15 +94,30 @@ export function MachineView({
   const [draft, setDraft] = useState<NodeBudget | null>(
     daemon ? clampDraftToCeiling(daemon.active_budget, daemon) : null,
   );
+  const [nameInput, setNameInput] = useState<string>(daemon?.node_name ?? "");
+  const [nameDirty, setNameDirty] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
+  const policySyncKey = daemon
+    ? JSON.stringify([daemon.role, daemon.ceiling, daemon.active_budget])
+    : "";
+  const prevPolicyKeyRef = useRef<string>("");
+
   useEffect(() => {
-    if (daemon) {
+    if (daemon && policySyncKey !== prevPolicyKeyRef.current) {
+      prevPolicyKeyRef.current = policySyncKey;
       setDraft(clampDraftToCeiling(daemon.active_budget, daemon));
     }
-  }, [daemon]);
+  }, [daemon, policySyncKey]);
+
+  const daemonNodeName = daemon?.node_name ?? "";
+  useEffect(() => {
+    if (!nameDirty) {
+      setNameInput(daemonNodeName);
+    }
+  }, [daemonNodeName, nameDirty]);
 
   if (!daemon || !draft) {
     return (
@@ -211,14 +226,51 @@ export function MachineView({
     }
   };
 
+  const handleRenameNode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!daemon.running || isRevoked) return;
+    const trimmed = nameInput.trim();
+    if (!trimmed) {
+      setError("Node name cannot be empty.");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const policy = await bridgeApi.setNodeName(trimmed);
+      setNameDirty(false);
+      setNameInput(policy.node_name ?? trimmed);
+      await syncAfterAction(`Node renamed to "${policy.node_name ?? trimmed}".`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const tone = nodeStatusTone(daemon.status);
   const processAllowed = ceiling.max_sandbox === "process";
+  const cpuPct = daemon.capabilities.cpu_usage_percent;
+  const memUsed = daemon.capabilities.memory_used_bytes;
+  const memTotal = daemon.capabilities.total_memory_bytes;
+  const memPct =
+    memUsed !== undefined && memTotal > 0
+      ? Math.min(100, Math.round((memUsed / memTotal) * 100))
+      : undefined;
+  const gpuDevices = daemon.capabilities.gpu_devices;
+  const gpuPct = daemon.capabilities.gpu_usage_percent;
+  const vramUsed = daemon.capabilities.vram_used_bytes;
+  const vramTotal = daemon.capabilities.total_vram_bytes;
+  const leaseCount = daemon.capabilities.active_lease_count ?? daemon.active_leases.length;
+  const isAppleUnifiedGpu = gpuDevices.length > 0 && vramTotal === 0 && daemon.capabilities.os === "macos";
 
   return (
     <>
       <div className="ph">
         <h1>This Machine</h1>
         <span className="sub">
+          {daemon.node_name ? `${daemon.node_name} · ` : ""}
           {daemon.capabilities.os}/{daemon.capabilities.arch} · {daemon.capabilities.cpu_cores}{" "}
           detected cores · {formatBytes(daemon.capabilities.total_memory_bytes)} RAM
         </span>
@@ -302,6 +354,161 @@ export function MachineView({
             </span>
           </div>
         )}
+
+        <div className="blk">
+          <div className="bh">
+            <b>Node Name</b>
+            <span>Human-friendly label synced to Fleet and CLI</span>
+          </div>
+          <div className="srow">
+            <div className="lab2">
+              <b>Display Name</b>
+              <small>
+                Persisted locally in <span className="mono">node-policy.toml</span> and published on
+                each Hub heartbeat.
+              </small>
+            </div>
+            <div className="ctrl">
+              <form className="rename-form" onSubmit={(e) => void handleRenameNode(e)}>
+                <input
+                  aria-label="Node name"
+                  className="field"
+                  type="text"
+                  maxLength={64}
+                  placeholder="e.g. studio-m4"
+                  value={nameInput}
+                  disabled={!daemon.running || isRevoked || busy}
+                  onChange={(e) => {
+                    setNameInput(e.target.value);
+                    setNameDirty(true);
+                  }}
+                />
+                <button
+                  type="submit"
+                  className="btn"
+                  disabled={
+                    !daemon.running ||
+                    isRevoked ||
+                    busy ||
+                    !nameInput.trim() ||
+                    nameInput.trim() === (daemon.node_name ?? "")
+                  }
+                >
+                  Rename
+                </button>
+              </form>
+            </div>
+          </div>
+        </div>
+
+        <div className="blk">
+          <div className="bh">
+            <b>Live Telemetry</b>
+            <span>Sampled locally every 2s</span>
+          </div>
+          <div className="grid4" aria-label="Live telemetry">
+            <div className="tele-card">
+              <div className="tele-head">
+                <span>CPU Usage</span>
+                <span className="mono">{daemon.capabilities.cpu_cores} cores</span>
+              </div>
+              <b className="tele-val">{cpuPct !== undefined ? `${cpuPct}%` : "—"}</b>
+              <div
+                className="meter"
+                role="progressbar"
+                aria-label="CPU usage"
+                aria-valuenow={cpuPct ?? 0}
+                aria-valuemin={0}
+                aria-valuemax={100}
+              >
+                <i style={{ width: `${cpuPct ?? 0}%` }} />
+              </div>
+              <span className="tele-sub">
+                Budget: {daemon.active_budget.free_cpu_cores}/{daemon.active_budget.max_cpu_cores}{" "}
+                free cores
+              </span>
+            </div>
+
+            <div className="tele-card">
+              <div className="tele-head">
+                <span>Memory</span>
+                <span className="mono">{memPct !== undefined ? `${memPct}%` : "—"}</span>
+              </div>
+              <b className="tele-val">
+                {memUsed !== undefined
+                  ? `${formatBytes(memUsed)} / ${formatBytes(memTotal)}`
+                  : formatBytes(memTotal)}
+              </b>
+              <div
+                className="meter"
+                role="progressbar"
+                aria-label="Memory usage"
+                aria-valuenow={memPct ?? 0}
+                aria-valuemin={0}
+                aria-valuemax={100}
+              >
+                <i style={{ width: `${memPct ?? 0}%` }} />
+              </div>
+              <span className="tele-sub">
+                Budget: {formatBytes(daemon.active_budget.free_memory_bytes)} free
+              </span>
+            </div>
+
+            <div className="tele-card">
+              <div className="tele-head">
+                <span>GPU</span>
+                <span className="mono">
+                  {gpuPct !== undefined
+                    ? `${gpuPct}%`
+                    : gpuDevices.length > 0
+                      ? isAppleUnifiedGpu
+                        ? "Unified"
+                        : "Ready"
+                      : "None"}
+                </span>
+              </div>
+              <b className="tele-val" title={gpuDevices.join(", ") || "No GPU detected"}>
+                {gpuDevices.length > 0 ? gpuDevices.join(", ") : "No GPU detected"}
+              </b>
+              {gpuPct !== undefined && (
+                <div
+                  className="meter"
+                  role="progressbar"
+                  aria-label="GPU usage"
+                  aria-valuenow={gpuPct}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                >
+                  <i style={{ width: `${gpuPct}%` }} />
+                </div>
+              )}
+              <span className="tele-sub">
+                {vramTotal > 0
+                  ? `${vramUsed !== undefined ? formatBytes(vramUsed) : "—"} / ${formatBytes(vramTotal)} VRAM`
+                  : isAppleUnifiedGpu
+                    ? `Unified Memory (${formatBytes(memTotal)})`
+                    : gpuDevices.length > 0
+                      ? "Shared / Integrated GPU"
+                      : "CPU execution only"}
+              </span>
+            </div>
+
+            <div className="tele-card">
+              <div className="tele-head">
+                <span>Active Leases</span>
+                <span className="pillx">{leaseCount}</span>
+              </div>
+              <b className="tele-val">
+                {leaseCount} active lease{leaseCount === 1 ? "" : "s"}
+              </b>
+              <span className="tele-sub">
+                {daemon.active_leases.length > 0
+                  ? daemon.active_leases.map((lease) => lease.shard_id).join(", ")
+                  : "Idle · no shards running"}
+              </span>
+            </div>
+          </div>
+        </div>
 
         <div className="blk">
           <div className="bh">

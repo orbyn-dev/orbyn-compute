@@ -155,6 +155,7 @@ fn make_policy(
         active_budget: budget,
         sharing_enabled: sharing && role.can_share(),
         data_dir: data_dir.to_string_lossy().into_owned(),
+        node_name: None,
     }
 }
 

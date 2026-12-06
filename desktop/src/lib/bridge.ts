@@ -17,6 +17,7 @@ export interface ComputeBridge {
   openLink: (url: string) => Promise<void>;
   getDaemonStatus: () => Promise<DaemonStatusView>;
   setSharing: (enabled: boolean) => Promise<NodePolicyFile>;
+  setNodeName: (name: string) => Promise<NodePolicyFile>;
   updateBudget: (budget: NodeBudget) => Promise<NodePolicyFile>;
   controlLocalNode: (action: NodeControlAction) => Promise<NodePolicyFile>;
   pruneCache: (targetFreeBytes?: number) => Promise<PruneCacheResult>;
@@ -43,6 +44,7 @@ const PREVIEW_GIB = 1024 ** 3;
 export function previewDaemonStatus(): DaemonStatusView {
   return {
     running: false,
+    node_name: "mac-local",
     role: "client",
     status: "offline",
     sharing_enabled: false,
@@ -83,15 +85,19 @@ export function previewDaemonStatus(): DaemonStatusView {
       os: "browser",
       arch: "preview",
       runtimes: [],
-      cpu_cores: 1,
-      total_memory_bytes: 2 * PREVIEW_GIB,
-      gpu_devices: [],
+      cpu_cores: 8,
+      total_memory_bytes: 16 * PREVIEW_GIB,
+      gpu_devices: ["Apple M4 Pro"],
       total_vram_bytes: 0,
       on_battery: false,
       user_idle: false,
       disk_pressure: false,
       has_container_runtime: false,
       warm_cas_digests: [],
+      cpu_usage_percent: 18,
+      memory_used_bytes: 6 * PREVIEW_GIB,
+      gpu_usage_percent: 12,
+      active_lease_count: 0,
     },
     cache: {
       data_dir: "~/.local/share/orbyn-compute",
@@ -139,6 +145,7 @@ export const bridge: ComputeBridge = {
   getDaemonStatus: async () =>
     isTauriRuntime() ? invoke<DaemonStatusView>("get_daemon_status") : previewDaemonStatus(),
   setSharing: (enabled) => invoke<NodePolicyFile>("set_sharing", { enabled }),
+  setNodeName: (name) => invoke<NodePolicyFile>("set_node_name", { name }),
   updateBudget: (budget) => invoke<NodePolicyFile>("update_budget", { budget }),
   controlLocalNode: (action) => invoke<NodePolicyFile>("control_local_node", { action }),
   pruneCache: (targetFreeBytes) => invoke<PruneCacheResult>("prune_cache", { targetFreeBytes }),

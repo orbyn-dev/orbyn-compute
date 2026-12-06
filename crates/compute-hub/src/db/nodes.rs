@@ -40,11 +40,21 @@ fn row_to_registered_node(row: NodeRow) -> Result<RegisteredNode, HubError> {
     })
 }
 
+/// Validates an incoming human-friendly node name (`1..=64` trimmed printable chars, no control chars).
+pub fn sanitize_device_name(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 64 || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 /// Inserts or updates a node on successful WebSocket handshake and returns its derived [`NodeStatus`].
 pub async fn upsert_connected_node(
     pool: &PgPool,
     account_id: &str,
     device_id: &str,
+    device_name: Option<&str>,
     role: DeviceRole,
     capabilities: &NodeCapabilities,
     mut budget: NodeBudget,
@@ -68,6 +78,10 @@ pub async fn upsert_connected_node(
     let budget_json =
         serde_json::to_value(&budget).map_err(|e| HubError::Internal(e.to_string()))?;
 
+    let validated_name = sanitize_device_name(device_name);
+    let insert_name = validated_name.as_deref().unwrap_or(device_id);
+    let has_explicit_name = validated_name.is_some();
+
     sqlx::query(
         "INSERT INTO nodes (
              device_id, account_id, name, platform, role, status,
@@ -76,6 +90,7 @@ pub async fn upsert_connected_node(
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now(), now(), now())
          ON CONFLICT (device_id) DO UPDATE
          SET account_id = EXCLUDED.account_id,
+             name = CASE WHEN $9 THEN EXCLUDED.name ELSE nodes.name END,
              platform = EXCLUDED.platform,
              role = EXCLUDED.role,
              status = EXCLUDED.status,
@@ -87,23 +102,25 @@ pub async fn upsert_connected_node(
     )
     .bind(device_id)
     .bind(account_id)
-    .bind(device_id)
+    .bind(insert_name)
     .bind(&capabilities.os)
     .bind(role_str(role))
     .bind(node_status_str(status))
     .bind(caps_json)
     .bind(budget_json)
+    .bind(has_explicit_name)
     .execute(pool)
     .await?;
 
     Ok(status)
 }
 
-/// Updates capabilities, live budget, and heartbeat timestamp for a connected node.
+/// Updates capabilities, live budget, optional human name, and heartbeat timestamp for a connected node.
 pub async fn update_node_heartbeat(
     pool: &PgPool,
     device_id: &str,
     role: DeviceRole,
+    device_name: Option<&str>,
     capabilities: &NodeCapabilities,
     mut budget: NodeBudget,
 ) -> Result<NodeStatus, HubError> {
@@ -137,6 +154,7 @@ pub async fn update_node_heartbeat(
         serde_json::to_value(capabilities).map_err(|e| HubError::Internal(e.to_string()))?;
     let budget_json =
         serde_json::to_value(&budget).map_err(|e| HubError::Internal(e.to_string()))?;
+    let validated_name = sanitize_device_name(device_name);
 
     sqlx::query(
         "UPDATE nodes
@@ -144,6 +162,7 @@ pub async fn update_node_heartbeat(
              platform = $3,
              capabilities_json = $4,
              active_budget_json = $5,
+             name = COALESCE($6, name),
              last_heartbeat_at = now(),
              updated_at = now()
          WHERE device_id = $1",
@@ -153,6 +172,7 @@ pub async fn update_node_heartbeat(
     .bind(&capabilities.os)
     .bind(caps_json)
     .bind(budget_json)
+    .bind(validated_name)
     .execute(pool)
     .await?;
 
@@ -337,4 +357,27 @@ pub async fn revoke_node_and_leases(
 
     tx.commit().await?;
     Ok(cancel_targets)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_device_name;
+
+    #[test]
+    fn sanitize_device_name_trims_and_rejects_invalid() {
+        assert_eq!(
+            sanitize_device_name(Some("  mac-studio  ")),
+            Some("mac-studio".to_string())
+        );
+        assert_eq!(sanitize_device_name(None), None);
+        assert_eq!(sanitize_device_name(Some("")), None);
+        assert_eq!(sanitize_device_name(Some("   ")), None);
+        assert_eq!(sanitize_device_name(Some("bad\nname")), None);
+        assert_eq!(sanitize_device_name(Some("bad\x00name")), None);
+        assert_eq!(sanitize_device_name(Some(&"x".repeat(65))), None);
+        assert_eq!(
+            sanitize_device_name(Some(&"x".repeat(64))),
+            Some("x".repeat(64))
+        );
+    }
 }

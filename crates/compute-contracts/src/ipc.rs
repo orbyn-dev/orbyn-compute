@@ -21,6 +21,9 @@ pub struct NodePolicyFile {
     pub active_budget: NodeBudget,
     pub sharing_enabled: bool,
     pub data_dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub node_name: Option<String>,
 }
 
 impl Default for NodePolicyFile {
@@ -32,6 +35,7 @@ impl Default for NodePolicyFile {
             active_budget: NodeBudget::default(),
             sharing_enabled: false,
             data_dir: String::new(),
+            node_name: None,
         }
     }
 }
@@ -84,6 +88,9 @@ pub struct AuthStatusView {
 #[ts(export)]
 pub struct DaemonStatusView {
     pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub node_name: Option<String>,
     pub role: DeviceRole,
     pub status: NodeStatus,
     pub sharing_enabled: bool,
@@ -103,6 +110,9 @@ pub enum LocalIpcRequest {
     GetDaemonStatus,
     SetSharing {
         enabled: bool,
+    },
+    SetNodeName {
+        name: String,
     },
     UpdateBudget {
         budget: NodeBudget,
@@ -136,6 +146,9 @@ impl fmt::Debug for LocalIpcRequest {
                 .debug_struct("SetSharing")
                 .field("enabled", enabled)
                 .finish(),
+            Self::SetNodeName { name } => {
+                f.debug_struct("SetNodeName").field("name", name).finish()
+            }
             Self::UpdateBudget { budget } => f
                 .debug_struct("UpdateBudget")
                 .field("budget", budget)

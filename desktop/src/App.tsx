@@ -39,6 +39,7 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
   const [themeChoice, setThemeChoice] = useState<ThemeChoice>(() => readStoredChoice());
   const [darkTheme, setDarkThemeState] = useState<DarkTheme>(() => readDarkTheme());
   const sheetRef = useRef<HTMLElement>(null);
+  const refreshInFlightRef = useRef(false);
 
   useEffect(() => {
     const sheet = sheetRef.current;
@@ -51,12 +52,16 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
   }, [tab]);
 
   const refreshDaemon = useCallback(async () => {
+    if (refreshInFlightRef.current) return;
+    refreshInFlightRef.current = true;
     try {
       const next = await bridgeApi.getDaemonStatus();
       setDaemon(next);
       setDaemonError(null);
     } catch (err) {
       setDaemonError(err instanceof Error ? err.message : String(err));
+    } finally {
+      refreshInFlightRef.current = false;
     }
   }, [bridgeApi]);
 
@@ -89,6 +94,21 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
       stopEvent?.();
     };
   }, [bridgeApi, refreshDaemon]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const poll = () => {
+      if (document.visibilityState === "visible") {
+        void refreshDaemon();
+      }
+    };
+    const timer = window.setInterval(poll, 2000);
+    document.addEventListener("visibilitychange", poll);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", poll);
+    };
+  }, [refreshDaemon]);
 
   const handleThemeChange = (choice: ThemeChoice) => {
     chooseTheme(choice);
@@ -187,9 +207,10 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
             <div className="meta">
               <b>{statusText}</b>
               <small>
-                {daemon?.auth.logged_in
-                  ? daemon.auth.device_name ?? "Signed in"
-                  : "Not signed in"}
+                {daemon?.node_name ??
+                  (daemon?.auth.logged_in
+                    ? (daemon.auth.device_name ?? "Signed in")
+                    : "Not signed in")}
               </small>
             </div>
           </div>

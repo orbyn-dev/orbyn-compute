@@ -95,6 +95,7 @@ fn make_node_policy(data_dir: &Path) -> NodePolicyFile {
         active_budget: budget,
         sharing_enabled: true,
         data_dir: data_dir.to_string_lossy().into_owned(),
+        node_name: None,
     }
 }
 

@@ -11,4 +11,4 @@ import type { NodeStatus } from "./NodeStatus";
 /**
  * Snapshot of local node daemon state returned over IPC.
  */
-export type DaemonStatusView = { running: boolean, role: DeviceRole, status: NodeStatus, sharing_enabled: boolean, ceiling: NodeCeiling, active_budget: NodeBudget, capabilities: NodeCapabilities, cache: CacheStatusView, auth: AuthStatusView, active_leases: Array<ActiveLeaseRef>, };
+export type DaemonStatusView = { running: boolean, node_name?: string, role: DeviceRole, status: NodeStatus, sharing_enabled: boolean, ceiling: NodeCeiling, active_budget: NodeBudget, capabilities: NodeCapabilities, cache: CacheStatusView, auth: AuthStatusView, active_leases: Array<ActiveLeaseRef>, };

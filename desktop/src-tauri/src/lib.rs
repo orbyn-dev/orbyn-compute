@@ -22,7 +22,7 @@ use compute_node::platform::{
     clamp_budget_to_host, default_config_dir, default_data_dir, default_ipc_endpoint,
     probe_capabilities,
 };
-use compute_node::policy::{default_policy, load_policy};
+use compute_node::policy::{default_policy, effective_node_name, load_policy, validate_node_name};
 use compute_node::worker::{DecryptedLogEntry, decrypt_log_page};
 use serde::Serialize;
 #[cfg(target_os = "macos")]
@@ -233,14 +233,20 @@ fn build_offline_status(config_dir: &Path, fallback_data_dir: &Path) -> DaemonSt
                 .ok()
         })
         .unwrap_or_else(|| empty_cache_status(&policy));
-    let capabilities = probe_capabilities(false, Vec::new(), cache.disk_pressure);
+    let mut capabilities = probe_capabilities(false, Vec::new(), cache.disk_pressure);
+    capabilities.active_lease_count = Some(0);
     let active_budget = clamp_budget_to_host(&policy.active_budget, &capabilities);
     policy.sharing_enabled = false;
     let identity = load_identity_optional(config_dir).ok().flatten();
     let auth = auth_view_from_identity(identity.as_ref());
+    let node_name = Some(effective_node_name(
+        policy.node_name.as_deref(),
+        auth.device_name.as_deref(),
+    ));
 
     DaemonStatusView {
         running: false,
+        node_name,
         role: policy.role,
         status: NodeStatus::Offline,
         sharing_enabled: false,
@@ -268,6 +274,19 @@ pub async fn fetch_daemon_status(
 /// Sends `LocalIpcRequest::SetSharing` to the local daemon.
 pub async fn send_set_sharing(endpoint: &str, enabled: bool) -> Result<NodePolicyFile, String> {
     match send_ipc_request(endpoint, &LocalIpcRequest::SetSharing { enabled })
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        LocalIpcResponse::PolicyUpdated { policy } => Ok(policy),
+        LocalIpcResponse::Error { error } => Err(error.message),
+        other => Err(format!("unexpected IPC response: {other:?}")),
+    }
+}
+
+/// Validates `name` (`1..=64` printable chars) and sends `LocalIpcRequest::SetNodeName` to the local daemon.
+pub async fn send_set_node_name(endpoint: &str, name: String) -> Result<NodePolicyFile, String> {
+    let validated = validate_node_name(&name).map_err(|e| e.to_string())?;
+    match send_ipc_request(endpoint, &LocalIpcRequest::SetNodeName { name: validated })
         .await
         .map_err(|e| e.to_string())?
     {
@@ -507,6 +526,15 @@ async fn get_daemon_status(app: AppHandle) -> Result<DaemonStatusView, String> {
 #[tauri::command]
 async fn set_sharing(app: AppHandle, enabled: bool) -> Result<NodePolicyFile, String> {
     let res = send_set_sharing(&default_ipc_endpoint(), enabled).await;
+    refresh_tray_status(&app).await;
+    let policy = res?;
+    let _ = app.emit(POLICY_EVENT, &policy);
+    Ok(policy)
+}
+
+#[tauri::command]
+async fn set_node_name(app: AppHandle, name: String) -> Result<NodePolicyFile, String> {
+    let res = send_set_node_name(&default_ipc_endpoint(), name).await;
     refresh_tray_status(&app).await;
     let policy = res?;
     let _ = app.emit(POLICY_EVENT, &policy);
@@ -877,6 +905,7 @@ pub fn run() {
             open_link,
             get_daemon_status,
             set_sharing,
+            set_node_name,
             update_budget,
             control_local_node,
             prune_cache,
@@ -1140,6 +1169,7 @@ mod tests {
             },
             sharing_enabled: false,
             data_dir: dir.to_string_lossy().into_owned(),
+            node_name: None,
         };
         let policy_mgr =
             PolicyManager::from_policy(dir.join("node-policy.toml"), policy_file).expect("policy");
@@ -1245,6 +1275,20 @@ mod tests {
             .await
             .expect("drain");
         assert!(!drained.sharing_enabled);
+
+        assert!(send_set_node_name(&endpoint, "   ".into()).await.is_err());
+        assert!(send_set_node_name(&endpoint, "a".repeat(65)).await.is_err());
+        assert!(
+            send_set_node_name(&endpoint, "bad\nname".into())
+                .await
+                .is_err()
+        );
+        let renamed = send_set_node_name(&endpoint, "  studio-m4  ".into())
+            .await
+            .expect("rename");
+        assert_eq!(renamed.node_name.as_deref(), Some("studio-m4"));
+        let status_after = fetch_daemon_status(&endpoint, &dir, &dir).await;
+        assert_eq!(status_after.node_name.as_deref(), Some("studio-m4"));
 
         let _ = shutdown_tx.send(true);
         let _ = srv_task.await;

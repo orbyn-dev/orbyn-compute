@@ -1,13 +1,208 @@
 //! Safe cross-OS hardware probing, standard paths, and permission helpers (`unsafe_code = "forbid"`).
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::Duration;
+use std::process::{Command, Stdio};
+#[cfg(not(target_os = "macos"))]
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use compute_contracts::{NodeBudget, NodeCapabilities};
 use sysinfo::{Disks, System};
 
 use crate::error::NodeError;
+
+const SUBPROCESS_TIMEOUT: Duration = Duration::from_millis(1500);
+const MIB: u64 = 1024 * 1024;
+
+static SYSTEM_PROBE: OnceLock<Mutex<System>> = OnceLock::new();
+
+#[cfg(target_os = "macos")]
+static MACOS_GPU_CACHE: OnceLock<Vec<String>> = OnceLock::new();
+
+#[cfg(not(target_os = "macos"))]
+static NVIDIA_SMI_MISSING: AtomicBool = AtomicBool::new(false);
+
+fn cached_system() -> &'static Mutex<System> {
+    SYSTEM_PROBE.get_or_init(|| {
+        let mut sys = System::new();
+        sys.refresh_cpu_usage();
+        sys.refresh_memory();
+        Mutex::new(sys)
+    })
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct GpuTelemetry {
+    pub gpu_devices: Vec<String>,
+    pub total_vram_bytes: u64,
+    pub gpu_usage_percent: Option<u8>,
+    pub vram_used_bytes: Option<u64>,
+}
+
+fn run_bounded_command(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Option<String>, std::io::ErrorKind> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.kind())?;
+
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return Ok(None);
+                }
+                let mut out = String::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    let _ = stdout.read_to_string(&mut out);
+                }
+                return Ok(Some(out));
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Ok(None);
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(None);
+            }
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn parse_macos_displays(output: &str) -> Vec<String> {
+    let mut models = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Chipset Model:") {
+            let model = rest.trim();
+            if !model.is_empty() && !models.iter().any(|existing| existing == model) {
+                models.push(model.to_string());
+            }
+        }
+    }
+    models
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn parse_nvidia_smi_csv(output: &str) -> GpuTelemetry {
+    let mut devices = Vec::new();
+    let mut total_vram_mib: u64 = 0;
+    let mut used_vram_mib: u64 = 0;
+    let mut saw_used_vram = false;
+    let mut util_sum: u32 = 0;
+    let mut util_count: u32 = 0;
+
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+        if parts.is_empty() || parts[0].is_empty() {
+            continue;
+        }
+        devices.push(parts[0].to_string());
+        if let Some(total_mib) = parts.get(1).and_then(|s| s.parse::<u64>().ok()) {
+            total_vram_mib = total_vram_mib.saturating_add(total_mib);
+        }
+        if let Some(used_mib) = parts.get(2).and_then(|s| s.parse::<u64>().ok()) {
+            used_vram_mib = used_vram_mib.saturating_add(used_mib);
+            saw_used_vram = true;
+        }
+        if let Some(util) = parts.get(3).and_then(|s| s.parse::<u32>().ok()) {
+            util_sum = util_sum.saturating_add(util.min(100));
+            util_count = util_count.saturating_add(1);
+        }
+    }
+
+    let gpu_usage_percent = util_sum
+        .saturating_add(util_count / 2)
+        .checked_div(util_count)
+        .map(|avg| u8::try_from(avg.min(100)).unwrap_or(100));
+
+    GpuTelemetry {
+        gpu_devices: devices,
+        total_vram_bytes: total_vram_mib.saturating_mul(MIB),
+        gpu_usage_percent,
+        vram_used_bytes: saw_used_vram.then(|| used_vram_mib.saturating_mul(MIB)),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_gpus() -> Vec<String> {
+    if let Ok(Some(brand)) = run_bounded_command(
+        "sysctl",
+        &["-n", "machdep.cpu.brand_string"],
+        SUBPROCESS_TIMEOUT,
+    ) {
+        let trimmed = brand.trim();
+        if trimmed.starts_with("Apple ") {
+            return vec![trimmed.to_string()];
+        }
+    }
+    if let Ok(Some(profiler)) = run_bounded_command(
+        "system_profiler",
+        &["SPDisplaysDataType"],
+        SUBPROCESS_TIMEOUT,
+    ) {
+        let models = parse_macos_displays(&profiler);
+        if !models.is_empty() {
+            return models;
+        }
+    }
+    Vec::new()
+}
+
+fn probe_gpu_telemetry() -> GpuTelemetry {
+    #[cfg(target_os = "macos")]
+    {
+        let gpu_devices = MACOS_GPU_CACHE.get_or_init(detect_macos_gpus).clone();
+        GpuTelemetry {
+            gpu_devices,
+            total_vram_bytes: 0,
+            gpu_usage_percent: None,
+            vram_used_bytes: None,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if NVIDIA_SMI_MISSING.load(Ordering::Relaxed) {
+            return GpuTelemetry::default();
+        }
+        match run_bounded_command(
+            "nvidia-smi",
+            &[
+                "--query-gpu=name,memory.total,memory.used,utilization.gpu",
+                "--format=csv,noheader,nounits",
+            ],
+            SUBPROCESS_TIMEOUT,
+        ) {
+            Ok(Some(out)) => parse_nvidia_smi_csv(&out),
+            Ok(None) => GpuTelemetry::default(),
+            Err(std::io::ErrorKind::NotFound) => {
+                NVIDIA_SMI_MISSING.store(true, Ordering::Relaxed);
+                GpuTelemetry::default()
+            }
+            Err(_) => GpuTelemetry::default(),
+        }
+    }
+}
 
 /// Canonical lowercase OS name (`"linux"`, `"macos"`, `"windows"`).
 pub const fn current_os() -> &'static str {
@@ -97,18 +292,31 @@ pub fn host_free_disk_bytes(path: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-/// Probes local CPU cores, RAM, and runtime capabilities without `unsafe`.
+/// Probes local CPU cores, RAM, live telemetry, and runtime capabilities without `unsafe`.
 pub fn probe_capabilities(
     docker_available: bool,
     warm_cas_digests: Vec<String>,
     disk_pressure: bool,
 ) -> NodeCapabilities {
-    let mut sys = System::new();
-    sys.refresh_cpu_all();
-    sys.refresh_memory();
+    let (cpu_cores, total_memory_bytes, memory_used_bytes, cpu_usage_percent) = {
+        let mut sys = cached_system().lock().unwrap_or_else(|e| e.into_inner());
+        sys.refresh_cpu_usage();
+        sys.refresh_memory();
 
-    let cpu_cores = u32::try_from(sys.cpus().len().max(1)).unwrap_or(u32::MAX);
-    let total_memory_bytes = sys.total_memory();
+        let cores = u32::try_from(sys.cpus().len().max(1)).unwrap_or(u32::MAX);
+        let total_mem = sys.total_memory();
+        let used_mem = Some(sys.used_memory());
+        let cpu_raw = sys.global_cpu_usage();
+        let cpu_pct = if cpu_raw.is_finite() {
+            Some(cpu_raw.round().clamp(0.0, 100.0) as u8)
+        } else {
+            None
+        };
+        (cores, total_mem, used_mem, cpu_pct)
+    };
+
+    let gpu = probe_gpu_telemetry();
+
     let mut runtimes = Vec::new();
     if docker_available {
         runtimes.push("docker".to_string());
@@ -121,14 +329,19 @@ pub fn probe_capabilities(
         runtimes,
         cpu_cores,
         total_memory_bytes,
-        gpu_devices: Vec::new(),
-        total_vram_bytes: 0,
+        gpu_devices: gpu.gpu_devices,
+        total_vram_bytes: gpu.total_vram_bytes,
         on_battery: false,
         user_idle: false,
         disk_pressure,
         has_container_runtime: docker_available,
         warm_cas_digests,
         lan_endpoint: None,
+        cpu_usage_percent,
+        memory_used_bytes,
+        gpu_usage_percent: gpu.gpu_usage_percent,
+        vram_used_bytes: gpu.vram_used_bytes,
+        active_lease_count: None,
     }
 }
 
@@ -163,11 +376,43 @@ mod tests {
 
     #[test]
     fn probes_host_cpu_ram_and_disk_cleanly() {
+        let _ = probe_capabilities(false, vec![], false);
+        std::thread::sleep(Duration::from_millis(50));
         let caps = probe_capabilities(false, vec![], false);
         assert!(caps.cpu_cores >= 1);
         assert!(caps.total_memory_bytes > 0);
+        assert!(caps.memory_used_bytes.is_some());
+        assert!(caps.cpu_usage_percent.is_some_and(|p| p <= 100));
         assert!(["linux", "macos", "windows"].contains(&caps.os.as_str()));
         let free = host_free_disk_bytes(&std::env::temp_dir());
         assert!(free > 0);
+    }
+
+    #[test]
+    fn parses_nvidia_smi_and_macos_display_outputs() {
+        let single = parse_nvidia_smi_csv("NVIDIA GeForce RTX 4090, 24564, 4096, 37\n");
+        assert_eq!(single.gpu_devices, vec!["NVIDIA GeForce RTX 4090"]);
+        assert_eq!(single.total_vram_bytes, 24_564 * MIB);
+        assert_eq!(single.vram_used_bytes, Some(4096 * MIB));
+        assert_eq!(single.gpu_usage_percent, Some(37));
+
+        let multi = parse_nvidia_smi_csv(
+            "NVIDIA A100-SXM4-80GB, 81920, 10240, 80\nNVIDIA A100-SXM4-80GB, 81920, 20480, 40\n",
+        );
+        assert_eq!(multi.gpu_devices.len(), 2);
+        assert_eq!(multi.total_vram_bytes, 163_840 * MIB);
+        assert_eq!(multi.vram_used_bytes, Some(30_720 * MIB));
+        assert_eq!(multi.gpu_usage_percent, Some(60));
+
+        let na = parse_nvidia_smi_csv("Tesla T4, 15360, [N/A], [Not Supported]\n");
+        assert_eq!(na.gpu_devices, vec!["Tesla T4"]);
+        assert_eq!(na.total_vram_bytes, 15_360 * MIB);
+        assert_eq!(na.vram_used_bytes, None);
+        assert_eq!(na.gpu_usage_percent, None);
+
+        let displays = parse_macos_displays(
+            "Graphics/Displays:\n  Apple M4 Pro:\n    Chipset Model: Apple M4 Pro\n    Type: GPU\n",
+        );
+        assert_eq!(displays, vec!["Apple M4 Pro"]);
     }
 }

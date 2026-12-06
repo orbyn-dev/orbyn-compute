@@ -3,7 +3,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::io::Read as _;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -11,6 +12,10 @@ use compute_contracts::{
     FailurePolicy, JobKind, JobPriority, JobSpec, JobStatusResponse, LocalIpcRequest,
     LocalIpcResponse, RetryPolicy, SandboxKind, ShardConstraints, ShardEdge, ShardSpec,
     SubmitJobResponse,
+};
+use compute_core::workflows::{
+    CargoDiscovery, ShardedTestPlan, TestDiscoveryInput, TestFramework, TestTarget,
+    package_json_uses_vitest, parse_cargo_toml_summary, plan_sharded_test_run,
 };
 use compute_crypto::{JobKey, ManifestInputFile};
 use serde::{Deserialize, Serialize};
@@ -35,6 +40,8 @@ pub const MAX_ARTIFACT_PREVIEW_BYTES: u64 = 16 * 1024;
 pub const MAX_INLINE_PREVIEWS: usize = 32;
 pub const MAX_SYNC_FILES: usize = 10_000;
 pub const MAX_SYNC_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_MIN_VRAM_GIB: u32 = 1024;
+const GIB: u64 = 1024 * 1024 * 1024;
 pub const DEFAULT_CONTAINER_IMAGE: &str = "alpine:3.20";
 
 /// Request payload for submitting a single-shard encrypted container job.
@@ -51,6 +58,10 @@ pub struct SubmitEncryptedJobRequest {
     pub target_device_id: Option<String>,
     #[serde(default)]
     pub timeout_secs: Option<u32>,
+    #[serde(default)]
+    pub requires_gpu: bool,
+    #[serde(default)]
+    pub min_vram_gib: Option<u32>,
 }
 
 /// Multi-shard job submission parameters shared between `compute-cli` and `submit_encrypted_job`.
@@ -164,6 +175,16 @@ pub fn load_saved_job_key(data_dir: &Path, job_id: &str) -> Result<Option<JobKey
     Ok(None)
 }
 
+fn should_skip_workspace_dir(name: &std::ffi::OsStr) -> bool {
+    name == ".git"
+        || name == "target"
+        || name == "node_modules"
+        || name == ".venv"
+        || name == "__pycache__"
+        || name == ".orbyn"
+        || name == ".orbyn-deps"
+}
+
 /// Collects regular workspace files under `root` for CAS upload, enforcing bounded file count
 /// and byte caps while skipping VCS/build caches and symlinks.
 pub fn collect_sync_dir_with_limits(
@@ -198,13 +219,7 @@ pub fn collect_sync_dir_with_limits(
             source,
         })?;
         let path = entry.path();
-        let name = entry.file_name();
-        if name == ".git"
-            || name == "target"
-            || name == "node_modules"
-            || name == ".orbyn"
-            || name == ".orbyn-deps"
-        {
+        if should_skip_workspace_dir(&entry.file_name()) {
             continue;
         }
         let meta = std::fs::symlink_metadata(&path).map_err(|source| NodeError::Io {
@@ -481,6 +496,17 @@ fn verify_sync_dir_exists(dir: &Path) -> Result<(), NodeError> {
     Ok(())
 }
 
+/// Validates optional `min_vram_gib` (`<= 1024 GiB`).
+pub fn validate_min_vram_gib(min_vram_gib: Option<u32>) -> Result<u64, NodeError> {
+    let gib = min_vram_gib.unwrap_or(0);
+    if gib > MAX_MIN_VRAM_GIB {
+        return Err(NodeError::InvalidInput(format!(
+            "min_vram_gib ({gib}) cannot exceed {MAX_MIN_VRAM_GIB} GiB"
+        )));
+    }
+    Ok(u64::from(gib) * GIB)
+}
+
 /// Normalized, validated fields for submitting a single-shard encrypted container job.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValidatedSingleJobRequest {
@@ -488,6 +514,8 @@ pub struct ValidatedSingleJobRequest {
     pub image: Option<String>,
     pub sync_dir: Option<PathBuf>,
     pub target_device_id: Option<String>,
+    pub requires_gpu: bool,
+    pub min_vram_bytes: u64,
 }
 
 /// Validates `req` syntactically (expanding safe `~/` in `sync_dir`) before disk/network I/O.
@@ -497,6 +525,7 @@ pub fn validate_single_job_request(
     if req.command.is_empty() || req.command[0].trim().is_empty() {
         return Err(NodeError::InvalidInput("command cannot be empty".into()));
     }
+    let min_vram_bytes = validate_min_vram_gib(req.min_vram_gib)?;
     let sync_dir = match req.sync_dir.as_ref() {
         Some(dir) if !dir.to_string_lossy().trim().is_empty() => {
             Some(expand_safe_tilde_path(&dir.to_string_lossy())?)
@@ -516,11 +545,16 @@ pub fn validate_single_job_request(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .or_else(|| Some(DEFAULT_CONTAINER_IMAGE.to_owned()));
+    if let Some(ref img) = image {
+        crate::runner::validate_container_image(img)?;
+    }
     Ok(ValidatedSingleJobRequest {
         command: req.command.clone(),
         image,
         sync_dir,
         target_device_id,
+        requires_gpu: req.requires_gpu || min_vram_bytes > 0,
+        min_vram_bytes,
     })
 }
 
@@ -535,6 +569,8 @@ pub async fn submit_encrypted_job(
         image,
         sync_dir,
         target_device_id,
+        requires_gpu,
+        min_vram_bytes,
     } = validate_single_job_request(&req)?;
 
     let cfg = config_dir.to_path_buf();
@@ -561,6 +597,8 @@ pub async fn submit_encrypted_job(
         shard_index: 0,
         constraints: ShardConstraints {
             sandbox: SandboxKind::Container,
+            gpu_required: requires_gpu,
+            min_vram_bytes,
             pinned_node_id: target_device_id,
             timeout_secs,
             ..ShardConstraints::default()
@@ -992,6 +1030,343 @@ pub async fn logout_device(
     }
 }
 
+fn walk_workspace_files_metadata(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, PathBuf, u64)>,
+) -> Result<(), NodeError> {
+    if root == dir {
+        verify_sync_dir_exists(dir)?;
+    }
+    let entries = std::fs::read_dir(dir).map_err(|source| NodeError::Io {
+        context: "scan workspace directory",
+        source,
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|source| NodeError::Io {
+            context: "scan workspace entry",
+            source,
+        })?;
+        if should_skip_workspace_dir(&entry.file_name()) {
+            continue;
+        }
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path).map_err(|source| NodeError::Io {
+            context: "stat workspace entry",
+            source,
+        })?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            walk_workspace_files_metadata(root, &path, out)?;
+        } else if meta.is_file() {
+            if out.len() >= MAX_SYNC_FILES {
+                return Err(NodeError::InvalidInput(format!(
+                    "workspace folder exceeds max file limit ({MAX_SYNC_FILES} files)"
+                )));
+            }
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|_| NodeError::InvalidInput("workspace file fell outside root".into()))?;
+            let rel_posix = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            out.push((rel_posix, path, meta.len()));
+        }
+    }
+    Ok(())
+}
+
+fn dir_weight_for_prefix(files: &[(String, PathBuf, u64)], prefix_slash: &str, ext: &str) -> u64 {
+    files
+        .iter()
+        .filter(|(rel, _, _)| rel.starts_with(prefix_slash) && rel.ends_with(ext))
+        .map(|(_, _, len)| *len)
+        .sum()
+}
+
+fn is_pytest_file(rel: &str) -> bool {
+    let base = rel.rsplit('/').next().unwrap_or(rel);
+    base.ends_with(".py") && (base.starts_with("test_") || base.ends_with("_test.py"))
+}
+
+fn is_vitest_file(rel: &str) -> bool {
+    let base = rel.rsplit('/').next().unwrap_or(rel);
+    for ext in ["ts", "tsx", "js", "jsx", "mts", "mjs", "cts", "cjs"] {
+        if base.ends_with(&format!(".test.{ext}")) || base.ends_with(&format!(".spec.{ext}")) {
+            return true;
+        }
+    }
+    false
+}
+
+const MAX_MANIFEST_READ_BYTES: u64 = 2 * 1024 * 1024;
+const FINGERPRINT_CHUNK_BYTES: usize = 64 * 1024;
+
+fn is_non_symlink_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| !m.file_type().is_symlink() && m.is_file())
+        .unwrap_or(false)
+}
+
+fn is_non_symlink_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| !m.file_type().is_symlink() && m.is_dir())
+        .unwrap_or(false)
+}
+
+fn is_safe_relative_workspace_subpath(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.contains('\0')
+        || trimmed.chars().any(char::is_control)
+        || trimmed.contains(':')
+    {
+        return false;
+    }
+    let p = Path::new(trimmed);
+    if !p.is_relative() {
+        return false;
+    }
+    p.components().all(|c| matches!(c, Component::Normal(_)))
+}
+
+fn resolve_non_symlink_subpath(root: &Path, rel: &str) -> Option<PathBuf> {
+    if !is_safe_relative_workspace_subpath(rel) {
+        return None;
+    }
+    let mut cur = root.to_path_buf();
+    for comp in Path::new(rel).components() {
+        let Component::Normal(seg) = comp else {
+            return None;
+        };
+        cur.push(seg);
+        if !is_non_symlink_dir(&cur) {
+            return None;
+        }
+    }
+    Some(cur)
+}
+
+fn read_bounded_text_file(path: &Path, max_bytes: u64) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(usize::try_from(meta.len().min(65_536)).unwrap_or(4096));
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    limited.read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn discover_cargo_workspace_crates(
+    root: &Path,
+    member_patterns: &[String],
+    files: &[(String, PathBuf, u64)],
+) -> Vec<TestTarget> {
+    let mut member_dirs: Vec<PathBuf> = Vec::new();
+    for raw in member_patterns {
+        let cleaned = raw.trim().trim_end_matches('/');
+        if let Some(prefix) = cleaned.strip_suffix("/*") {
+            let Some(parent) = resolve_non_symlink_subpath(root, prefix) else {
+                continue;
+            };
+            if let Ok(entries) = std::fs::read_dir(&parent) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if is_non_symlink_dir(&path) {
+                        member_dirs.push(path);
+                    }
+                }
+            }
+        } else if !cleaned.contains('*')
+            && !cleaned.is_empty()
+            && let Some(member) = resolve_non_symlink_subpath(root, cleaned)
+        {
+            member_dirs.push(member);
+        }
+    }
+    member_dirs.sort();
+    member_dirs.dedup();
+
+    let mut crates = Vec::new();
+    for mdir in member_dirs {
+        let cargo_toml = mdir.join("Cargo.toml");
+        if let Some(src) = read_bounded_text_file(&cargo_toml, MAX_MANIFEST_READ_BYTES) {
+            let (pkg_name, _) = parse_cargo_toml_summary(&src);
+            if let Some(name) = pkg_name
+                && let Ok(rel) = mdir.strip_prefix(root)
+            {
+                let rel_prefix = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let prefix_slash = if rel_prefix.is_empty() {
+                    String::new()
+                } else {
+                    format!("{rel_prefix}/")
+                };
+                let weight = dir_weight_for_prefix(files, &prefix_slash, ".rs").max(1024);
+                crates.push(TestTarget {
+                    label: name,
+                    weight_bytes: weight,
+                });
+            }
+        }
+    }
+    crates
+}
+
+/// Scans `dir` for Cargo, Pytest, or Vitest test targets and builds a deterministic sharded
+/// execution plan via `compute_core::workflows::plan_sharded_test_run`.
+pub fn scan_and_plan_test_run(
+    dir: &Path,
+    framework: Option<TestFramework>,
+    max_shards: usize,
+    image: Option<&str>,
+    no_cache: bool,
+) -> Result<ShardedTestPlan, NodeError> {
+    let mut files = Vec::new();
+    walk_workspace_files_metadata(dir, dir, &mut files)?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let cargo_toml_path = dir.join("Cargo.toml");
+    let has_cargo_toml = is_non_symlink_file(&cargo_toml_path);
+    let cargo = if has_cargo_toml {
+        let root_toml =
+            read_bounded_text_file(&cargo_toml_path, MAX_MANIFEST_READ_BYTES).unwrap_or_default();
+        let (root_pkg, member_globs) = parse_cargo_toml_summary(&root_toml);
+        let workspace_crates = discover_cargo_workspace_crates(dir, &member_globs, &files);
+        let root_weight_bytes = files
+            .iter()
+            .filter(|(rel, _, _)| rel.starts_with("src/") && rel.ends_with(".rs"))
+            .map(|(_, _, len)| *len)
+            .sum();
+        let integration_tests = files
+            .iter()
+            .filter_map(|(rel, _, len)| {
+                let stem = rel.strip_prefix("tests/")?.strip_suffix(".rs")?;
+                if stem.contains('/') {
+                    return None;
+                }
+                Some(TestTarget {
+                    label: stem.to_owned(),
+                    weight_bytes: *len,
+                })
+            })
+            .collect();
+        CargoDiscovery {
+            workspace_crates,
+            root_package_name: root_pkg,
+            root_weight_bytes,
+            integration_tests,
+        }
+    } else {
+        CargoDiscovery::default()
+    };
+
+    let has_pytest_config = is_non_symlink_file(&dir.join("pyproject.toml"))
+        || is_non_symlink_file(&dir.join("pytest.ini"))
+        || is_non_symlink_dir(&dir.join("tests"));
+    let pytest_files: Vec<TestTarget> = files
+        .iter()
+        .filter(|(rel, _, _)| is_pytest_file(rel))
+        .map(|(rel, _, len)| TestTarget {
+            label: rel.clone(),
+            weight_bytes: *len,
+        })
+        .collect();
+
+    let pkg_json_path = dir.join("package.json");
+    let has_vitest_package_json = read_bounded_text_file(&pkg_json_path, MAX_MANIFEST_READ_BYTES)
+        .is_some_and(|s| package_json_uses_vitest(&s))
+        || [
+            "vitest.config.ts",
+            "vitest.config.mts",
+            "vitest.config.js",
+            "vitest.config.mjs",
+        ]
+        .iter()
+        .any(|cfg| is_non_symlink_file(&dir.join(cfg)));
+    let vitest_files: Vec<TestTarget> = files
+        .iter()
+        .filter(|(rel, _, _)| is_vitest_file(rel))
+        .map(|(rel, _, len)| TestTarget {
+            label: rel.clone(),
+            weight_bytes: *len,
+        })
+        .collect();
+
+    let discovery = TestDiscoveryInput {
+        has_cargo_toml,
+        cargo,
+        has_pytest_config,
+        pytest_files,
+        has_vitest_package_json,
+        vitest_files,
+    };
+
+    plan_sharded_test_run(framework, &discovery, max_shards, image, !no_cache)
+        .map_err(|e| NodeError::InvalidInput(e.to_string()))
+}
+
+/// Computes a deterministic BLAKE3 fingerprint over all synced regular files in `dir`
+/// (streaming in fixed 64 KiB chunks; skipping `.git`, `target`, `node_modules`, `.venv`,
+/// `__pycache__`, and symlinks).
+pub fn compute_workspace_fingerprint(dir: &Path) -> Result<String, NodeError> {
+    let mut files = Vec::new();
+    walk_workspace_files_metadata(dir, dir, &mut files)?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut total_bytes = 0u64;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; FINGERPRINT_CHUNK_BYTES];
+    for (rel, path, _) in files {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let mut file = std::fs::File::open(&path).map_err(|source| NodeError::Io {
+            context: "fingerprint workspace file",
+            source,
+        })?;
+        hasher.update(&(rel.len() as u64).to_le_bytes());
+        hasher.update(rel.as_bytes());
+        loop {
+            let n = file.read(&mut buf).map_err(|source| NodeError::Io {
+                context: "read fingerprint workspace chunk",
+                source,
+            })?;
+            if n == 0 {
+                hasher.update(&0u64.to_le_bytes());
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+            if total_bytes > MAX_SYNC_BYTES {
+                return Err(NodeError::InvalidInput(format!(
+                    "workspace folder exceeds max size limit ({} MiB)",
+                    MAX_SYNC_BYTES / (1024 * 1024)
+                )));
+            }
+            hasher.update(&(n as u64).to_le_bytes());
+            hasher.update(&buf[..n]);
+        }
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1059,6 +1434,8 @@ mod tests {
             priority: JobPriority::Batch,
             target_device_id: None,
             timeout_secs: None,
+            requires_gpu: false,
+            min_vram_gib: None,
         };
         assert!(validate_single_job_request(&empty).is_err());
 
@@ -1108,6 +1485,8 @@ mod tests {
             priority: JobPriority::Interactive,
             target_device_id: Some("node_01".into()),
             timeout_secs: Some(300),
+            requires_gpu: true,
+            min_vram_gib: Some(8),
         };
         let validated = validate_single_job_request(&ok).expect("valid");
         assert_eq!(validated.command, vec!["cargo", "test"]);
@@ -1119,6 +1498,30 @@ mod tests {
                 .is_some_and(|p| p.ends_with(Path::new("projects").join("demo")))
         );
         assert_eq!(validated.target_device_id.as_deref(), Some("node_01"));
+        assert!(validated.requires_gpu);
+        assert_eq!(validated.min_vram_bytes, 8 * GIB);
+
+        let excessive_vram = SubmitEncryptedJobRequest {
+            command: vec!["python3".into()],
+            min_vram_gib: Some(MAX_MIN_VRAM_GIB + 1),
+            ..empty.clone()
+        };
+        assert!(validate_single_job_request(&excessive_vram).is_err());
+
+        for bad_img in ["-privileged", "bad image", "bad\nimage"] {
+            let req = SubmitEncryptedJobRequest {
+                command: vec!["echo".into()],
+                image: Some(bad_img.into()),
+                ..empty.clone()
+            };
+            assert!(validate_single_job_request(&req).is_err(), "{bad_img:?}");
+        }
+        let too_long_img = SubmitEncryptedJobRequest {
+            command: vec!["echo".into()],
+            image: Some("a".repeat(257)),
+            ..empty.clone()
+        };
+        assert!(validate_single_job_request(&too_long_img).is_err());
     }
 
     #[test]
@@ -1402,6 +1805,80 @@ mod tests {
                 .expect("load after clear")
                 .is_none()
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unit12_scan_and_plan_test_run_and_workspace_fingerprint() {
+        let dir = std::env::temp_dir().join(format!("orbyn-unit12-scan-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("crates/alpha/src")).expect("alpha");
+        std::fs::create_dir_all(dir.join("crates/beta/src")).expect("beta");
+        std::fs::create_dir_all(dir.join(".venv/lib")).expect("venv");
+        std::fs::create_dir_all(dir.join("target/debug")).expect("target");
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n",
+        )
+        .expect("root toml");
+        std::fs::write(
+            dir.join("crates/alpha/Cargo.toml"),
+            "[package]\nname = \"alpha-crate\"\n",
+        )
+        .expect("alpha toml");
+        std::fs::write(dir.join("crates/alpha/src/lib.rs"), b"pub fn a() {}\n").expect("alpha rs");
+        std::fs::write(
+            dir.join("crates/beta/Cargo.toml"),
+            "[package]\nname = \"beta-crate\"\n",
+        )
+        .expect("beta toml");
+        std::fs::write(
+            dir.join("crates/beta/src/lib.rs"),
+            b"pub fn b() { /* longer body */ }\n",
+        )
+        .expect("beta rs");
+        // Ignored cache files must neither appear in tests nor affect fingerprint.
+        std::fs::write(dir.join(".venv/lib/test_ignored.py"), b"assert False").expect("venv py");
+        std::fs::write(dir.join("target/debug/bin"), b"junk").expect("target bin");
+
+        let plan = scan_and_plan_test_run(&dir, None, 2, None, false).expect("plan");
+        assert_eq!(plan.framework, TestFramework::Cargo);
+        assert_eq!(plan.shards.len(), 2);
+
+        let fp1 = compute_workspace_fingerprint(&dir).expect("fp1");
+        std::fs::write(dir.join("target/debug/bin"), b"changed-ignored").expect("target change");
+        let fp2 = compute_workspace_fingerprint(&dir).expect("fp2");
+        assert_eq!(fp1, fp2, "ignored dirs must not alter fingerprint");
+
+        std::fs::write(dir.join("crates/alpha/src/lib.rs"), b"pub fn a() { 1 }\n")
+            .expect("source change");
+        let fp3 = compute_workspace_fingerprint(&dir).expect("fp3");
+        assert_ne!(fp1, fp3, "source edit must change fingerprint");
+
+        // Traversal, Windows drive prefix, and absolute member patterns are safely ignored.
+        let unsafe_crates = discover_cargo_workspace_crates(
+            &dir,
+            &[
+                "../outside".into(),
+                "/etc/evil".into(),
+                r"C:\evil".into(),
+                "../outside/*".into(),
+            ],
+            &[],
+        );
+        assert!(unsafe_crates.is_empty());
+
+        // Manifests exceeding 2 MiB are ignored by read_bounded_text_file.
+        let big_pkg = dir.join("big.json");
+        std::fs::write(&big_pkg, vec![b' '; (2 * 1024 * 1024) + 8]).expect("write big");
+        assert!(read_bounded_text_file(&big_pkg, MAX_MANIFEST_READ_BYTES).is_none());
+
+        #[cfg(unix)]
+        {
+            let link_toml = dir.join("link.toml");
+            std::os::unix::fs::symlink(dir.join("Cargo.toml"), &link_toml).expect("symlink");
+            assert!(read_bounded_text_file(&link_toml, MAX_MANIFEST_READ_BYTES).is_none());
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

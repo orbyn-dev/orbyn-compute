@@ -698,6 +698,14 @@ export function previewBridge(): ComputeBridge {
       if (cmd.length === 0) {
         throw new Error("Command cannot be empty");
       }
+      if (
+        request.min_vram_gib !== undefined &&
+        (!Number.isInteger(request.min_vram_gib) ||
+          request.min_vram_gib < 0 ||
+          request.min_vram_gib > 1024)
+      ) {
+        throw new Error("min_vram_gib must be an integer between 0 and 1024 GiB");
+      }
       const nextNum = String(demoJobSeq++).padStart(2, "0");
       const created: JobStatusResponse = {
         job_id: `job_demo_${nextNum}`,
@@ -716,7 +724,11 @@ export function previewBridge(): ComputeBridge {
             state: "queued",
             attempt: 0,
             max_attempts: 2,
-            assigned_device_id: request.target_device_id ?? undefined,
+            assigned_device_id:
+              request.target_device_id ??
+              (request.requires_gpu || (request.min_vram_gib ?? 0) > 0
+                ? "550e8400-e29b-41d4-a716-446655440001"
+                : undefined),
           },
         ],
         created_at: new Date().toISOString(),

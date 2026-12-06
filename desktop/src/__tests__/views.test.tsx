@@ -1944,4 +1944,95 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     fireEvent.keyDown(window, { key: "Escape" });
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it("applies workload presets and validates Require GPU + Min VRAM in Run Encrypted Job modal", async () => {
+    const online = makeDaemonStatus();
+    const bridgeApi = makeMockBridge(online);
+    vi.mocked(bridgeApi.listFleetNodes).mockResolvedValue({
+      nodes: [
+        {
+          device_id: "node_gpu_24g",
+          name: "rtx-box",
+          role: "node",
+          status: "ready",
+          capabilities: {
+            ...online.capabilities,
+            gpu_devices: ["NVIDIA RTX 4090"],
+            total_vram_bytes: 24 * GIB,
+          },
+          budget: {
+            ...online.active_budget,
+            gpu_enabled: true,
+            max_vram_bytes: 24 * GIB,
+            free_vram_bytes: 24 * GIB,
+          },
+        },
+      ],
+    });
+
+    render(<JobsView daemon={online} bridgeApi={bridgeApi} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Run Job" }));
+    const modal = await screen.findByRole("dialog", { name: "Run encrypted job" });
+
+    // All 6 curated build and AI preset pills render.
+    const presetGroup = within(modal).getByLabelText("Workload presets");
+    for (const label of ["Rust Test", "Pytest", "Vitest", "Whisper", "PyTorch GPU", "llama.cpp"]) {
+      expect(within(presetGroup).getByRole("button", { name: label })).toBeInTheDocument();
+    }
+
+    // Initially Require GPU is unchecked and Min VRAM is disabled.
+    const gpuCheck = within(modal).getByLabelText("Require GPU") as HTMLInputElement;
+    const vramInput = within(modal).getByLabelText("Min VRAM (GiB)") as HTMLInputElement;
+    expect(gpuCheck).not.toBeChecked();
+    expect(vramInput).toBeDisabled();
+
+    // Selecting Whisper keeps GPU optional (unchecked) while pre-populating suggested 4 GiB.
+    await userEvent.click(within(presetGroup).getByRole("button", { name: "Whisper" }));
+    expect(within(modal).getByLabelText("Container image")).toHaveValue("python:3.12-slim");
+    expect(gpuCheck).not.toBeChecked();
+    expect(vramInput).toBeDisabled();
+
+    // Selecting PyTorch GPU enables Require GPU + 8 GiB VRAM + CUDA image.
+    const pytorchPill = within(presetGroup).getByRole("button", { name: "PyTorch GPU" });
+    await userEvent.click(pytorchPill);
+    expect(pytorchPill).toHaveClass("on");
+    expect(within(modal).getByLabelText("Container image")).toHaveValue(
+      "pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime",
+    );
+    expect(gpuCheck).toBeChecked();
+    expect(vramInput).toBeEnabled();
+    expect(vramInput).toHaveValue(8);
+
+    // Manually editing command clears the highlighted preset pill without wiping GPU/image fields.
+    const cmdField = within(modal).getByLabelText("Job command");
+    await userEvent.type(cmdField, " ");
+    expect(pytorchPill).not.toHaveClass("on");
+
+    // Submitting excessive VRAM (> 1024 GiB) shows inline error without closing.
+    await userEvent.clear(vramInput);
+    await userEvent.type(vramInput, "2048");
+    await userEvent.click(within(modal).getByRole("button", { name: "Run Job" }));
+    expect(await within(modal).findByRole("alert")).toHaveTextContent("1024");
+    expect(bridgeApi.runJob).not.toHaveBeenCalled();
+
+    // Valid GPU + 12 GiB VRAM submits cleanly through bridgeApi.runJob.
+    await userEvent.clear(vramInput);
+    await userEvent.type(vramInput, "12");
+    await userEvent.click(within(modal).getByRole("button", { name: "Run Job" }));
+    await waitFor(() =>
+      expect(bridgeApi.runJob).toHaveBeenCalledWith({
+        command: [
+          "python3",
+          "-c",
+          "import torch; print(torch.cuda.is_available(), torch.cuda.device_count())",
+        ],
+        image: "pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime",
+        sync_dir: undefined,
+        priority: "batch",
+        target_device_id: undefined,
+        requires_gpu: true,
+        min_vram_gib: 12,
+      }),
+    );
+  });
 });

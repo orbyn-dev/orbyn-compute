@@ -291,11 +291,20 @@ fn score_node(job: &JobSpec, shard: &ShardSpec, node: &RegisteredNode) -> NodeSe
         0
     };
 
-    let headroom_score = free_headroom_ratio_millis(node) * 30;
+    let headroom_score = free_headroom_ratio_millis_for_shard(shard, node) * 30;
+    let vram_capacity_bonus =
+        if shard.constraints.gpu_required || shard.constraints.min_vram_bytes > 0 {
+            let free_vram_gib = node.budget.free_vram_bytes / (1024 * 1024 * 1024);
+            i64::try_from(free_vram_gib.min(256)).unwrap_or(256) * 10
+        } else {
+            0
+        };
 
     NodeSelection {
         device_id: node.device_id.clone(),
-        score_millis: cache_bonus + tier_score - battery_penalty + headroom_score,
+        score_millis: cache_bonus + tier_score - battery_penalty
+            + headroom_score
+            + vram_capacity_bonus,
         warm_cache_hit,
     }
 }
@@ -321,7 +330,7 @@ fn has_warm_cache_hit(job: &JobSpec, shard: &ShardSpec, node: &RegisteredNode) -
     })
 }
 
-fn free_headroom_ratio_millis(node: &RegisteredNode) -> i64 {
+fn free_headroom_ratio_millis_for_shard(shard: &ShardSpec, node: &RegisteredNode) -> i64 {
     let cpu_ratio = ratio_millis(
         u64::from(node.budget.free_cpu_cores),
         u64::from(node.budget.max_cpu_cores),
@@ -331,7 +340,12 @@ fn free_headroom_ratio_millis(node: &RegisteredNode) -> i64 {
         node.budget.free_storage_bytes,
         node.budget.max_storage_bytes,
     );
-    (cpu_ratio + mem_ratio + storage_ratio) / 3
+    if shard.constraints.gpu_required || shard.constraints.min_vram_bytes > 0 {
+        let vram_ratio = ratio_millis(node.budget.free_vram_bytes, node.budget.max_vram_bytes);
+        (cpu_ratio + mem_ratio + storage_ratio + vram_ratio) / 4
+    } else {
+        (cpu_ratio + mem_ratio + storage_ratio) / 3
+    }
 }
 
 fn ratio_millis(free: u64, max: u64) -> i64 {
@@ -849,5 +863,80 @@ mod tests {
                 "bg-oldest",
             ]
         );
+    }
+
+    #[test]
+    fn select_node_vram_aware_gpu_placement_prefers_sufficient_and_higher_vram() {
+        let mut gpu_4g = ready_node("a-gpu-4g", PolitenessMode::Dedicated);
+        gpu_4g.capabilities.gpu_devices = vec!["gtx-1650".into()];
+        gpu_4g.budget.gpu_enabled = true;
+        gpu_4g.budget.max_vram_bytes = 4 * GIB;
+        gpu_4g.budget.free_vram_bytes = 4 * GIB;
+
+        let mut gpu_24g = ready_node("b-gpu-24g", PolitenessMode::Dedicated);
+        gpu_24g.capabilities.gpu_devices = vec!["rtx-4090".into()];
+        gpu_24g.budget.gpu_enabled = true;
+        gpu_24g.budget.max_vram_bytes = 24 * GIB;
+        gpu_24g.budget.free_vram_bytes = 24 * GIB;
+
+        let mut gpu_busy_24g = ready_node("c-gpu-busy-24g", PolitenessMode::Dedicated);
+        gpu_busy_24g.capabilities.gpu_devices = vec!["rtx-4090-busy".into()];
+        gpu_busy_24g.budget.gpu_enabled = true;
+        gpu_busy_24g.budget.max_vram_bytes = 24 * GIB;
+        gpu_busy_24g.budget.free_vram_bytes = 6 * GIB;
+
+        let mut gpu_disabled = ready_node("d-gpu-off", PolitenessMode::Dedicated);
+        gpu_disabled.capabilities.gpu_devices = vec!["rtx-5090".into()];
+        gpu_disabled.budget.gpu_enabled = false;
+        gpu_disabled.budget.max_vram_bytes = 32 * GIB;
+        gpu_disabled.budget.free_vram_bytes = 32 * GIB;
+
+        let mut job_8g = base_job(vec!["a-gpu-4g", "b-gpu-24g", "c-gpu-busy-24g", "d-gpu-off"]);
+        job_8g.shards[0].constraints.gpu_required = true;
+        job_8g.shards[0].constraints.min_vram_bytes = 8 * GIB;
+
+        // Hard filter rejects 4 GiB, busy 6 GiB free, and gpu_enabled=false -> selects 24 GiB node.
+        let picked_8g = select_node(
+            &job_8g,
+            &job_8g.shards[0],
+            &[
+                gpu_4g.clone(),
+                gpu_busy_24g.clone(),
+                gpu_disabled.clone(),
+                gpu_24g.clone(),
+            ],
+        )
+        .expect("24 GiB GPU satisfies 8 GiB VRAM");
+        assert_eq!(picked_8g.device_id, "b-gpu-24g");
+
+        // When 24 GiB is absent for 8 GiB requirement, admission rejects NoCapableNode cleanly.
+        assert!(matches!(
+            admit_job(&job_8g, &[gpu_4g.clone(), gpu_disabled]),
+            Err(AdmissionError::NoCapableNode { .. })
+        ));
+
+        // When both 4 GiB and 24 GiB qualify for a 2 GiB VRAM job, 24 GiB wins via higher VRAM headroom
+        // unless 4 GiB already has warm CAS cache affinity (+100 dominates).
+        let mut job_2g = base_job(vec!["a-gpu-4g", "b-gpu-24g"]);
+        job_2g.shards[0].constraints.gpu_required = true;
+        job_2g.shards[0].constraints.min_vram_bytes = 2 * GIB;
+        let picked_2g = select_node(
+            &job_2g,
+            &job_2g.shards[0],
+            &[gpu_4g.clone(), gpu_24g.clone()],
+        )
+        .expect("picked 2g");
+        assert_eq!(picked_2g.device_id, "b-gpu-24g");
+
+        let digest_hex = "a".repeat(64);
+        gpu_4g.capabilities.warm_cas_digests = vec![digest_hex.clone()];
+        job_2g.manifest_digest = Some(CasDigest {
+            blake3_hex: digest_hex,
+            size_bytes: 1024,
+        });
+        let picked_warm =
+            select_node(&job_2g, &job_2g.shards[0], &[gpu_4g, gpu_24g]).expect("warm cache wins");
+        assert_eq!(picked_warm.device_id, "a-gpu-4g");
+        assert!(picked_warm.warm_cache_hit);
     }
 }

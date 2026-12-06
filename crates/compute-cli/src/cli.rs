@@ -9,6 +9,7 @@ use compute_contracts::{
     DeviceRole, FailurePolicy, JobPriority, PolitenessMode, RetryPolicy, SandboxKind,
     ShardConstraints, ShardEdge,
 };
+use compute_core::workflows::TestFramework;
 use serde::Deserialize;
 
 #[derive(Parser, Debug)]
@@ -56,6 +57,12 @@ pub enum Commands {
     Nodes,
     /// Submit an E2E-encrypted job to run on a matching node.
     Run(RunArgs),
+    /// Auto-detect Cargo/Pytest/Vitest and run sharded encrypted tests across idle nodes.
+    Test(TestArgs),
+    /// Watch a directory for content changes and re-run an E2E-encrypted command over CAS.
+    Watch(WatchArgs),
+    /// List curated build and AI workload presets (images, commands, GPU/VRAM defaults).
+    Presets,
     /// Submit an E2E-encrypted multi-shard fan-out job (LPT work-stealing).
     Fanout(FanoutArgs),
     /// Submit an E2E-encrypted multi-stage DAG job over BLAKE3 CAS chunks.
@@ -504,6 +511,9 @@ pub struct SubmitPlacementArgs {
     pub arch: Option<String>,
     #[arg(long)]
     pub gpu: bool,
+    /// Minimum free GPU VRAM in GiB required on target node (`0..=1024`).
+    #[arg(long, value_name = "GIB", value_parser = clap::value_parser!(u32).range(0..=1024))]
+    pub vram_gib: Option<u32>,
     #[arg(long)]
     pub node: Option<String>,
     #[arg(long, value_enum, default_value = "container")]
@@ -534,6 +544,12 @@ pub struct RunArgs {
     pub arch: Option<String>,
     #[arg(long)]
     pub gpu: bool,
+    /// Minimum free GPU VRAM in GiB required on target node (`0..=1024`).
+    #[arg(long, value_name = "GIB", value_parser = clap::value_parser!(u32).range(0..=1024))]
+    pub vram_gib: Option<u32>,
+    /// Pre-configured build or AI preset ID (see `orbyn-compute presets`).
+    #[arg(long, value_name = "ID")]
+    pub preset: Option<String>,
     #[arg(long)]
     pub node: Option<String>,
     #[arg(long, value_enum, default_value = "container")]
@@ -563,7 +579,7 @@ pub struct RunArgs {
     /// Optional directory to extract verified output artifacts from an offline `--lan-peer` run.
     #[arg(long, value_name = "DIR")]
     pub lan_output: Option<PathBuf>,
-    #[arg(last = true, required = true)]
+    #[arg(last = true, required_unless_present = "preset")]
     pub command: Vec<String>,
 }
 
@@ -574,6 +590,7 @@ impl RunArgs {
             os: self.os.clone(),
             arch: self.arch.clone(),
             gpu: self.gpu,
+            vram_gib: self.vram_gib,
             node: self.node.clone(),
             sandbox: self.sandbox,
             image: self.image.clone(),
@@ -586,6 +603,79 @@ impl RunArgs {
             idempotency_key: self.idempotency_key.clone(),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum CliTestFramework {
+    Auto,
+    Cargo,
+    Pytest,
+    Vitest,
+}
+
+impl CliTestFramework {
+    /// Converts CLI flag into an optional framework override (`None` for auto-detect).
+    pub fn into_override(self) -> Option<TestFramework> {
+        match self {
+            Self::Auto => None,
+            Self::Cargo => Some(TestFramework::Cargo),
+            Self::Pytest => Some(TestFramework::Pytest),
+            Self::Vitest => Some(TestFramework::Vitest),
+        }
+    }
+}
+
+#[derive(Args, Debug)]
+pub struct TestArgs {
+    /// Workspace directory to scan and shard (defaults to current working directory).
+    #[arg(default_value = ".")]
+    pub dir: PathBuf,
+    /// Test framework override (`auto`, `cargo`, `pytest`, or `vitest`).
+    #[arg(long, value_enum, default_value = "auto")]
+    pub framework: CliTestFramework,
+    /// Maximum number of parallel shards (`1..=64`).
+    #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u16).range(1..=64))]
+    pub shards: u16,
+    /// Override container image for all test shards.
+    #[arg(long)]
+    pub image: Option<String>,
+    /// Scheduling priority (`background`, `normal`, or `urgent`).
+    #[arg(long, value_enum, default_value = "interactive")]
+    pub priority: CliJobPriority,
+    /// Print the detected framework and planned shard matrix without submitting.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Disable E2E action cache hits for this test run.
+    #[arg(long)]
+    pub no_cache: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct WatchArgs {
+    /// Directory to watch and sync via BLAKE3 CAS deduplication (defaults to `.`).
+    #[arg(default_value = ".")]
+    pub dir: PathBuf,
+    /// Override container image.
+    #[arg(long)]
+    pub image: Option<String>,
+    /// Debounce poll/settle interval in milliseconds.
+    #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(50..=60_000))]
+    pub debounce_ms: u64,
+    /// Scheduling priority (`background`, `normal`, or `urgent`).
+    #[arg(long, value_enum, default_value = "interactive")]
+    pub priority: CliJobPriority,
+    /// Require a GPU-enabled node.
+    #[arg(long)]
+    pub gpu: bool,
+    /// Minimum free GPU VRAM in GiB (`0..=1024`).
+    #[arg(long, value_name = "GIB", value_parser = clap::value_parser!(u32).range(0..=1024))]
+    pub vram_gib: Option<u32>,
+    /// Run one cycle immediately and exit with the job's exit status (for CI / deterministic tests).
+    #[arg(long)]
+    pub once: bool,
+    /// Command executed inside the encrypted container whenever files change.
+    #[arg(last = true, required = true)]
+    pub command: Vec<String>,
 }
 
 #[derive(Args, Debug)]
@@ -1294,5 +1384,88 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_unit12_test_watch_presets_and_vram_flags() {
+        let test_cmd = Cli::try_parse_from([
+            "orbyn-compute",
+            "test",
+            "./my-repo",
+            "--framework",
+            "pytest",
+            "--shards",
+            "6",
+            "--image",
+            "python:3.12-slim",
+            "--priority",
+            "normal",
+            "--dry-run",
+            "--no-cache",
+        ])
+        .expect("parse test");
+        match test_cmd.command {
+            Commands::Test(t) => {
+                assert_eq!(t.dir, PathBuf::from("./my-repo"));
+                assert_eq!(t.framework, CliTestFramework::Pytest);
+                assert_eq!(t.shards, 6);
+                assert_eq!(t.image.as_deref(), Some("python:3.12-slim"));
+                assert_eq!(t.priority, CliJobPriority::Batch);
+                assert!(t.dry_run);
+                assert!(t.no_cache);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let watch_cmd = Cli::try_parse_from([
+            "orbyn-compute",
+            "watch",
+            ".",
+            "--debounce-ms",
+            "400",
+            "--gpu",
+            "--vram-gib",
+            "8",
+            "--once",
+            "--",
+            "pytest",
+            "-q",
+        ])
+        .expect("parse watch");
+        match watch_cmd.command {
+            Commands::Watch(w) => {
+                assert_eq!(w.debounce_ms, 400);
+                assert!(w.gpu);
+                assert_eq!(w.vram_gib, Some(8));
+                assert!(w.once);
+                assert_eq!(w.command, vec!["pytest", "-q"]);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let run_preset = Cli::try_parse_from([
+            "orbyn-compute",
+            "run",
+            "--preset",
+            "pytorch-cuda",
+            "--vram-gib",
+            "16",
+        ])
+        .expect("parse run --preset without explicit cmd");
+        match run_preset.command {
+            Commands::Run(r) => {
+                assert_eq!(r.preset.as_deref(), Some("pytorch-cuda"));
+                assert_eq!(r.vram_gib, Some(16));
+                assert!(r.command.is_empty());
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        assert!(matches!(
+            Cli::try_parse_from(["orbyn-compute", "presets"])
+                .expect("parse presets")
+                .command,
+            Commands::Presets
+        ));
     }
 }

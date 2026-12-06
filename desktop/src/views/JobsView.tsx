@@ -27,6 +27,66 @@ const IMAGE_PRESETS = [
   "rust:1.86-slim",
 ] as const;
 
+interface WorkloadPresetOption {
+  id: string;
+  label: string;
+  image: string;
+  command: string;
+  requiresGpu: boolean;
+  minVramGib: number;
+}
+
+const WORKLOAD_PRESETS: readonly WorkloadPresetOption[] = [
+  {
+    id: "rust-test",
+    label: "Rust Test",
+    image: "rust:1.86-slim",
+    command: "cargo test",
+    requiresGpu: false,
+    minVramGib: 0,
+  },
+  {
+    id: "python-pytest",
+    label: "Pytest",
+    image: "python:3.12-slim",
+    command: "pytest",
+    requiresGpu: false,
+    minVramGib: 0,
+  },
+  {
+    id: "node-vitest",
+    label: "Vitest",
+    image: "node:22-alpine",
+    command: "npm test",
+    requiresGpu: false,
+    minVramGib: 0,
+  },
+  {
+    id: "whisper-transcribe",
+    label: "Whisper",
+    image: "python:3.12-slim",
+    command: "whisper audio.wav --model small --output_dir out",
+    requiresGpu: false,
+    minVramGib: 4,
+  },
+  {
+    id: "pytorch-cuda",
+    label: "PyTorch GPU",
+    image: "pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime",
+    command: 'python3 -c "import torch; print(torch.cuda.is_available(), torch.cuda.device_count())"',
+    requiresGpu: true,
+    minVramGib: 8,
+  },
+  {
+    id: "llama-cpp-batch",
+    label: "llama.cpp",
+    image: "ghcr.io/ggml-org/llama.cpp:full-cuda",
+    command: "llama-cli -m model.gguf -p Hello -n 128",
+    requiresGpu: true,
+    minVramGib: 8,
+  },
+];
+
 export function parseCommandArgs(raw: string, wrapInShell: boolean): string[] {
   const trimmed = raw.trim();
   if (!trimmed) return [];
@@ -124,12 +184,15 @@ export function JobsView({
   const [downloadError, setDownloadError] = useState<string | null>(null);
 
   const [runModalOpen, setRunModalOpen] = useState(false);
+  const [runPresetId, setRunPresetId] = useState<string | null>(null);
   const [runCommand, setRunCommand] = useState("");
   const [runWrapShell, setRunWrapShell] = useState(false);
   const [runImage, setRunImage] = useState("alpine:3.20");
   const [runSyncDir, setRunSyncDir] = useState("");
   const [runPriority, setRunPriority] = useState<JobPriority>("batch");
   const [runTargetNode, setRunTargetNode] = useState("");
+  const [runRequiresGpu, setRunRequiresGpu] = useState(false);
+  const [runMinVramGib, setRunMinVramGib] = useState("");
   const [fleetNodes, setFleetNodes] = useState<RegisteredNode[]>([]);
   const [runBusy, setRunBusy] = useState(false);
   const [runError, setRunError] = useState<string | null>(null);
@@ -395,6 +458,16 @@ export function JobsView({
     }
   };
 
+  const applyWorkloadPreset = (preset: WorkloadPresetOption) => {
+    setRunPresetId(preset.id);
+    setRunImage(preset.image);
+    setRunCommand(preset.command);
+    setRunWrapShell(false);
+    setRunRequiresGpu(preset.requiresGpu);
+    setRunMinVramGib(preset.minVramGib > 0 ? String(preset.minVramGib) : "");
+    setRunError(null);
+  };
+
   const handleRunJobSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (runBusyRef.current) return;
@@ -402,6 +475,15 @@ export function JobsView({
     if (commandArgs.length === 0) {
       setRunError("Enter a command to execute.");
       return;
+    }
+    let minVramGib: number | undefined;
+    if (runRequiresGpu && runMinVramGib.trim() !== "") {
+      const parsed = Number(runMinVramGib.trim());
+      if (!Number.isInteger(parsed) || parsed < 0 || parsed > 1024) {
+        setRunError("Min VRAM must be an integer between 0 and 1024 GiB.");
+        return;
+      }
+      minVramGib = parsed;
     }
     runBusyRef.current = true;
     const seq = ++refreshSeqRef.current;
@@ -414,13 +496,22 @@ export function JobsView({
         sync_dir: runSyncDir.trim() || undefined,
         priority: runPriority,
         target_device_id: runTargetNode || undefined,
+        ...(runRequiresGpu
+          ? {
+              requires_gpu: true,
+              ...(minVramGib !== undefined ? { min_vram_gib: minVramGib } : {}),
+            }
+          : {}),
       });
       setJobs((prev) => [created, ...prev.filter((j) => j.job_id !== created.job_id)]);
       setSelectedId(created.job_id);
       setRunModalOpen(false);
+      setRunPresetId(null);
       setRunCommand("");
       setRunSyncDir("");
       setRunTargetNode("");
+      setRunRequiresGpu(false);
+      setRunMinVramGib("");
       void bridgeApi
         .getQueueStatus()
         .then((q) => {
@@ -947,7 +1038,7 @@ export function JobsView({
               </button>
             </div>
 
-            <form className="modal-body" onSubmit={(e) => void handleRunJobSubmit(e)}>
+            <form className="modal-body" noValidate onSubmit={(e) => void handleRunJobSubmit(e)}>
               {runError && (
                 <div className="ask error" role="alert">
                   <span className="lab">
@@ -957,6 +1048,23 @@ export function JobsView({
                   <span className="msg">{runError}</span>
                 </div>
               )}
+
+              <div className="modal-field">
+                <span>Preset</span>
+                <div className="preset-pills" aria-label="Workload presets">
+                  {WORKLOAD_PRESETS.map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      className={`preset-pill${runPresetId === preset.id ? " on" : ""}`}
+                      disabled={runBusy}
+                      onClick={() => applyWorkloadPreset(preset)}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
 
               <div className="modal-field">
                 <label htmlFor="run-job-command-input">Command</label>
@@ -969,7 +1077,10 @@ export function JobsView({
                   placeholder='sh -c "echo hello && uname -a"'
                   value={runCommand}
                   disabled={runBusy}
-                  onChange={(e) => setRunCommand(e.target.value)}
+                  onChange={(e) => {
+                    setRunPresetId(null);
+                    setRunCommand(e.target.value);
+                  }}
                 />
                 <label className="modal-check">
                   <input
@@ -994,7 +1105,10 @@ export function JobsView({
                   placeholder="alpine:3.20"
                   value={runImage}
                   disabled={runBusy}
-                  onChange={(e) => setRunImage(e.target.value)}
+                  onChange={(e) => {
+                    setRunPresetId(null);
+                    setRunImage(e.target.value);
+                  }}
                 />
                 <div className="preset-pills" aria-label="Container image presets">
                   {IMAGE_PRESETS.map((preset) => (
@@ -1003,7 +1117,10 @@ export function JobsView({
                       type="button"
                       className={`preset-pill mono${runImage.trim() === preset ? " on" : ""}`}
                       disabled={runBusy}
-                      onClick={() => setRunImage(preset)}
+                      onClick={() => {
+                        setRunPresetId(null);
+                        setRunImage(preset);
+                      }}
                     >
                       {preset}
                     </button>
@@ -1056,6 +1173,37 @@ export function JobsView({
                       </option>
                     ))}
                   </select>
+                </label>
+              </div>
+
+              <div className="modal-grid modal-gpu-row">
+                <div className="modal-field">
+                  <span>Accelerator</span>
+                  <label className="modal-check modal-check-box">
+                    <input
+                      aria-label="Require GPU"
+                      type="checkbox"
+                      checked={runRequiresGpu}
+                      disabled={runBusy}
+                      onChange={(e) => setRunRequiresGpu(e.target.checked)}
+                    />
+                    <span>Require GPU</span>
+                  </label>
+                </div>
+
+                <label className="modal-field">
+                  <span>Min VRAM (GiB)</span>
+                  <input
+                    aria-label="Min VRAM (GiB)"
+                    className="field mono"
+                    type="number"
+                    min={0}
+                    max={1024}
+                    placeholder={runRequiresGpu ? "8" : "Optional"}
+                    value={runMinVramGib}
+                    disabled={!runRequiresGpu || runBusy}
+                    onChange={(e) => setRunMinVramGib(e.target.value)}
+                  />
                 </label>
               </div>
 

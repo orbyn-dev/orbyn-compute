@@ -3077,8 +3077,8 @@ async fn unit11_opt_in_e2e_encrypted_shell_relay() {
     let node_pub = node_kp.public_b64();
     let node_signature_b64 = sign_shell_ready(
         &a1_node_keys,
-        &session_id,
         "acct-1",
+        &session_id,
         "cli-laptop",
         "node-shell",
         &client_pub_from_hub,
@@ -3123,8 +3123,8 @@ async fn unit11_opt_in_e2e_encrypted_shell_relay() {
                 assert_eq!(sandbox, SandboxKind::Container);
                 verify_shell_ready(
                     &a1_node_keys.public().signing,
-                    &sid,
                     "acct-1",
+                    &sid,
                     "cli-laptop",
                     "node-shell",
                     &client_pub,
@@ -3136,8 +3136,8 @@ async fn unit11_opt_in_e2e_encrypted_shell_relay() {
                 assert!(
                     verify_shell_ready(
                         &acct1_caller.public().signing,
-                        &sid,
                         "acct-1",
+                        &sid,
                         "cli-laptop",
                         "node-shell",
                         &client_pub,

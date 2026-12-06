@@ -62,6 +62,8 @@ export interface RunJobRequest {
   priority: JobPriority;
   target_device_id?: string;
   timeout_secs?: number;
+  requires_gpu?: boolean;
+  min_vram_gib?: number;
 }
 
 export interface JobArtifactEntry {

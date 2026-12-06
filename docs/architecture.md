@@ -136,43 +136,59 @@ Each machine chooses its role **locally during install** (stored in local config
 **Compute Hub Postgres schema (separate database from `orbyn-engine`):**
 
 - `nodes (device_id PK, account_id, name, platform, role, status, capabilities_json, active_budget_json, last_heartbeat_at, session_checked_at)`
-- `jobs (id PK, account_id, submitter_device_id, kind, priority, state, manifest_digest, idempotency_key, created_at, completed_at)` — `kind IN ('single', 'fanout', 'dag')`; unique index on `(account_id, idempotency_key) WHERE idempotency_key IS NOT NULL`.
-- `shards (id PK, job_id FK, shard_index, state, constraints_json, deps_remaining_count, estimated_ms, attempt, max_attempts, lease_id, assigned_device_id, output_digest, exit_code)`
+- `jobs (id PK, account_id, submitter_device_id, kind, priority, retry_policy, failure_policy, queue_timeout_secs, state, manifest_digest, wrapped_key_recipients, idempotency_key, created_at, completed_at)` — `kind IN ('single', 'fanout', 'dag')`; `retry_policy IN ('idempotent', 'at_most_once')` (default `'idempotent'`); `failure_policy IN ('fail_fast', 'continue_on_error')` (default `'fail_fast'`); unique index on `(account_id, idempotency_key) WHERE idempotency_key IS NOT NULL`.
+- `shards (id PK, job_id FK, shard_index, state, constraints_json, deps_remaining_count, estimated_ms, attempt, max_attempts, lease_id, assigned_device_id, output_digest, exit_code)` — `state IN ('waiting_for_node', 'queued', 'leased', 'staging', 'running', 'uploading', 'completed', 'failed', 'skipped', 'unknown_outcome', 'cancelled', 'timed_out')`.
 - `shard_edges (job_id, parent_shard_id, child_shard_id, PK(job_id, parent_shard_id, child_shard_id))`
 - `leases (lease_id PK, shard_id FK, device_id FK, expires_at, released_at)` — monotonic UUIDv7/sequence fencing token checked on every progress/log/completion write.
 - `cas_objects (account_id, blake3_hash, size_bytes, expires_at, disk_path, PK(account_id, blake3_hash))`
 - `shard_duration_stats (account_id, shard_key_hash, ema_duration_ms, updated_at)` — feeds LPT ordering without storing plaintext names.
 
+**Submission admission & offline-node routing:**
+
+- Before queueing, Hub checks registered `node`/`both` devices for the account against the job's hard constraints (`os`, `arch`, `gpu`, `min_ram`, `sandbox`, or pinned `--node`). If **zero registered nodes can ever match**, Hub rejects immediately with `400 no_capable_node`.
+- If capable nodes exist (or a pinned `--node` is named) but **all matching nodes are currently `Offline`, `Paused`, or in `disk_pressure`**:
+  - When `queue_timeout_secs == 0` (`--no-wait`), Hub fails fast with `503 matching_nodes_offline` listing the matching node names and states.
+  - Otherwise shards enter `waiting_for_node` up to `queue_timeout_secs` (default **60s** for interactive MCP/CLI; configurable `--wait` for batch), transitioning to `queued` as soon as a matching node returns `Ready`, or failing with `503 matching_nodes_offline` if the wait expires.
+
 **Scheduling algorithm (`compute-core::scheduler`):**
 
 1. **Dequeuing:** Hub claims ready shards (`state = 'queued' AND deps_remaining_count = 0`) in strict priority order (`interactive` > `batch` > `background`), ordered by **`estimated_ms DESC` (Longest Processing Time first)** using `FOR UPDATE SKIP LOCKED`.
-2. **Filter (hard constraints):** Node must be `Ready`, `role IN ('node', 'both')`, `sharing_enabled = true`, not `disk_pressure`, matching OS/arch/runtime/GPU/VRAM/sandbox/free-RAM/free-CPU/free-storage.
+2. **Filter (hard constraints):** Node must be `Ready`, `role IN ('node', 'both')`, `sharing_enabled = true`, not `disk_pressure`, **`device_id IN job.wrapped_key_recipients`** (so a node paired *after* job submission is never handed a shard it cannot decrypt), and matching OS/arch/runtime/GPU/VRAM/sandbox/free-RAM/free-CPU/free-storage.
 3. **Score (soft ranking):**
    - `+100` warm cache affinity (node already holds input root or dependency digests in its local CAS report),
    - `+40` node tier (`dedicated` > `idle-only` currently idle > `shared`, avoiding battery laptops unless pinned),
    - `+30 * free_headroom_ratio` (spreads parallel shards across owned nodes rather than crowding one box),
    - deterministic tie-break on `device_id`.
-4. **Dynamic work-stealing:** Shards are never pre-assigned to nodes in a fan-out. Every idle capable node pulls the next longest eligible shard when a slot frees, eliminating tail-latency stragglers across fast servers and slower PCs.
+4. **Dynamic work-stealing & multi-shard failure policy:** Shards are never pre-assigned to nodes in a fan-out. Every idle capable node pulls the next longest eligible shard when a slot frees, eliminating tail-latency stragglers across fast servers and slower PCs. When a shard finishes in `Failed` or `UnknownOutcome`:
+   - `failure_policy = 'fail_fast'` (default for builds): Hub immediately cancels sibling `queued`/`leased`/`running` shards and marks downstream DAG shards `Skipped`.
+   - `failure_policy = 'continue_on_error'` (test matrices/evals): independent shards keep running, and only direct/transitive downstream DAG dependents are marked `Skipped`.
 
 ### Statecharts
 
 ```mermaid
 stateDiagram-v2
-  [*] --> Queued: "Submitted (deps=0) or DAG deps cleared"
+  [*] --> WaitingForNode: "Matching nodes all offline or paused (queue_timeout > 0)"
+  [*] --> Queued: "Matching node Ready (deps=0) or DAG deps cleared"
+  WaitingForNode --> Queued: "Matching node becomes Ready"
+  WaitingForNode --> Failed: "queue_timeout_secs expired (503 matching_nodes_offline)"
+  WaitingForNode --> Cancelled: "User or MCP tasks/cancel"
+
   Queued --> Leased: "Scheduler grants lease_id (TTL 30s)"
   Leased --> Staging: "Node pulls missing E2E chunks"
   Staging --> Running: "Sandbox spawned; lease heartbeats renew"
   Running --> Uploading: "Process exits; sealing output chunks"
   Uploading --> Completed: "Commit matches active lease_id"
 
-  Leased --> Queued: "Lease expired (30s) or node disconnected, attempts < max"
-  Staging --> Queued: "Lease expired or node paused/preempted, attempts < max"
-  Running --> Queued: "Node slept/preempted (idle-only) and retryable"
+  Leased --> Queued: "Lease expired (30s) or node lost, attempts < max"
+  Staging --> Queued: "Lease expired or paused/preempted, attempts < max"
+  Running --> Queued: "idempotent job: node lost/preempted, attempts < max"
+  Running --> UnknownOutcome: "at_most_once job: node lost or lease expired (no auto-retry)"
 
   Leased --> Failed: "Attempts exhausted"
   Staging --> Failed: "Attempts exhausted or bad digest"
-  Running --> Failed: "Non-zero exit (non-retryable) or attempts exhausted"
+  Running --> Failed: "Workload failure (OOM 137, non-zero exit, scratch breach) or attempts exhausted"
   Running --> TimedOut: "Job deadline exceeded"
+  Queued --> Skipped: "Upstream DAG dependency failed or fail_fast triggered"
 
   Queued --> Cancelled: "User or MCP tasks/cancel"
   Leased --> Cancelled: "Cancel signal pushed to node"
@@ -190,13 +206,13 @@ stateDiagram-v2
   Draining --> Paused: "Active leases finish or preempted"
   Paused --> Ready: "Sharing resumed / idle threshold met"
   Ready --> Offline: "WS closed or 90s idle timeout"
-  Ready --> Revoked: "Engine check_session fails or device removed"
-  Paused --> Revoked: "Engine check_session fails or device removed"
+  Ready --> Revoked: "Engine check_session returns 401/removed"
+  Paused --> Revoked: "Engine check_session returns 401/removed"
 ```
 
 ### End-to-end encryption & chunked CAS
 
-- **Key wrapping:** For each job, the submitter generates a random 256-bit `job_key`, wraps it with one-time X25519 + HKDF-SHA256 (`orbyn-crypto`) to every trusted target node's X25519 agreement key (plus the submitter's own key), and signs the job header with its Ed25519 key.
+- **Key wrapping:** For each job, the submitter reads `GET /v1/devices` and generates a random 256-bit `job_key`, wraps it with one-time X25519 + HKDF-SHA256 (`orbyn-crypto`) to **every currently trusted `node`/`both` device on the account (including currently offline ones)** plus the submitter's own key, records `wrapped_key_recipients`, and signs the job header with its Ed25519 key. Offline servers can therefore execute already-queued shards as soon as they reconnect, while Hub prevents scheduling onto any newer device paired after submission.
 - **Chunking & sealing:** Workspace trees are hashed with BLAKE3 into a sorted Merkle manifest. File blobs are split into **<= 8 MiB** chunks (well inside Cloudflare Tunnel's 100 MiB request ceiling), compressed (zstd), and sealed with `XChaCha20-Poly1305` using context `orbyn/compute/chunk/v1` bound to `(account_id, job_id_or_scope, blake3_hash)`. Manifests (`orbyn/compute/manifest/v1`) and log frames (`orbyn/compute/log/v1` with `(job_id, shard_id, lease_id, seq)`) use the same construction.
 - **Hub blindness:** `compute-hub` stores ciphertext bytes indexed by `(account_id, blake3_hash)` and forwards sealed log frames; it never holds `job_key` or unwraps payloads.
 
@@ -282,10 +298,16 @@ stateDiagram-v2
 
 | Failure scenario | Detection | Recovery behavior |
 | --- | --- | --- |
-| **Worker sleeps, reboots, or loses Wi-Fi mid-job** | Missed 10s heartbeat; 30s lease TTL expires | Hub marks lease lost and re-queues retryable shards (`attempt < max_attempts`); stale wake-up commits with old `lease_id` are rejected (`409 lease_superseded`). |
-| **Device revoked in `orbyn-engine`** | Hub calls `orbyn-engine` `POST /internal/v1/sessions/check` every 30s on active WS connections and on every HTTP call | Hub immediately closes WS (`1008`), marks node `Revoked`, cancels its active leases, and re-queues retryable shards. |
-| **Cloudflare Tunnel idle drop or transient blip** | 30s WS ping / 90s idle close | Node reconnects with jittered exponential backoff (`1s`..`60s`), reconciles any active lease by `lease_id`, or discards orphaned local work if lease already moved. |
-| **Hub container restarts** | Process restart | Postgres retains `jobs`, `shards`, `leases`, and `cas_objects`; on boot Hub resumes lease-expiry sweeper immediately with zero lost queue state. |
+| **Worker sleeps, reboots, or disconnects mid-job** | Missed 10s heartbeat; 30s lease TTL expires | If `retry_policy = 'idempotent'`, Hub marks lease lost and re-queues shards (`attempt < max_attempts`). If `retry_policy = 'at_most_once'`, Hub transitions the shard to `UnknownOutcome` and never auto-retries a potentially side-effecting run. |
+| **Network partition / zombie worker (split-brain)** | Renewal missed on worker or stale `lease_id` on Hub | **Dual fencing:** Hub rejects late commits with `409 lease_superseded`, and the worker **self-fences** by killing its local container/process at `lease_expires_at - 5s` whenever lease renewal has not been ACKed. |
+| **Poison-pill workload (OOM `exit 137`, crash, scratch breach)** | Container OOM-killed (`137`), non-zero exit, or `max_job_scratch_bytes` exceeded | Classified as workload failure, not host loss: shard moves directly to `Failed` without bouncing across healthy servers (unless caller opted into `retry_on_exit_codes`). |
+| **Pinned node down or all matching nodes offline** | Admission / scheduler capability check | If no registered node can ever match -> `400 no_capable_node`. If matching nodes exist but all are `Offline`/`Paused`/`disk_pressure` -> `WaitingForNode` up to `queue_timeout_secs` (default 60s; `--no-wait` fails immediately), then `503 matching_nodes_offline` naming the down/paused nodes. |
+| **Partial failure in multi-shard `fanout` or `dag`** | Any shard reaches `Failed` or `UnknownOutcome` | `fail_fast` (default) immediately cancels sibling shards and marks downstream DAG shards `Skipped`; `continue_on_error` lets independent shards finish and skips only transitive DAG dependents. |
+| **Device revoked in `orbyn-engine`** | Hub calls `orbyn-engine` `POST /internal/v1/sessions/check` every 30s on active WS connections and on every HTTP call | Explicit `401` / removed device immediately closes WS (`1008`), marks node `Revoked`, cancels its active leases, and re-queues `idempotent` shards. |
+| **`orbyn-engine` brief outage or rolling deploy while Hub is up** | Internal `/internal/v1/sessions/check` returns `5xx` or connection timeout | Hub keeps already-authenticated WS connections alive under a **120s transient grace window** (while blocking new handshakes/logins), then drops them if `orbyn-engine` remains unreachable past 120s. |
+| **Hub container restarts / deploys** | Hub boot with active Postgres leases | Hub applies a **45s startup lease grace window** before sweeping pre-existing leases; reconnecting nodes send active `(shard_id, lease_id)` pairs on handshake and re-attach seamlessly. |
+| **Cloudflare Tunnel idle drop or transient blip** | 30s WS ping / 90s idle close | Node reconnects with jittered exponential backoff (`1s`..`60s`), reconciles active `(shard_id, lease_id)`, or discards orphaned local work if already superseded/self-fenced. Running multiple `cloudflared` connectors avoids tunnel-container downtime. |
+| **Prolonged `compute.orbyn.dev` or WAN internet outage** | Sustained Hub unreachability past lease TTL | Workers self-fence expired leases and back off reconnects. In **Unit 6**, laptops can fall back to **offline LAN direct offload** using locally pinned Ed25519/X25519 keys from `orbyn-device-client` with zero internet. |
 | **Node disk nears capacity** | Pre-lease `statvfs`/`GetDiskFreeSpaceExW` check < `min_free_disk_bytes` or cache > `max_storage_bytes` | LRU GC runs first; if still under guard, node refuses leases with `disk_pressure` until space clears. |
 | **Duplicate MCP/CLI submission after network error** | Unique index `(account_id, idempotency_key)` | Hub returns the existing `job_id` and state instead of spawning duplicate work. |
 | **Chunk upload interrupted mid-transfer** | Client retries missing BLAKE3 hashes | `POST /v1/cas/missing` returns only unstored hashes; already-uploaded <= 8 MiB chunks are skipped. |
@@ -295,10 +317,11 @@ stateDiagram-v2
 ## 7. Cost and limits
 
 - **Hosting cost:** \$0 external SaaS fees; runs on existing `orbyn.dev` Docker Compose host + Cloudflare Tunnel.
-- **Transport & Cloudflare limits:**
+- **Transport, leases & outage windows:**
   - Maximum CAS chunk upload size: **8 MiB** ciphertext per HTTP request (safely under Cloudflare's 100 MiB body limit).
   - Control JSON payload cap: **256 KiB** per request; WS frame cap: **64 KiB**.
   - WS keep-alive: **30s** ping, **90s** idle drop.
+  - Lease & fencing timers: **30s** lease TTL, **10s** worker heartbeat, **5s** worker self-fence margin (`lease_expires_at - 5s`), **45s** Hub startup lease grace, **120s** `orbyn-engine` transient-outage grace, **60s** default interactive `queue_timeout_secs`.
   - Hub WebSocket cap (independent of `orbyn-engine`'s 16-socket cap): **128** concurrent connections per account.
 - **Storage & retention caps:**
   - Hub ephemeral CAS: configurable `COMPUTE_CAS_MAX_BYTES` (default 50 GiB) + **7-day** TTL on unreferenced chunks, pruned by Hub background sweeper.
@@ -343,12 +366,12 @@ stateDiagram-v2
 | Unit | Outcome | Files / Crates in Order | Failing Test First | Risks & Rollback | Acceptance / Stopping Condition |
 | --- | --- | --- | --- | --- | --- |
 | **0. Engine Prep** | `orbyn-engine` supports `DeviceApp::Compute` and private read-only session verification | `orbyn-engine`: `migrations/0020_device_app_compute.sql`, `orbyn-contracts/src/auth.rs`, `orbyn-core/src/accounts/device_app.rs`, `orbyn-server/src/accounts/support.rs`, internal `sessions/check` route, `bindings/DeviceApp.ts` | Register & login integration test with `DeviceApp::Compute` + test asserting internal `check` does not extend `expires_at` | Migration additive; rollback via `ORBYN_INTERNAL_ADDR` unset + migration revert if needed before prod | `cargo fmt`, `clippy -D warnings`, `cargo test --workspace`, and Postgres tests green in `orbyn-engine` |
-| **1. Contract & Pure Core** | Pure domain crates + statecharts + crypto framing | `Cargo.toml`, `crates/compute-contracts`, `crates/compute-core`, `crates/compute-crypto` | Domain tests: `clamp_budget` refuses remote ceiling raise; scheduler picks highest score; stale `lease_id` rejected; E2E BLAKE3 chunk seal/open round-trip | None (pure libraries); rollback by dropping branch | All unit/property tests and `ts-rs` binding check pass |
-| **2. CLI-First Vertical Slice (MVP)** | Self-hosted Hub + cross-OS Node/Client CLI + OS services + checksummed installers running single E2E encrypted container jobs | `crates/compute-hub` (+ SQLx migrations), `crates/compute-node` (IPC, policy, OS CPU/RAM/disk/LRU, container & process runners, service install), `crates/compute-cli`, `scripts/install.sh`, `scripts/install.ps1`, `compose.staging.yaml` | Black-box integration test: client uploads sealed tree, node with `role=node` leases & runs job, client verifies output; plus `role=client` refuses lease offer | Windows Job Object / macOS RSS nuances; isolated per-OS CI matrix. Rollback: stop `compute-hub` container | Linux/Windows/macOS CI green; 2-machine smoke test over `compute-staging.orbyn.dev` |
+| **1. Contract & Pure Core** | Pure domain crates + statecharts + crypto framing | `Cargo.toml`, `crates/compute-contracts`, `crates/compute-core`, `crates/compute-crypto` | Domain tests: `clamp_budget` refuses remote ceiling raise; scheduler checks `wrapped_key_recipients` & scores nodes; `at_most_once` moves to `UnknownOutcome`; OOM `137` does not retry; stale `lease_id` rejected; E2E BLAKE3 chunk seal/open round-trip | None (pure libraries); rollback by dropping branch | All unit/property tests and `ts-rs` binding check pass |
+| **2. CLI-First Vertical Slice (MVP)** | Self-hosted Hub + cross-OS Node/Client CLI + OS services + checksummed installers running single E2E encrypted container jobs | `crates/compute-hub` (+ SQLx migrations), `crates/compute-node` (IPC, policy, self-fencing, OS CPU/RAM/disk/LRU, container & process runners, service install), `crates/compute-cli`, `scripts/install.sh`, `scripts/install.ps1`, `compose.staging.yaml` | Black-box integration tests: sealed job succeeds on `role=node`; `role=client` refuses lease; worker self-fences at `lease_expires_at - 5s`; Hub 45s startup grace re-attaches live lease; `orbyn-engine` `5xx` 120s grace vs `401` immediate revoke; `400 no_capable_node` & `503 matching_nodes_offline` | Windows Job Object / macOS RSS nuances; isolated per-OS CI matrix. Rollback: stop `compute-hub` container | Linux/Windows/macOS CI green; 2-machine smoke test over `compute-staging.orbyn.dev` |
 | **3. Local MCP Server** | AI agents offload & cancel remote compute via MCP Tasks + bounded logs | `crates/compute-mcp`, wire into `crates/compute-cli` (`mcp` subcommand) | MCP protocol test: `compute_run` returns `CreateTaskResult`, emits `notifications/progress`, caps `compute_logs` <= 64 KiB, `tasks/cancel` stops active job | MCP host client differences; mitigate via both Tasks extension and explicit handle tools | Conformance suite green + live agent session offloads and cancels a job |
-| **4. Multi-Node Splitting (Fan-Out & DAGs)** | Dynamic LPT work-stealing fan-out, DAG dependency graph, warm cache affinity, Action Cache | `compute-core` (DAG + LPT), `compute-hub` (shard edges, stats, ready-queue), `compute-node`, `compute-mcp` (`compute_fanout`, `compute_dag`) | Multi-worker test: fast + slow node pull shards dynamically; mid-shard killed node requeues without duplicate commit | Cache bloat on nodes; mitigated by Unit 2 LRU GC + `min_free_disk_bytes` | Multi-worker + kill-mid-shard integration suite green |
+| **4. Multi-Node Splitting (Fan-Out & DAGs)** | Dynamic LPT work-stealing fan-out, DAG dependency graph, warm cache affinity, Action Cache | `compute-core` (DAG + LPT), `compute-hub` (shard edges, stats, ready-queue), `compute-node`, `compute-mcp` (`compute_fanout`, `compute_dag`) | Multi-worker tests: fast + slow node pull shards dynamically; mid-shard killed node requeues without duplicate commit; `fail_fast` cancels siblings & marks dependents `Skipped` vs `continue_on_error` | Cache bloat on nodes; mitigated by Unit 2 LRU GC + `min_free_disk_bytes` | Multi-worker + kill-mid-shard integration suite green |
 | **5. Desktop & Tray App (Tauri)** | Cross-OS desktop/tray UI over local daemon IPC | `desktop/src-tauri`, `desktop/` TypeScript UI consuming `compute-contracts` TS bindings | IPC integration test verifying UI policy edit cannot bypass local hard ceiling; tray `share on/off` toggles worker | UI parity drift; prevent by keeping zero domain logic in TS/Tauri | App builds on macOS, Windows, Linux and manages live daemon via IPC |
-| **6. Politeness, LAN Shortcut & Scoped Grants** | `idle-only` OS preemption, optional LAN direct chunk transfer, scoped compute-only worker credentials (no full account zone keys) | `compute-node` (idle probes + LAN TLS), `compute-hub` (LAN peer hints + scoped worker verification), `orbyn-engine` / `compute-crypto` | Idle-return triggers graceful drain & requeue; scoped compute credential denied access to `orbyn-engine` `/v1/zones`; LAN transfer falls back to Hub on WAN | Scoped grant design depends on `orbyn-engine` roadmap; keep isolated until verified | All cross-OS preemption, fallback, and isolation tests green |
+| **6. Politeness, LAN Shortcut & Scoped Grants** | `idle-only` OS preemption, optional LAN direct chunk transfer & offline LAN fallback, scoped compute-only worker credentials | `compute-node` (idle probes + LAN TLS), `compute-hub` (LAN peer hints + scoped worker verification), `orbyn-engine` / `compute-crypto` | Idle-return triggers graceful drain & requeue; scoped compute credential denied access to `orbyn-engine` `/v1/zones`; LAN transfer & offline LAN fallback work with `compute.orbyn.dev` unreachable | Scoped grant design depends on `orbyn-engine` roadmap; keep isolated until verified | All cross-OS preemption, offline LAN fallback, and isolation tests green |
 
 ## 11. Open questions
 

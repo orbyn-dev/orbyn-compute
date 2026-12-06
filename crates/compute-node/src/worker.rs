@@ -1239,6 +1239,9 @@ impl WorkerRuntime {
                     return Ok(());
                 }
                 if is_within_quiet_hours(&snap.quiet_hours, chrono::Local::now().hour() as u8) {
+                    if let Ok(hb) = self.build_heartbeat_message().await {
+                        self.outgoing.push(hb);
+                    }
                     self.trigger_heartbeat();
                     self.outgoing.push(NodeClientMessage::ShardFailed {
                         job_id: lease.job_id,
@@ -5098,9 +5101,17 @@ mod tests {
         .await
         .expect("handle lease assign");
 
-        let popped = rt.outgoing.pop_front();
+        let first = rt.outgoing.pop_front();
         assert!(matches!(
-            popped,
+            first,
+            Some(NodeClientMessage::Heartbeat {
+                ref capabilities,
+                ..
+            }) if capabilities.in_quiet_hours
+        ));
+        let second = rt.outgoing.pop_front();
+        assert!(matches!(
+            second,
             Some(NodeClientMessage::ShardFailed {
                 failure_kind: ShardFailureKind::NodePaused,
                 ..

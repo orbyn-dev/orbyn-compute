@@ -36,6 +36,47 @@ const JSON_BODY_LIMIT: usize = 256 * 1024; // 256 KiB
 const PAIRING_REDEEM_WINDOW: Duration = Duration::from_secs(60);
 const PAIRING_REDEEM_MAX_ATTEMPTS: usize = 10;
 const PAIRING_RATE_LIMIT_MAX_KEYS: usize = 4096;
+const WAKE_COOLDOWN: Duration = Duration::from_secs(5);
+const WAKE_COOLDOWN_MAX_KEYS: usize = 4096;
+
+/// Per-`(account_id, device_id)` cooldown limiter preventing Wake-on-LAN UDP broadcast storms.
+#[derive(Debug, Default)]
+pub struct WakeCooldownLimiter {
+    last_woken: HashMap<(String, String), Instant>,
+}
+
+impl WakeCooldownLimiter {
+    /// Checks and records a wake request for `(account_id, device_id)`. Returns `Ok(())` if
+    /// allowed, or `Err(retry_after_secs)` while inside the [`WAKE_COOLDOWN`] window.
+    pub fn check_and_record(
+        &mut self,
+        account_id: &str,
+        device_id: &str,
+        now: Instant,
+    ) -> Result<(), u64> {
+        if let Some(cutoff) = now.checked_sub(WAKE_COOLDOWN) {
+            self.last_woken.retain(|_, ts| *ts > cutoff);
+        }
+
+        let key = (account_id.to_owned(), device_id.to_owned());
+        if let Some(&prev) = self.last_woken.get(&key) {
+            let elapsed = now.saturating_duration_since(prev);
+            if elapsed < WAKE_COOLDOWN {
+                let remaining = WAKE_COOLDOWN.saturating_sub(elapsed);
+                let retry_after =
+                    (remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0)).max(1);
+                return Err(retry_after);
+            }
+        }
+
+        if !self.last_woken.contains_key(&key) && self.last_woken.len() >= WAKE_COOLDOWN_MAX_KEYS {
+            return Err(WAKE_COOLDOWN.as_secs().max(1));
+        }
+
+        self.last_woken.insert(key, now);
+        Ok(())
+    }
+}
 
 /// Per-client-IP sliding-window rate limiter protecting `POST /v1/pairing/redeem`.
 #[derive(Debug, Default)]
@@ -447,6 +488,17 @@ async fn wake_node(
         })?;
     let mac_address =
         normalize_mac_address(raw_mac).map_err(|err| HubError::BadRequest(err.to_string()))?;
+    {
+        let mut limiter = state
+            .wake_cooldown_limiter
+            .lock()
+            .map_err(|_| HubError::Internal("wake cooldown limiter poisoned".into()))?;
+        if let Err(retry_after_secs) =
+            limiter.check_and_record(&session.account_id, &device_id, Instant::now())
+        {
+            return Err(HubError::WakeCooldown { retry_after_secs });
+        }
+    }
     let relayed_via_nodes = state.live_nodes.relay_to_account_peers(
         &session.account_id,
         &device_id,
@@ -669,6 +721,34 @@ mod tests {
         assert_eq!(
             extract_pairing_client_ip(&headers, &ext, Some("x-forwarded-for")),
             "10.0.0.5"
+        );
+    }
+
+    #[test]
+    fn wake_cooldown_limiter_enforces_per_account_device_5s_window() {
+        let mut limiter = WakeCooldownLimiter::default();
+        let t0 = Instant::now();
+        assert!(limiter.check_and_record("acct-1", "node-1", t0).is_ok());
+        assert_eq!(
+            limiter.check_and_record("acct-1", "node-1", t0 + Duration::from_secs(2)),
+            Err(3)
+        );
+        // Distinct target node or account is unaffected.
+        assert!(
+            limiter
+                .check_and_record("acct-1", "node-2", t0 + Duration::from_secs(2))
+                .is_ok()
+        );
+        assert!(
+            limiter
+                .check_and_record("acct-2", "node-1", t0 + Duration::from_secs(2))
+                .is_ok()
+        );
+        // Once cooldown elapses, waking is allowed again.
+        assert!(
+            limiter
+                .check_and_record("acct-1", "node-1", t0 + Duration::from_secs(5))
+                .is_ok()
         );
     }
 }

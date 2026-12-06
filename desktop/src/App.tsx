@@ -161,7 +161,17 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
   const pushToast = useCallback(
     (title: string, body: string, tone: "ok" | "warn") => {
       const id = ++toastSeqRef.current;
-      setToasts((prev) => [{ id, title, body, tone }, ...prev].slice(0, 4));
+      setToasts((prev) => {
+        const next = [{ id, title, body, tone }, ...prev];
+        for (const evicted of next.slice(4)) {
+          const oldTimer = toastTimersRef.current.get(evicted.id);
+          if (oldTimer !== undefined) {
+            window.clearTimeout(oldTimer);
+            toastTimersRef.current.delete(evicted.id);
+          }
+        }
+        return next.slice(0, 4);
+      });
       const timer = window.setTimeout(() => {
         toastTimersRef.current.delete(id);
         setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -411,8 +421,17 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
               ) {
                 if (job.state === "completed") {
                   pushToast("Job completed", `Job ${job.job_id} finished cleanly.`, "ok");
-                } else if (job.state === "failed" || job.state === "cancelled") {
-                  pushToast(`Job ${job.state}`, `Job ${job.job_id} ended (${job.state}).`, "warn");
+                } else if (
+                  job.state === "failed" ||
+                  job.state === "cancelled" ||
+                  job.state === "timed_out"
+                ) {
+                  const stateLabel = job.state === "timed_out" ? "timed out" : job.state;
+                  pushToast(
+                    `Job ${stateLabel}`,
+                    `Job ${job.job_id} ended (${job.state}).`,
+                    "warn",
+                  );
                 }
               }
             }
@@ -440,12 +459,20 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
       }
     };
 
+    void checkTransitions();
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void checkTransitions();
+      }
+    };
     const timer = window.setInterval(() => {
       void checkTransitions();
     }, 5000);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, [bridgeApi, loggedIn, notificationsEnabled, pushToast]);
 
@@ -612,7 +639,8 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
       daemon.running &&
       daemon.sharing_enabled &&
       daemon.status === "ready" &&
-      !daemon.cache.disk_pressure,
+      !daemon.cache.disk_pressure &&
+      !daemon.capabilities.in_quiet_hours,
   );
   const machineDotClass = !daemon
     ? "amber"
@@ -624,9 +652,11 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
   const machineDotLabel =
     daemon?.status === "revoked"
       ? "Node revoked"
-      : machineReady
-        ? "Node ready"
-        : "Node paused or offline";
+      : daemon?.capabilities.in_quiet_hours
+        ? "Node in quiet hours"
+        : machineReady
+          ? "Node ready"
+          : "Node paused or offline";
 
   return (
     <div

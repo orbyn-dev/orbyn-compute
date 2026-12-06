@@ -2879,6 +2879,21 @@ async fn unit10_wake_on_lan_relay_and_account_isolation() {
         "acct-2 peer must not receive acct-1 wake"
     );
 
+    // 4. Immediate repeat wake hits per-account/node 5s cooldown (429 + Retry-After).
+    let throttled = client
+        .post(format!("{}/v1/nodes/target-node/wake", hub.base_url))
+        .bearer_auth("tok-a1-caller")
+        .send()
+        .await
+        .expect("throttled wake");
+    assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(
+        throttled
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .is_some()
+    );
+
     let _ = ws_a1_peer.close(None).await;
     let _ = ws_a2_peer.close(None).await;
 }

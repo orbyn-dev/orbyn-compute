@@ -37,6 +37,7 @@ export function FleetView({
   const [notice, setNotice] = useState<string | null>(null);
   const requestSeqRef = useRef(0);
   const inFlightCountRef = useRef(0);
+  const actionBusyRef = useRef(false);
 
   const loggedIn = Boolean(daemon?.auth.logged_in);
 
@@ -96,6 +97,8 @@ export function FleetView({
   }, [loggedIn, refresh]);
 
   const handleControl = async (deviceId: string, action: NodeControlAction) => {
+    if (actionBusyRef.current) return;
+    actionBusyRef.current = true;
     setActionBusyId(deviceId);
     setError(null);
     setNotice(null);
@@ -106,11 +109,14 @@ export function FleetView({
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      actionBusyRef.current = false;
       setActionBusyId(null);
     }
   };
 
   const handleWake = async (deviceId: string) => {
+    if (actionBusyRef.current) return;
+    actionBusyRef.current = true;
     setActionBusyId(deviceId);
     setError(null);
     setNotice(null);
@@ -123,6 +129,7 @@ export function FleetView({
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      actionBusyRef.current = false;
       setActionBusyId(null);
     }
   };
@@ -138,7 +145,8 @@ export function FleetView({
   };
 
   const handleSaveBudget = async (deviceId: string) => {
-    if (!budgetDraft) return;
+    if (!budgetDraft || actionBusyRef.current) return;
+    actionBusyRef.current = true;
     setActionBusyId(deviceId);
     setError(null);
     setNotice(null);
@@ -151,6 +159,7 @@ export function FleetView({
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      actionBusyRef.current = false;
       setActionBusyId(null);
     }
   };
@@ -285,7 +294,7 @@ export function FleetView({
                   <tbody>
                     {nodes.map((node) => {
                       const canControl = node.role !== "client" && node.status !== "revoked";
-                      const busy = actionBusyId === node.device_id;
+                      const busy = actionBusyId !== null;
                       const tone = nodeStatusTone(node.status);
                       const isEditing = editingId === node.device_id && budgetDraft !== null;
                       const displayName = node.name.trim()

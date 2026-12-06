@@ -32,8 +32,8 @@ use compute_node::platform::{
     probe_capabilities, telemetry_history_snapshot,
 };
 use compute_node::policy::{
-    PolicyManager, default_policy, effective_node_name, load_policy, normalize_mac_address,
-    quiet_hours_active_now, validate_node_name, validate_quiet_hours,
+    default_policy, effective_node_name, load_policy, normalize_mac_address,
+    quiet_hours_active_now, save_policy, validate_node_name, validate_quiet_hours,
 };
 use compute_node::service::{
     ServiceStatusView, install_service, resolve_daemon_executable, service_status_report,
@@ -572,6 +572,28 @@ async fn control_local_node(
     Ok(policy)
 }
 
+async fn update_offline_policy_with_dirs<F>(
+    config_dir: PathBuf,
+    fallback_data_dir: PathBuf,
+    mutate: F,
+) -> Result<NodePolicyFile, String>
+where
+    F: FnOnce(&mut NodePolicyFile) -> Result<(), String> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let policy_file = policy_path(&config_dir);
+        let mut policy = if policy_file.exists() {
+            load_policy(&policy_file).map_err(|e| e.to_string())?
+        } else {
+            default_policy(fallback_data_dir.to_string_lossy().into_owned())
+        };
+        mutate(&mut policy)?;
+        save_policy(&policy_file, &policy).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 async fn apply_quiet_hours_with_dirs(
     endpoint: &str,
     config_dir: PathBuf,
@@ -584,16 +606,11 @@ async fn apply_quiet_hours_with_dirs(
         Ok(LocalIpcResponse::Error { error }) => Err(error.message),
         Ok(other) => Err(format!("unexpected IPC response: {other:?}")),
         Err(_) => {
-            let policy_file = policy_path(&config_dir);
-            let mgr = tokio::task::spawn_blocking(move || {
-                PolicyManager::load_or_init(policy_file, &fallback_data_dir.to_string_lossy())
+            update_offline_policy_with_dirs(config_dir, fallback_data_dir, move |policy| {
+                policy.quiet_hours = quiet_hours;
+                Ok(())
             })
             .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
-            mgr.set_quiet_hours(quiet_hours)
-                .await
-                .map_err(|e| e.to_string())
         }
     }
 }
@@ -624,16 +641,11 @@ async fn apply_wol_mac_with_dirs(
         Ok(LocalIpcResponse::Error { error }) => Err(error.message),
         Ok(other) => Err(format!("unexpected IPC response: {other:?}")),
         Err(_) => {
-            let policy_file = policy_path(&config_dir);
-            let mgr = tokio::task::spawn_blocking(move || {
-                PolicyManager::load_or_init(policy_file, &fallback_data_dir.to_string_lossy())
+            update_offline_policy_with_dirs(config_dir, fallback_data_dir, move |policy| {
+                policy.wol_mac_address = normalized;
+                Ok(())
             })
             .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
-            mgr.set_wol_mac(normalized.as_deref())
-                .await
-                .map_err(|e| e.to_string())
         }
     }
 }

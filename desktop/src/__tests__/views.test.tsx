@@ -1156,6 +1156,7 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
       await vi.advanceTimersByTimeAsync(2000);
       expect(bridgeApi.getDaemonStatus).toHaveBeenCalledTimes(2);
       unmount();
+      vi.mocked(bridgeApi.listFleetNodes).mockClear();
 
       render(<FleetView daemon={online} bridgeApi={bridgeApi} />);
       await vi.advanceTimersByTimeAsync(1);
@@ -1606,10 +1607,58 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     expect(await screen.findByRole("status")).toHaveTextContent(/Wake packet relayed via 2 peers/i);
   });
 
-  it("emits toast notifications on job completion and node offline transitions and persists Appearance toggle", async () => {
+  it("validates MachineView schedule/WoL before mutating and resyncs on partial failure", async () => {
+    const initial = makeDaemonStatus({
+      quiet_hours: { enabled: true, start_hour: 22, end_hour: 7 },
+    });
+    const bridgeApi = makeMockBridge(initial);
+    const onDaemonChange = vi.fn();
+
+    const { rerender } = render(
+      <MachineView daemon={initial} onDaemonChange={onDaemonChange} bridgeApi={bridgeApi} />,
+    );
+
+    const endSelect = screen.getByLabelText("Quiet hours end");
+    await userEvent.selectOptions(endSelect, "22");
+    await userEvent.click(screen.getByRole("button", { name: /Save Schedule & WoL/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/cannot be the same/i);
+    expect(bridgeApi.setQuietHours).not.toHaveBeenCalled();
+    expect(bridgeApi.setWolMac).not.toHaveBeenCalled();
+
+    // Fix end hour, enter multicast MAC -> rejected client-side before mutating either.
+    await userEvent.selectOptions(endSelect, "6");
+    const macInput = screen.getByLabelText("Wake-on-LAN MAC");
+    await userEvent.type(macInput, "01:00:5E:00:00:01");
+    await userEvent.click(screen.getByRole("button", { name: /Save Schedule & WoL/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/multicast/i);
+    expect(bridgeApi.setQuietHours).not.toHaveBeenCalled();
+    expect(bridgeApi.setWolMac).not.toHaveBeenCalled();
+
+    // Partial failure (setQuietHours succeeds, setWolMac fails) must resync daemon state.
+    await userEvent.clear(macInput);
+    await userEvent.type(macInput, "AA:BB:CC:DD:EE:11");
+    const resynced = makeDaemonStatus({
+      quiet_hours: { enabled: true, start_hour: 22, end_hour: 6 },
+    });
+    vi.mocked(bridgeApi.getDaemonStatus).mockResolvedValueOnce(resynced);
+    vi.mocked(bridgeApi.setWolMac).mockRejectedValueOnce(new Error("disk write failed"));
+    await userEvent.click(screen.getByRole("button", { name: /Save Schedule & WoL/i }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/disk write failed/i);
+    expect(bridgeApi.getDaemonStatus).toHaveBeenCalled();
+    expect(onDaemonChange).toHaveBeenCalledWith(resynced);
+    rerender(<MachineView daemon={resynced} onDaemonChange={onDaemonChange} bridgeApi={bridgeApi} />);
+  });
+
+  it("emits toast notifications on completion/timed_out/offline transitions, shows Quiet Hours dot, and persists Appearance toggle", async () => {
     vi.useFakeTimers();
     try {
-      const online = makeDaemonStatus();
+      const online = makeDaemonStatus({
+        capabilities: {
+          ...makeDaemonStatus().capabilities,
+          in_quiet_hours: true,
+        },
+      });
       const bridgeApi = makeMockBridge(online);
       let pollCount = 0;
       vi.mocked(bridgeApi.listTrackedJobs).mockImplementation(async () => {
@@ -1621,6 +1670,19 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
             state: pollCount === 1 ? "running" : "completed",
             kind: "single",
             priority: "interactive",
+            retry_policy: "idempotent",
+            failure_policy: "fail_fast",
+            sealed_manifest: "",
+            wrapped_keys: [],
+            shards: [],
+            created_at: "2026-12-06T00:00:00Z",
+          },
+          {
+            job_id: "job_notify_2",
+            submitter_device_id: "dev_local_01",
+            state: pollCount === 1 ? "running" : "timed_out",
+            kind: "single",
+            priority: "batch",
             retry_policy: "idempotent",
             failure_policy: "fail_fast",
             sealed_manifest: "",
@@ -1652,16 +1714,18 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
         await Promise.resolve();
       });
 
-      // First 5s poll seeds baseline; second 5s poll detects transitions and shows toasts.
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(5000);
-      });
+      // Quiet hours forces amber sidebar dot even when daemon status is ready.
+      const quietDot = screen.getByLabelText("Node in quiet hours");
+      expect(quietDot).toHaveClass("amber");
+
+      // Immediate baseline already seeded on mount; first 5s poll catches transitions.
       await act(async () => {
         await vi.advanceTimersByTimeAsync(5000);
       });
 
       const toastRegion = screen.getByLabelText("Notifications");
       expect(within(toastRegion).getByText("Job completed")).toBeInTheDocument();
+      expect(within(toastRegion).getByText("Job timed out")).toBeInTheDocument();
       expect(within(toastRegion).getByText("Node went offline")).toBeInTheDocument();
 
       // Dismiss notification toast cleanly.

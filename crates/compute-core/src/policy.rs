@@ -311,6 +311,11 @@ fn parse_mac_bytes(raw: &str) -> Result<[u8; 6], PolicyError> {
             "all-zero address 00:00:00:00:00:00 is not permitted",
         ));
     }
+    if octets[0] & 0x01 != 0 {
+        return Err(PolicyError::InvalidMacAddress(
+            "multicast MAC address is not permitted",
+        ));
+    }
     Ok(octets)
 }
 
@@ -682,8 +687,8 @@ mod tests {
             "AA:BB:CC:DD:EE:11"
         );
         assert_eq!(
-            normalize_mac_address("a1:b2:c3:d4:e5:f6").expect("colon mac"),
-            "A1:B2:C3:D4:E5:F6"
+            normalize_mac_address("a2:b2:c3:d4:e5:f6").expect("colon mac"),
+            "A2:B2:C3:D4:E5:F6"
         );
 
         assert!(matches!(
@@ -700,6 +705,14 @@ mod tests {
         ));
         assert!(matches!(
             normalize_mac_address("not-a-mac"),
+            Err(PolicyError::InvalidMacAddress(_))
+        ));
+        assert!(matches!(
+            normalize_mac_address("01:00:5E:00:00:01"),
+            Err(PolicyError::InvalidMacAddress(_))
+        ));
+        assert!(matches!(
+            normalize_mac_address("33:33:00:00:00:01"),
             Err(PolicyError::InvalidMacAddress(_))
         ));
 

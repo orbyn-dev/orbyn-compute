@@ -91,6 +91,27 @@ function clampDraftToCeiling(budget: NodeBudget, daemon: DaemonStatusView): Node
 const clampPercent = (val: number | undefined): number | undefined =>
   val === undefined || !Number.isFinite(val) ? undefined : Math.min(100, Math.max(0, Math.round(val)));
 
+function validateWolMacInput(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const match = /^([0-9a-fA-F]{2})([-:])(?:[0-9a-fA-F]{2}\2){4}[0-9a-fA-F]{2}$/.exec(trimmed);
+  if (!match || !match[2]) {
+    return "Wake-on-LAN MAC must use 6 hex octets (AA:BB:CC:DD:EE:FF or AA-BB-CC-DD-EE-FF).";
+  }
+  const octets = trimmed.split(match[2]).map((part) => Number.parseInt(part, 16));
+  if (octets.every((byte) => byte === 0xff)) {
+    return "Broadcast MAC FF:FF:FF:FF:FF:FF is not permitted.";
+  }
+  if (octets.every((byte) => byte === 0x00)) {
+    return "All-zero MAC 00:00:00:00:00:00 is not permitted.";
+  }
+  const first = octets[0];
+  if (first !== undefined && (first & 0x01) !== 0) {
+    return "Multicast MAC address is not permitted.";
+  }
+  return null;
+}
+
 export function MachineView({
   daemon,
   onDaemonChange,
@@ -350,22 +371,45 @@ export function MachineView({
   const handleSaveScheduleAndWol = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isRevoked || scheduleBusyRef.current) return;
+    if (quietEnabled && quietStart === quietEnd) {
+      setError("Quiet hours start and end hour cannot be the same when enabled.");
+      setNotice(null);
+      return;
+    }
+    const macError = validateWolMacInput(wolMac);
+    if (macError) {
+      setError(macError);
+      setNotice(null);
+      return;
+    }
+
     scheduleBusyRef.current = true;
     setScheduleBusy(true);
     setError(null);
     setNotice(null);
+    let mutated = false;
     try {
       await bridgeApi.setQuietHours({
         enabled: quietEnabled,
         start_hour: quietStart,
         end_hour: quietEnd,
       });
+      mutated = true;
       const macVal = wolMac.trim() ? wolMac.trim() : null;
       const updated = await bridgeApi.setWolMac(macVal);
       setScheduleDirty(false);
       setWolMac(updated.wol_mac_address ?? "");
       await syncAfterAction("Quiet hours and Wake-on-LAN settings saved.");
     } catch (err) {
+      if (mutated) {
+        try {
+          const fresh = await bridgeApi.getDaemonStatus();
+          onDaemonChange(fresh);
+          setScheduleDirty(false);
+        } catch {
+          // Preserve the primary error message if resync also fails.
+        }
+      }
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       scheduleBusyRef.current = false;

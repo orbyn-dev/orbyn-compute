@@ -200,6 +200,9 @@ pub struct NodeInitArgs {
     pub sandbox: CliSandbox,
     #[arg(long)]
     pub data_dir: Option<PathBuf>,
+    /// Do not overwrite an existing `node-policy.toml`.
+    #[arg(long)]
+    pub if_missing: bool,
 }
 
 #[derive(Args, Debug)]
@@ -426,5 +429,21 @@ mod tests {
                 action: HubSubcommand::Serve
             })
         ));
+
+        let init_if_missing = Cli::try_parse_from([
+            "orbyn-compute",
+            "node",
+            "init",
+            "--role",
+            "client",
+            "--if-missing",
+        ])
+        .expect("parse node init --if-missing");
+        match init_if_missing.command {
+            Commands::Node(NodeArgs {
+                action: NodeSubcommand::Init(init),
+            }) => assert!(init.if_missing),
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 }

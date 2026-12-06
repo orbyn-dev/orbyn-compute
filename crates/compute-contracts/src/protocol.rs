@@ -113,6 +113,7 @@ pub enum ShardFailureKind {
     NonZeroExit,
     ScratchBreach,
     BadDigest,
+    NodePaused,
 }
 
 /// WebSocket messages sent from a worker node to the Compute Hub.

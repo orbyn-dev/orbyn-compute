@@ -1190,3 +1190,105 @@ async fn health_ready_cancel_at_most_once_and_cas_quota_ttl() {
     }
     let _ = ws2.close(None).await;
 }
+
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn reconnect_after_startup_grace_keeps_unexpired_lease_and_offline_budget_does_not_mutate_db()
+{
+    let _guard = db_guard().lock().await;
+    let (url, pool) = setup_clean_db().await;
+    let mut cfg = test_config(url, temp_cas_dir("reattach-after-grace"));
+    cfg.startup_grace_secs = 0; // Startup grace already elapsed!
+    cfg.lease_ttl_secs = 30;
+    let hub = start_hub_with_config(cfg, pool.clone()).await;
+    let client = reqwest::Client::new();
+
+    let _sub = register_device(&hub.verifier, "tok-laptop", "acct-1", "laptop-1");
+    let n1_keys = register_device(&hub.verifier, "tok-n1", "acct-1", "n1");
+
+    let (mut ws1, _, _) = connect_and_auth_node(
+        &hub,
+        "tok-n1",
+        "acct-1",
+        "n1",
+        &n1_keys,
+        DeviceRole::Node,
+        ready_budget(true),
+        vec![],
+    )
+    .await;
+
+    let sub: SubmitJobResponse = client
+        .post(format!("{}/v1/jobs", hub.base_url))
+        .bearer_auth("tok-laptop")
+        .json(&sample_submit_request(
+            vec!["n1".into()],
+            60,
+            None,
+            ShardConstraints::default(),
+            RetryPolicy::Idempotent,
+        ))
+        .send()
+        .await
+        .expect("submit")
+        .json()
+        .await
+        .expect("json");
+
+    let lease = match next_ws_msg(&mut ws1).await {
+        NodeServerMessage::LeaseAssign { lease, .. } => lease,
+        other => panic!("expected LeaseAssign, got {other:?}"),
+    };
+
+    // Transient WS disconnect while lease is still unexpired.
+    let _ = ws1.close(None).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Offline PUT /v1/nodes/{id}/budget must return 409 NodeOffline and NOT mutate Postgres.
+    let mut inflated = ready_budget(true);
+    inflated.max_cpu_cores = 256;
+    let budget_resp = client
+        .put(format!("{}/v1/nodes/n1/budget", hub.base_url))
+        .bearer_auth("tok-laptop")
+        .json(&compute_contracts::RemoteBudgetUpdateRequest { budget: inflated })
+        .send()
+        .await
+        .expect("put budget");
+    assert_eq!(budget_resp.status(), StatusCode::CONFLICT);
+    let stored_node = compute_hub::db::get_account_node(&pool, "acct-1", "n1")
+        .await
+        .expect("get node")
+        .expect("node exists");
+    assert_ne!(stored_node.budget.max_cpu_cores, 256);
+
+    // Reconnect after startup grace: unexpired lease MUST re-attach (plus stale lease is revoked).
+    let active_ref = ActiveLeaseRef {
+        job_id: sub.job_id.clone(),
+        shard_id: "s1".into(),
+        lease_id: lease.lease_id,
+    };
+    let stale_ref = ActiveLeaseRef {
+        job_id: sub.job_id.clone(),
+        shard_id: "s1".into(),
+        lease_id: lease.lease_id + 999,
+    };
+    let (mut ws2, _, reattached) = connect_and_auth_node(
+        &hub,
+        "tok-n1",
+        "acct-1",
+        "n1",
+        &n1_keys,
+        DeviceRole::Node,
+        ready_budget(true),
+        vec![active_ref.clone(), stale_ref.clone()],
+    )
+    .await;
+    assert_eq!(reattached, vec![active_ref]);
+    match next_ws_msg(&mut ws2).await {
+        NodeServerMessage::LeaseRevoked { lease_id, .. } => {
+            assert_eq!(lease_id, stale_ref.lease_id)
+        }
+        other => panic!("expected LeaseRevoked for stale ref, got {other:?}"),
+    }
+    let _ = ws2.close(None).await;
+}

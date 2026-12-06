@@ -216,7 +216,10 @@ struct ReattachRow {
     expires_at: DateTime<Utc>,
 }
 
-/// Re-attaches valid active leases reported by a reconnecting node within Hub startup grace.
+/// Re-attaches valid active leases reported by a reconnecting node.
+///
+/// Unexpired leases (`expires_at > now()`) always re-attach even after the 45s Hub startup
+/// grace window; during startup grace, leases within `expires_at + grace > now()` also re-attach.
 /// Returns `(reattached, superseded)`.
 pub async fn reattach_leases(
     pool: &PgPool,
@@ -228,11 +231,8 @@ pub async fn reattach_leases(
     if refs.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
-    let Some(grace) = startup_grace else {
-        return Ok((Vec::new(), refs.to_vec()));
-    };
 
-    let grace_secs = i32::try_from(grace.as_secs()).unwrap_or(45);
+    let grace_secs = startup_grace.map_or(0, |g| i64::try_from(g.as_secs()).unwrap_or(45));
     let ttl_i32 = i32::try_from(lease_ttl_secs).unwrap_or(30);
     let mut reattached = Vec::new();
     let mut superseded = Vec::new();
@@ -261,7 +261,7 @@ pub async fn reattach_leases(
         let valid = match row {
             Some(r) => {
                 let st = parse_shard_state(&r.state)?;
-                let min_expiry = Utc::now() - chrono::Duration::seconds(i64::from(grace_secs));
+                let min_expiry = Utc::now() - chrono::Duration::seconds(grace_secs);
                 st.is_active_lease()
                     && r.lease_id == Some(lid)
                     && r.released_at.is_none()
@@ -579,8 +579,8 @@ pub async fn fail_shard(
         .execute(&mut *tx)
         .await?;
 
-    let row: (serde_json::Value, i32, i32, String) = sqlx::query_as(
-        "SELECT s.constraints_json, s.attempt, s.max_attempts, j.failure_policy
+    let row: (serde_json::Value, i32, i32, String, String) = sqlx::query_as(
+        "SELECT s.constraints_json, s.attempt, s.max_attempts, j.failure_policy, j.retry_policy
          FROM shards s JOIN jobs j ON j.id = s.job_id
          WHERE s.job_id = $1 AND s.shard_id = $2",
     )
@@ -592,34 +592,50 @@ pub async fn fail_shard(
     let constraints: ShardConstraints = serde_json::from_value(row.0)
         .map_err(|e| HubError::Internal(format!("invalid constraints_json: {e}")))?;
     let failure_policy = parse_failure_policy(&row.3)?;
+    let retry_policy = parse_retry_policy(&row.4)?;
 
     let recorded_exit = match failure_kind {
         ShardFailureKind::OomKilled => Some(137),
         ShardFailureKind::NonZeroExit => exit_code.or(Some(1)),
-        ShardFailureKind::ScratchBreach | ShardFailureKind::BadDigest => exit_code,
+        ShardFailureKind::ScratchBreach
+        | ShardFailureKind::BadDigest
+        | ShardFailureKind::NodePaused => exit_code,
     };
 
-    let retryable = match failure_kind {
+    let started_execution = matches!(current, ShardState::Running | ShardState::Uploading);
+    let next_state = match failure_kind {
+        ShardFailureKind::NodePaused => {
+            if started_execution && retry_policy == compute_contracts::RetryPolicy::AtMostOnce {
+                ShardState::UnknownOutcome
+            } else if !started_execution || row.1 < row.2 {
+                ShardState::Queued
+            } else {
+                ShardState::Failed
+            }
+        }
         ShardFailureKind::NonZeroExit => {
             let code = exit_code.unwrap_or(1);
-            constraints.retry_on_exit_codes.contains(&code) && row.1 < row.2
+            if constraints.retry_on_exit_codes.contains(&code) && row.1 < row.2 {
+                ShardState::Queued
+            } else {
+                ShardState::Failed
+            }
         }
         ShardFailureKind::OomKilled
         | ShardFailureKind::ScratchBreach
-        | ShardFailureKind::BadDigest => false,
+        | ShardFailureKind::BadDigest => ShardState::Failed,
     };
 
-    let next_state = if retryable {
-        ShardState::Queued
-    } else {
-        ShardState::Failed
-    };
+    let decrement_attempt = failure_kind == ShardFailureKind::NodePaused
+        && !started_execution
+        && next_state == ShardState::Queued;
 
     sqlx::query(
         "UPDATE shards
          SET state = $3,
              lease_id = NULL,
              assigned_device_id = CASE WHEN $3 = 'queued' THEN NULL ELSE assigned_device_id END,
+             attempt = CASE WHEN $5 THEN GREATEST(0, attempt - 1) ELSE attempt END,
              exit_code = $4
          WHERE job_id = $1 AND shard_id = $2",
     )
@@ -627,10 +643,11 @@ pub async fn fail_shard(
     .bind(shard_id)
     .bind(shard_state_str(next_state))
     .bind(recorded_exit)
+    .bind(decrement_attempt)
     .execute(&mut *tx)
     .await?;
 
-    let cancel_targets = if next_state == ShardState::Failed {
+    let cancel_targets = if matches!(next_state, ShardState::Failed | ShardState::UnknownOutcome) {
         apply_failure_policy_in_tx(&mut tx, job_id, shard_id, failure_policy).await?
     } else {
         recompute_job_state_in_tx(&mut tx, job_id).await?;

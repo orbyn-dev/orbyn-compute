@@ -21,7 +21,8 @@ use compute_node::client::{CasTransport, HubHttpClient, StoredDeviceIdentity};
 use compute_node::policy::PolicyManager;
 use compute_node::runner::{ContainerRunner, FakeRunPlan, FakeRunner, SandboxRunner};
 use compute_node::worker::{
-    EncryptedShardCommand, WorkerConfig, WorkerRuntime, prepare_and_upload_job,
+    EncryptedShardCommand, StaticPeerResolver, WorkerConfig, WorkerRuntime, decrypt_all_job_logs,
+    download_and_verify_artifacts, prepare_and_upload_job,
 };
 use sqlx::PgPool;
 use tokio::net::TcpListener;
@@ -246,11 +247,17 @@ async fn setup_harness(node_b_runner: Arc<dyn SandboxRunner>) -> TestHarness {
         docker_available: true,
         ..WorkerConfig::default()
     };
+    let peer_keys = Arc::new(StaticPeerResolver::from_public_keys([
+        (submitter_id.clone(), submitter_keys.public()),
+        (node_a_id.clone(), node_a_keys.public()),
+        (node_b_id.clone(), node_b_keys.public()),
+    ]));
     let runtime_a = WorkerRuntime::new(
         node_a_id_obj,
         node_a_policy,
         node_a_cas,
         node_a_hub,
+        peer_keys.clone(),
         node_a_runner.clone(),
         worker_cfg.clone(),
         node_a_dir.join("work"),
@@ -284,6 +291,7 @@ async fn setup_harness(node_b_runner: Arc<dyn SandboxRunner>) -> TestHarness {
         node_b_policy,
         node_b_cas,
         node_b_hub,
+        peer_keys,
         node_b_runner,
         worker_cfg,
         node_b_dir.join("work"),
@@ -664,6 +672,29 @@ async fn e2e_real_docker_container_executes_sealed_workspace_and_returns_artifac
     assert_eq!(
         artifacts.get("output.txt").map(Vec::as_slice),
         Some(b"orbyn-docker-e2e:verified".as_slice())
+    );
+
+    // Verify CLI log decryption and artifact download helpers end-to-end against real Hub.
+    let (cli_logs, _, _) = decrypt_all_job_logs(&harness.hub_client, &job_id, &job_key, None)
+        .await
+        .expect("decrypt_all_job_logs");
+    let joined_logs: String = cli_logs.iter().map(|l| l.text.as_str()).collect();
+    assert!(joined_logs.contains("container-ok"));
+
+    let out_dir = harness.temp_dir.join("downloaded-artifacts");
+    let downloaded = download_and_verify_artifacts(
+        &harness.hub_client,
+        &harness.account_id,
+        &final_status,
+        &job_key,
+        &out_dir,
+    )
+    .await
+    .expect("download_and_verify_artifacts");
+    assert_eq!(downloaded.len(), 1);
+    assert_eq!(
+        std::fs::read(out_dir.join("output.txt")).expect("read downloaded artifact"),
+        b"orbyn-docker-e2e:verified"
     );
 
     harness.shutdown().await;

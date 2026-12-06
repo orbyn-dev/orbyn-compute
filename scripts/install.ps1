@@ -46,8 +46,8 @@ try {
     $ExeDest = Join-Path $InstallDir "orbyn-compute.exe"
     Copy-Item -Path (Join-Path $TempDir "orbyn-compute.exe") -Destination $ExeDest -Force
 
-    # Initialize default role=client config (no background sharing enabled by default).
-    try { & $ExeDest node init --role client | Out-Null } catch {}
+    # Initialize default role=client config if missing (never overwrites existing node-policy.toml).
+    try { & $ExeDest node init --role client --if-missing | Out-Null } catch {}
 
     Write-Host "Installed orbyn-compute.exe to $ExeDest (default role=client)."
     Write-Host "Next steps:"

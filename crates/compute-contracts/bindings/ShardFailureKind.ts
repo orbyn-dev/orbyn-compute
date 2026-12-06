@@ -3,4 +3,4 @@
 /**
  * Classification of a worker-reported shard failure.
  */
-export type ShardFailureKind = "oom_killed" | "non_zero_exit" | "scratch_breach" | "bad_digest";
+export type ShardFailureKind = "oom_killed" | "non_zero_exit" | "scratch_breach" | "bad_digest" | "node_paused";

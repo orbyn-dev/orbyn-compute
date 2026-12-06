@@ -246,12 +246,18 @@ async fn update_node_budget(
     Path(device_id): Path<String>,
     JsonBody(req): JsonBody<RemoteBudgetUpdateRequest>,
 ) -> Result<StatusCode, HubError> {
-    let role =
-        db::set_node_budget(&state.pool, &session.account_id, &device_id, &req.budget).await?;
+    let node = db::get_account_node(&state.pool, &session.account_id, &device_id)
+        .await?
+        .ok_or(HubError::NotFound)?;
+    if node.role == DeviceRole::Client && req.budget.sharing_enabled {
+        return Err(HubError::ClientCannotShare);
+    }
     let mut forwarded = req.budget;
-    if role == DeviceRole::Client {
+    if node.role == DeviceRole::Client {
         forwarded.sharing_enabled = false;
     }
+    // Push to the live node first without mutating Postgres; the node clamps locally
+    // against its hard ceiling and reports the clamped budget back via Heartbeat.
     if !state.live_nodes.send_to(
         &device_id,
         NodeServerMessage::BudgetUpdate { budget: forwarded },

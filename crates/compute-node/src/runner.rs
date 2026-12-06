@@ -13,6 +13,7 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 
 use crate::error::NodeError;
+use crate::policy::PolicyManager;
 
 const LOG_READ_CHUNK: usize = 16 * 1024;
 const SCRATCH_POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -120,6 +121,28 @@ fn sanitize_container_name(job_id: &str, shard_id: &str, lease_id: u64) -> Strin
     )
 }
 
+fn validate_container_image(image: &str) -> Result<(), NodeError> {
+    if image.is_empty()
+        || image.len() > 256
+        || image.starts_with('-')
+        || image.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(NodeError::Runner(format!(
+            "invalid container image `{image}`"
+        )));
+    }
+    Ok(())
+}
+
+async fn signal_term_container(runtime_bin: &str, container_name: &str) {
+    let _ = Command::new(runtime_bin)
+        .args(["kill", "--signal=SIGTERM", container_name])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+}
+
 async fn force_remove_container(runtime_bin: &str, container_name: &str) {
     let _ = Command::new(runtime_bin)
         .args(["rm", "-f", container_name])
@@ -150,17 +173,30 @@ impl SandboxRunner for ContainerRunner {
                 }
             }
 
+            let image = match req.image.as_deref() {
+                Some(raw) => {
+                    validate_container_image(raw)?;
+                    raw
+                }
+                None => DEFAULT_CONTAINER_IMAGE,
+            };
+
+            // Allow non-root UID 65532 inside the container to write output files into `/workspace`.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    &req.workspace_dir,
+                    std::fs::Permissions::from_mode(0o777),
+                );
+            }
+
             let cname = sanitize_container_name(&req.job_id, &req.shard_id, req.lease_id);
             let network = if req.allow_bridge_network {
                 "bridge"
             } else {
                 "none"
             };
-            let image = req
-                .image
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(DEFAULT_CONTAINER_IMAGE);
             let mem_arg = format!("{}", req.memory_bytes.max(64 * 1024 * 1024));
             let cpu_arg = format!("{}", req.cpu_cores.max(1));
             let mount = format!("{}:/workspace", req.workspace_dir.display());
@@ -175,6 +211,8 @@ impl SandboxRunner for ContainerRunner {
                 network,
                 "--cap-drop=ALL",
                 "--security-opt=no-new-privileges",
+                "--user",
+                "65532:65532",
                 "--pids-limit=512",
                 "--cpus",
                 &cpu_arg,
@@ -336,17 +374,26 @@ async fn pump_stream<R: AsyncRead + Unpin>(
 
 async fn terminate_child(child: &mut tokio::process::Child, container: Option<&(String, String)>) {
     if let Some((bin, name)) = container {
+        signal_term_container(bin, name).await;
+        if tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .is_ok()
+        {
+            return;
+        }
         force_remove_container(bin, name).await;
     }
     #[cfg(unix)]
-    if let Some(pid) = child.id() {
+    if container.is_none()
+        && let Some(pid) = child.id()
+    {
         let _ = Command::new("kill")
             .args(["-TERM", &pid.to_string()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
             .await;
-        if tokio::time::timeout(Duration::from_secs(2), child.wait())
+        if tokio::time::timeout(Duration::from_secs(5), child.wait())
             .await
             .is_ok()
         {
@@ -355,6 +402,49 @@ async fn terminate_child(child: &mut tokio::process::Child, container: Option<&(
     }
     let _ = child.kill().await;
     let _ = child.wait().await;
+}
+
+/// Dispatches each shard to [`ContainerRunner`] or [`ProcessRunner`] according to local policy.
+#[derive(Clone)]
+pub struct PolicyRunner {
+    policy: PolicyManager,
+    container: ContainerRunner,
+    process: ProcessRunner,
+}
+
+impl PolicyRunner {
+    pub fn new(policy: PolicyManager, container: ContainerRunner, process: ProcessRunner) -> Self {
+        Self {
+            policy,
+            container,
+            process,
+        }
+    }
+}
+
+impl SandboxRunner for PolicyRunner {
+    fn run_shard<'a>(
+        &'a self,
+        req: RunJobRequest,
+        log_tx: mpsc::Sender<LogChunk>,
+        cancel: watch::Receiver<bool>,
+    ) -> RunFuture<'a> {
+        Box::pin(async move {
+            let snap = self.policy.snapshot().await;
+            if !req.sandbox.is_permitted_by(snap.ceiling.max_sandbox)
+                || !req.sandbox.is_permitted_by(snap.active_budget.sandbox)
+            {
+                return Err(NodeError::Runner(format!(
+                    "sandbox {:?} disallowed by local ceiling {:?}",
+                    req.sandbox, snap.ceiling.max_sandbox
+                )));
+            }
+            match req.sandbox {
+                SandboxKind::Container => self.container.run_shard(req, log_tx, cancel).await,
+                SandboxKind::Process => self.process.run_shard(req, log_tx, cancel).await,
+            }
+        })
+    }
 }
 
 async fn monitor_execution(
@@ -629,6 +719,81 @@ mod tests {
             combined.push_str(&String::from_utf8_lossy(&chunk.bytes));
         }
         assert!(combined.contains("isolated"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn container_runner_rejects_flag_like_or_malformed_images() {
+        let dir = std::env::temp_dir().join(format!("orbyn-img-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let runner = ContainerRunner::default();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+        for bad in [
+            "",
+            "--network=host",
+            "-v=/:/host",
+            "alpine:3.20 --privileged",
+            "alpine\n3.20",
+            &"a".repeat(257),
+        ] {
+            let (tx, _rx) = mpsc::channel(4);
+            let req = RunJobRequest {
+                job_id: "j1".into(),
+                shard_id: "s1".into(),
+                lease_id: 1,
+                image: Some(bad.to_string()),
+                command: vec!["echo".into(), "hi".into()],
+                env: vec![],
+                workspace_dir: dir.clone(),
+                sandbox: SandboxKind::Container,
+                allow_bridge_network: false,
+                cpu_cores: 1,
+                memory_bytes: 128 * 1024 * 1024,
+                max_scratch_bytes: 10 * 1024 * 1024,
+                timeout: Duration::from_secs(10),
+            };
+            let err = runner
+                .run_shard(req, tx, cancel_rx.clone())
+                .await
+                .expect_err("bad image must be rejected");
+            assert!(matches!(err, NodeError::Runner(_)), "for `{bad}` got {err}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn policy_runner_refuses_process_when_ceiling_is_container() {
+        let dir = std::env::temp_dir().join(format!("orbyn-prun-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let mut pol = crate::policy::default_policy(dir.to_string_lossy());
+        pol.role = compute_contracts::DeviceRole::Node;
+        pol.ceiling.max_sandbox = SandboxKind::Container;
+        let mgr = PolicyManager::from_policy(dir.join("node-policy.toml"), pol).expect("policy");
+        let runner = PolicyRunner::new(mgr, ContainerRunner::default(), ProcessRunner);
+        let (tx, _rx) = mpsc::channel(4);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+        let req = RunJobRequest {
+            job_id: "j1".into(),
+            shard_id: "s1".into(),
+            lease_id: 1,
+            image: None,
+            command: vec!["echo".into(), "hi".into()],
+            env: vec![],
+            workspace_dir: dir.clone(),
+            sandbox: SandboxKind::Process,
+            allow_bridge_network: false,
+            cpu_cores: 1,
+            memory_bytes: 128 * 1024 * 1024,
+            max_scratch_bytes: 10 * 1024 * 1024,
+            timeout: Duration::from_secs(5),
+        };
+        let err = runner
+            .run_shard(req, tx, cancel_rx)
+            .await
+            .expect_err("must reject Process under Container ceiling");
+        assert!(matches!(err, NodeError::Runner(_)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,6 +1,17 @@
 # orbyn-compute
 
+Read [docs/architecture.md](docs/architecture.md) before changing behaviour. Its rules are the contract; change it in the same commit as any change to them.
+
 Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
+
+## Designs
+
+The Desktop UI (`desktop/`) follows the private repository `orbyn-dev/orbyn-designs`, the one source of truth for the Orbyn product lineup (Planner, Notes, Engineering, Compute).
+
+- Match the design system tokens, components, copy and motion across **Light, Dark and Dim** themes so Orbyn Compute stays visually consistent with every Orbyn app.
+- Read from a current clone (`git pull` first), never from a temp copy, and never edit `artifacts/` here.
+- A UI change cites the design artifact version and frame ids it builds, or links the design pull request.
+- Public files never link private plan pages or private design artifact URLs.
 
 ## Platforms
 

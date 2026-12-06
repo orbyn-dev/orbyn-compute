@@ -1,0 +1,143 @@
+//! HTTP/API error mapping for `compute-hub`.
+
+use axum::Json;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use compute_contracts::ApiError;
+use compute_core::scheduler::AdmissionError;
+use thiserror::Error;
+
+/// Unified error type returned by Hub HTTP and store operations.
+#[derive(Debug, Error)]
+pub enum HubError {
+    #[error("missing or invalid bearer token")]
+    Unauthorized,
+    #[error("device is pending approval and not trusted")]
+    DeviceNotTrusted,
+    #[error("authentication service is temporarily unavailable")]
+    EngineUnavailable,
+    #[error("client-role device cannot enable compute sharing")]
+    ClientCannotShare,
+    #[error("invalid request: {0}")]
+    BadRequest(String),
+    #[error("request body exceeds maximum allowed size")]
+    PayloadTooLarge(&'static str),
+    #[error("item not found")]
+    NotFound,
+    #[error("node is currently offline")]
+    NodeOffline,
+    #[error("lease {got} superseded (active lease: {expected:?})")]
+    LeaseSuperseded { expected: Option<u64>, got: u64 },
+    #[error("CAS storage quota exceeded")]
+    CasQuotaExceeded,
+    #[error("invalid CAS digest")]
+    InvalidDigest,
+    #[error("admission error: {0}")]
+    Admission(#[from] AdmissionError),
+    #[error("database error")]
+    Database(#[from] sqlx::Error),
+    #[error("io error")]
+    Io(#[from] std::io::Error),
+    #[error("internal server error")]
+    Internal(String),
+}
+
+impl IntoResponse for HubError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Unauthorized => api_error(
+                StatusCode::UNAUTHORIZED,
+                ApiError::new("unauthorized", "Missing or invalid authentication token."),
+            ),
+            Self::DeviceNotTrusted => api_error(
+                StatusCode::FORBIDDEN,
+                ApiError::new("device_not_trusted", "This device is not trusted yet."),
+            ),
+            Self::EngineUnavailable => api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                ApiError::new(
+                    "engine_unavailable",
+                    "Authentication service is temporarily unavailable.",
+                ),
+            ),
+            Self::ClientCannotShare => api_error(
+                StatusCode::FORBIDDEN,
+                ApiError::new(
+                    "client_cannot_share",
+                    "A client-role device cannot enable compute sharing.",
+                ),
+            ),
+            Self::BadRequest(msg) => api_error(
+                StatusCode::BAD_REQUEST,
+                ApiError::new("invalid_request", msg),
+            ),
+            Self::PayloadTooLarge(msg) => api_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                ApiError::new("payload_too_large", msg),
+            ),
+            Self::NotFound => api_error(
+                StatusCode::NOT_FOUND,
+                ApiError::new("not_found", "The requested resource was not found."),
+            ),
+            Self::NodeOffline => api_error(
+                StatusCode::CONFLICT,
+                ApiError::new(
+                    "node_offline",
+                    "The target node is not currently connected.",
+                ),
+            ),
+            Self::LeaseSuperseded { .. } => api_error(
+                StatusCode::CONFLICT,
+                ApiError::new(
+                    "lease_superseded",
+                    "The shard lease has expired or been reassigned.",
+                ),
+            ),
+            Self::CasQuotaExceeded => api_error(
+                StatusCode::INSUFFICIENT_STORAGE,
+                ApiError::new("cas_quota_exceeded", "Hub CAS storage quota exceeded."),
+            ),
+            Self::InvalidDigest => api_error(
+                StatusCode::BAD_REQUEST,
+                ApiError::new(
+                    "invalid_digest",
+                    "CAS digest must be 64 lowercase hexadecimal characters.",
+                ),
+            ),
+            Self::Admission(err) => {
+                let status = match &err {
+                    AdmissionError::MatchingNodesOffline { .. } => StatusCode::SERVICE_UNAVAILABLE,
+                    AdmissionError::EmptyJob
+                    | AdmissionError::InvalidDag(_)
+                    | AdmissionError::NoCapableNode { .. } => StatusCode::BAD_REQUEST,
+                };
+                api_error(status, err.to_api_error())
+            }
+            Self::Database(err) => {
+                tracing::error!(error = %err, "hub database error");
+                api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    ApiError::new("internal", "Internal server error."),
+                )
+            }
+            Self::Io(err) => {
+                tracing::error!(error = %err, "hub storage io error");
+                api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    ApiError::new("internal", "Internal server error."),
+                )
+            }
+            Self::Internal(msg) => {
+                tracing::error!(detail = %msg, "hub internal error");
+                api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    ApiError::new("internal", "Internal server error."),
+                )
+            }
+        }
+    }
+}
+
+pub(crate) fn api_error(status: StatusCode, err: ApiError) -> Response {
+    (status, Json(err)).into_response()
+}

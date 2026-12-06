@@ -106,22 +106,33 @@ export function MachineView({
   const [nameDirty, setNameDirty] = useState(false);
   const [busy, setBusy] = useState(false);
   const [serviceStatus, setServiceStatus] = useState<ServiceStatusView | null>(null);
+  const [serviceLoading, setServiceLoading] = useState(true);
+  const [serviceError, setServiceError] = useState<string | null>(null);
   const [serviceBusy, setServiceBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const serviceSeqRef = useRef(0);
+  const serviceBusyRef = useRef(false);
 
   useEffect(() => {
     let active = true;
+    const seq = ++serviceSeqRef.current;
+    setServiceLoading(true);
+    setServiceError(null);
     void bridgeApi
       .getServiceStatus()
       .then((status) => {
-        if (active) {
+        if (active && serviceSeqRef.current === seq) {
           setServiceStatus(status);
+          setServiceError(null);
+          setServiceLoading(false);
         }
       })
-      .catch(() => {
-        if (active) {
+      .catch((err) => {
+        if (active && serviceSeqRef.current === seq) {
           setServiceStatus(null);
+          setServiceError(err instanceof Error ? err.message : String(err));
+          setServiceLoading(false);
         }
       });
     return () => {
@@ -212,20 +223,29 @@ export function MachineView({
   };
 
   const handleToggleStartOnLogin = async (next: boolean) => {
+    if (serviceBusyRef.current || !serviceStatus || serviceStatus.platform === "browser") {
+      return;
+    }
+    serviceBusyRef.current = true;
+    const seq = ++serviceSeqRef.current;
     setServiceBusy(true);
     setError(null);
     setNotice(null);
     try {
       const updated = await bridgeApi.setStartOnLogin(next);
-      setServiceStatus(updated);
-      setNotice(
-        updated.installed
-          ? "Daemon auto-start on login enabled."
-          : "Daemon auto-start on login disabled.",
-      );
+      if (serviceSeqRef.current === seq) {
+        setServiceStatus(updated);
+        setServiceError(null);
+        setNotice(
+          updated.installed
+            ? "Daemon auto-start on login enabled."
+            : "Daemon auto-start on login disabled.",
+        );
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      serviceBusyRef.current = false;
       setServiceBusy(false);
     }
   };
@@ -594,9 +614,11 @@ export function MachineView({
             <div className="lab2">
               <b>Start daemon on login</b>
               <small>
-                {serviceStatus
-                  ? serviceStatus.detail
-                  : "Checking OS service configuration..."}
+                {serviceLoading
+                  ? "Checking OS service configuration..."
+                  : serviceError
+                    ? `Service status unavailable (${serviceError})`
+                    : serviceStatus?.detail}
               </small>
             </div>
             <div className="ctrl">
@@ -604,7 +626,12 @@ export function MachineView({
               <Toggle
                 label="Start daemon on login"
                 on={Boolean(serviceStatus?.installed)}
-                disabled={serviceBusy || serviceStatus === null}
+                disabled={
+                  serviceLoading ||
+                  serviceBusy ||
+                  serviceStatus === null ||
+                  serviceStatus.platform === "browser"
+                }
                 onChange={(next) => void handleToggleStartOnLogin(next)}
               />
             </div>

@@ -1337,4 +1337,33 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     expect(bridgeApi.setStartOnLogin).toHaveBeenCalledWith(false);
     await waitFor(() => expect(loginSwitch).toHaveAttribute("aria-checked", "false"));
   });
+
+  it("gates Cmd+K Run new job when signed out and guards MachineView browser/error service status", async () => {
+    const signedOut = makeDaemonStatus({ auth: { logged_in: false } });
+    const bridgeOut = makeMockBridge(signedOut);
+    vi.mocked(bridgeOut.getServiceStatus).mockResolvedValue({
+      installed: false,
+      platform: "browser",
+      detail: "Launch the desktop app to configure login startup.",
+    });
+
+    const app = render(<App bridgeApi={bridgeOut} />);
+    const browserSwitch = await screen.findByRole("switch", { name: "Start daemon on login" });
+    await waitFor(() =>
+      expect(screen.getByText(/Launch the desktop app to configure login startup/i)).toBeInTheDocument(),
+    );
+    expect(browserSwitch).toBeDisabled();
+
+    fireEvent.keyDown(window, { key: "k", metaKey: true });
+    const palette = screen.getByRole("dialog", { name: "Quick jump palette" });
+    expect(within(palette).queryByRole("option", { name: /Run new job/i })).not.toBeInTheDocument();
+    app.unmount();
+
+    const online = makeDaemonStatus();
+    const bridgeErr = makeMockBridge(online);
+    vi.mocked(bridgeErr.getServiceStatus).mockRejectedValueOnce(new Error("service probe failed"));
+    render(<MachineView daemon={online} onDaemonChange={vi.fn()} bridgeApi={bridgeErr} />);
+    expect(await screen.findByText(/Service status unavailable \(service probe failed\)/i)).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: "Start daemon on login" })).toBeDisabled();
+  });
 });

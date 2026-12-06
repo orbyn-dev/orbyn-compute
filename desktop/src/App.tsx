@@ -324,6 +324,7 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
   const canControlNode = Boolean(
     daemon && daemon.running && daemon.role !== "client" && daemon.status !== "revoked",
   );
+  const loggedIn = Boolean(daemon?.auth.logged_in);
 
   const paletteCommands = useMemo<PaletteCommand[]>(() => {
     const cmds: PaletteCommand[] = [
@@ -360,17 +361,6 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
         run: () => setTab("settings"),
       },
       {
-        id: "act-run-job",
-        label: "Run new job…",
-        keywords: "submit execute command container launch encrypted job",
-        hint: "Action",
-        icon: "plus",
-        run: () => {
-          setTab("jobs");
-          setRunJobSignal((n) => n + 1);
-        },
-      },
-      {
         id: "act-toggle-sidebar",
         label: sidebarHidden ? "Show sidebar" : "Hide sidebar",
         keywords: "toggle sidebar collapse expand",
@@ -389,6 +379,20 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
         },
       },
     ];
+
+    if (loggedIn) {
+      cmds.push({
+        id: "act-run-job",
+        label: "Run new job…",
+        keywords: "submit execute command container launch encrypted job",
+        hint: "Action",
+        icon: "plus",
+        run: () => {
+          setTab("jobs");
+          setRunJobSignal((n) => n + 1);
+        },
+      });
+    }
 
     if (canControlNode) {
       cmds.push(
@@ -426,7 +430,7 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
     }
 
     return cmds;
-  }, [bridgeApi, canControlNode, refreshDaemon, sidebarHidden, toggleSidebar]);
+  }, [bridgeApi, canControlNode, loggedIn, refreshDaemon, sidebarHidden, toggleSidebar]);
 
   const filteredPalette = useMemo(() => {
     const q = paletteQuery.trim().toLowerCase();

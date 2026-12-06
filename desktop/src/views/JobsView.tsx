@@ -136,6 +136,7 @@ export function JobsView({
 
   const refreshSeqRef = useRef(0);
   const lastOpenSignalRef = useRef(0);
+  const runBusyRef = useRef(false);
   const loggedIn = Boolean(daemon?.auth.logged_in);
 
   const refresh = useCallback(async () => {
@@ -201,6 +202,7 @@ export function JobsView({
 
   const logRequestIdRef = useRef(0);
   const artifactRequestIdRef = useRef(0);
+  const downloadRequestIdRef = useRef(0);
   const activeJobIdRef = useRef<string | null>(null);
   activeJobIdRef.current = selectedId;
 
@@ -267,6 +269,7 @@ export function JobsView({
     activeJobIdRef.current = selectedId;
     logRequestIdRef.current += 1;
     artifactRequestIdRef.current += 1;
+    downloadRequestIdRef.current += 1;
     setLogs([]);
     setLogCursor(undefined);
     setLogsHasMore(false);
@@ -276,6 +279,8 @@ export function JobsView({
     setArtifactsError(null);
     setArtifactsLoading(false);
     setSelectedArtifactKey(null);
+    setDownloadDir("");
+    setDownloadingArtifacts(false);
     setDownloadResult(null);
     setDownloadError(null);
     if (selectedId && loggedIn) {
@@ -285,18 +290,18 @@ export function JobsView({
     return () => {
       logRequestIdRef.current += 1;
       artifactRequestIdRef.current += 1;
+      downloadRequestIdRef.current += 1;
     };
   }, [selectedId, loggedIn, loadLogs, loadArtifacts]);
 
   const openRunModal = useCallback(() => {
+    if (!loggedIn) return;
     setRunError(null);
     setRunModalOpen(true);
-    if (loggedIn) {
-      void bridgeApi
-        .listFleetNodes()
-        .then((res) => setFleetNodes(res.nodes.filter((n) => n.role !== "client")))
-        .catch(() => undefined);
-    }
+    void bridgeApi
+      .listFleetNodes()
+      .then((res) => setFleetNodes(res.nodes.filter((n) => n.role !== "client")))
+      .catch(() => undefined);
   }, [bridgeApi, loggedIn]);
 
   useEffect(() => {
@@ -309,14 +314,14 @@ export function JobsView({
   useEffect(() => {
     if (!runModalOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !runBusy) {
+      if (e.key === "Escape" && !runBusyRef.current && !document.querySelector(".cmdk")) {
         e.preventDefault();
         setRunModalOpen(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [runModalOpen, runBusy]);
+  }, [runModalOpen]);
 
   const handleInspectLookup = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -392,12 +397,14 @@ export function JobsView({
 
   const handleRunJobSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (runBusyRef.current) return;
     const commandArgs = parseCommandArgs(runCommand, runWrapShell);
     if (commandArgs.length === 0) {
       setRunError("Enter a command to execute.");
       return;
     }
-    refreshSeqRef.current += 1;
+    runBusyRef.current = true;
+    const seq = ++refreshSeqRef.current;
     setRunBusy(true);
     setRunError(null);
     try {
@@ -416,26 +423,40 @@ export function JobsView({
       setRunTargetNode("");
       void bridgeApi
         .getQueueStatus()
-        .then((q) => setQueueStatus(q))
+        .then((q) => {
+          if (refreshSeqRef.current === seq) {
+            setQueueStatus(q);
+          }
+        })
         .catch(() => undefined);
     } catch (err) {
       setRunError(err instanceof Error ? err.message : String(err));
     } finally {
+      runBusyRef.current = false;
       setRunBusy(false);
     }
   };
 
   const handleDownloadArtifacts = async (jobId: string) => {
+    const requestId = ++downloadRequestIdRef.current;
     setDownloadingArtifacts(true);
     setDownloadError(null);
     setDownloadResult(null);
     try {
       const res = await bridgeApi.downloadJobArtifacts(jobId, downloadDir.trim());
+      if (downloadRequestIdRef.current !== requestId || activeJobIdRef.current !== jobId) {
+        return;
+      }
       setDownloadResult(res);
     } catch (err) {
+      if (downloadRequestIdRef.current !== requestId || activeJobIdRef.current !== jobId) {
+        return;
+      }
       setDownloadError(err instanceof Error ? err.message : String(err));
     } finally {
-      setDownloadingArtifacts(false);
+      if (downloadRequestIdRef.current === requestId && activeJobIdRef.current === jobId) {
+        setDownloadingArtifacts(false);
+      }
     }
   };
 
@@ -937,9 +958,10 @@ export function JobsView({
                 </div>
               )}
 
-              <label className="modal-field">
-                <span>Command</span>
+              <div className="modal-field">
+                <label htmlFor="run-job-command-input">Command</label>
                 <input
+                  id="run-job-command-input"
                   autoFocus
                   aria-label="Job command"
                   className="field mono"
@@ -961,7 +983,7 @@ export function JobsView({
                     Wrap command in <span className="mono">sh -c</span>
                   </span>
                 </label>
-              </label>
+              </div>
 
               <div className="modal-field">
                 <span>Container image</span>

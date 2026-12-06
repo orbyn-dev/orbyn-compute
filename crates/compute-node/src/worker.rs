@@ -2186,6 +2186,20 @@ pub(crate) async fn fetch_and_verify_entry_chunks(
     Ok(chunk_bufs)
 }
 
+fn reject_if_symlink(path: &Path, label: &str) -> Result<(), NodeError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(NodeError::InvalidInput(format!(
+            "refusing to write artifacts through symlink `{label}`"
+        ))),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(NodeError::Io {
+            context: "inspect artifact destination path",
+            source,
+        }),
+    }
+}
+
 /// Downloads, decrypts, and verifies shard outputs into `output_dir`, supporting action-cache-hit
 /// shards via peer-pinned unwrapping of `cached_wrapped_keys` when `peer_unwrapper` is supplied.
 pub async fn download_and_verify_artifacts_with_keys(
@@ -2196,10 +2210,16 @@ pub async fn download_and_verify_artifacts_with_keys(
     output_dir: &Path,
     peer_unwrapper: Option<(&str, &DeviceKeys, &dyn PeerKeyResolver)>,
 ) -> Result<Vec<DownloadedShardArtifacts>, NodeError> {
-    std::fs::create_dir_all(output_dir).map_err(|source| NodeError::Io {
-        context: "create artifact output directory",
-        source,
-    })?;
+    let out_dir_owned = output_dir.to_path_buf();
+    crate::client_ops::run_blocking_io("create artifact output directory", move || {
+        reject_if_symlink(&out_dir_owned, "output_dir")?;
+        std::fs::create_dir_all(&out_dir_owned).map_err(|source| NodeError::Io {
+            context: "create artifact output directory",
+            source,
+        })
+    })
+    .await?;
+
     let multi_shard = status.shards.len() > 1;
     let mut downloaded = Vec::new();
 
@@ -2223,10 +2243,16 @@ pub async fn download_and_verify_artifacts_with_keys(
         } else {
             output_dir.to_path_buf()
         };
-        std::fs::create_dir_all(&shard_root).map_err(|source| NodeError::Io {
-            context: "create shard artifact directory",
-            source,
-        })?;
+        let shard_root_setup = shard_root.clone();
+        let shard_label = shard.shard_id.clone();
+        crate::client_ops::run_blocking_io("create shard artifact directory", move || {
+            reject_if_symlink(&shard_root_setup, &shard_label)?;
+            std::fs::create_dir_all(&shard_root_setup).map_err(|source| NodeError::Io {
+                context: "create shard artifact directory",
+                source,
+            })
+        })
+        .await?;
 
         let mut files_written = Vec::with_capacity(manifest.entries.len());
         let mut bytes_written = 0u64;
@@ -2239,7 +2265,12 @@ pub async fn download_and_verify_artifacts_with_keys(
                 entry,
             )
             .await?;
-            write_verified_entry(&shard_root, entry, chunk_bufs)?;
+            let shard_root_write = shard_root.clone();
+            let entry_owned = entry.clone();
+            crate::client_ops::run_blocking_io("write verified artifact", move || {
+                write_verified_entry(&shard_root_write, &entry_owned, chunk_bufs)
+            })
+            .await?;
             files_written.push(entry.path.clone());
             bytes_written = bytes_written.saturating_add(entry.size_bytes);
         }
@@ -2365,13 +2396,21 @@ pub(crate) fn write_verified_entry(
     let mut probe = root.to_path_buf();
     for seg in entry.path.split('/') {
         probe.push(seg);
-        if let Ok(meta) = std::fs::symlink_metadata(&probe)
-            && meta.file_type().is_symlink()
-        {
-            return Err(NodeError::InvalidInput(format!(
-                "refusing to write through symlink `{}`",
-                entry.path
-            )));
+        match std::fs::symlink_metadata(&probe) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(NodeError::InvalidInput(format!(
+                    "refusing to write through symlink `{}`",
+                    entry.path
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(NodeError::Io {
+                    context: "inspect staged artifact path",
+                    source,
+                });
+            }
         }
     }
     if let Some(parent) = target.parent() {
@@ -2397,7 +2436,12 @@ pub(crate) fn write_verified_entry(
 }
 
 fn safe_join(root: &Path, rel: &str) -> Result<PathBuf, NodeError> {
-    if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') || rel.contains(':') {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.contains('\\')
+        || rel.contains(':')
+        || rel.contains('\0')
+    {
         return Err(NodeError::InvalidInput(format!("unsafe path `{rel}`")));
     }
     let mut out = root.to_path_buf();
@@ -4751,6 +4795,148 @@ mod tests {
             "expected fresh Heartbeat before/with rejection"
         );
         assert!(saw_shard_failed, "expected NodePaused ShardFailed");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn artifact_extraction_rejects_symlinks_and_nul_paths() {
+        use compute_contracts::{
+            FailurePolicy, JobKind, JobPriority, JobState, MerkleEntry, RetryPolicy,
+            ShardStatusView,
+        };
+        use compute_crypto::build_merkle_manifest;
+
+        let dir = std::env::temp_dir().join(format!("orbyn-sym-art-{}", Uuid::new_v4()));
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&outside).expect("mkdir outside");
+
+        let data = b"hello artifact";
+        let (manifest, chunks) = build_merkle_manifest(
+            &[compute_crypto::ManifestInputFile {
+                path: "sub/out.txt",
+                executable: false,
+                data,
+            }],
+            compute_crypto::MAX_CHUNK_BYTES,
+        )
+        .expect("manifest");
+
+        // 1. safe_join rejects NUL bytes.
+        assert!(safe_join(&dir, "sub/bad\0.txt").is_err());
+
+        // 2. write_verified_entry rejects an intermediate symlink inside root.
+        let sym_root = dir.join("sym-root");
+        std::fs::create_dir_all(&sym_root).expect("mkdir sym_root");
+        std::os::unix::fs::symlink(&outside, sym_root.join("sub")).expect("symlink sub");
+        let entry: MerkleEntry = manifest.entries[0].clone();
+        let err = write_verified_entry(&sym_root, &entry, vec![chunks[0].data.clone()])
+            .expect_err("must reject intermediate symlink");
+        assert!(err.to_string().contains("symlink"), "{err}");
+
+        // 3. download_and_verify_artifacts_with_keys rejects symlinked output_dir and symlinked shard_root.
+        let cas = MemoryCas::default();
+        let job_key = JobKey::generate().expect("key");
+        let account_id = "acct-sym";
+        let job_id = "job_sym_1";
+        for chunk in &chunks {
+            let sealed = job_key
+                .seal_chunk(account_id, job_id, &chunk.data)
+                .expect("seal chunk");
+            cas.put_chunk_scoped(job_id, &chunk.digest.blake3_hex, sealed.payload.to_bytes())
+                .await
+                .expect("put chunk");
+        }
+        let sealed_manifest = job_key
+            .seal_manifest(account_id, job_id, &manifest)
+            .expect("seal manifest");
+        cas.put_chunk_scoped(
+            job_id,
+            &manifest.root_blake3_hex,
+            sealed_manifest.to_bytes(),
+        )
+        .await
+        .expect("put manifest");
+
+        let status_multi = JobStatusResponse {
+            job_id: job_id.into(),
+            submitter_device_id: "sub".into(),
+            state: JobState::Completed,
+            kind: JobKind::Fanout,
+            priority: JobPriority::Batch,
+            retry_policy: RetryPolicy::Idempotent,
+            failure_policy: FailurePolicy::FailFast,
+            manifest_digest: None,
+            sealed_manifest: String::new(),
+            wrapped_keys: Vec::new(),
+            shards: vec![
+                ShardStatusView {
+                    shard_id: "s0".into(),
+                    shard_index: 0,
+                    state: ShardState::Completed,
+                    attempt: 1,
+                    max_attempts: 2,
+                    lease_id: Some(1),
+                    assigned_device_id: Some("n1".into()),
+                    output_digest: Some(CasDigest {
+                        blake3_hex: manifest.root_blake3_hex.clone(),
+                        size_bytes: manifest.total_bytes,
+                    }),
+                    exit_code: Some(0),
+                    cache_hit: false,
+                    cached_from_job_id: None,
+                    cached_submitter_device_id: None,
+                    cached_wrapped_keys: Vec::new(),
+                },
+                ShardStatusView {
+                    shard_id: "s1".into(),
+                    shard_index: 1,
+                    state: ShardState::Completed,
+                    attempt: 1,
+                    max_attempts: 2,
+                    lease_id: None,
+                    assigned_device_id: None,
+                    output_digest: None,
+                    exit_code: Some(0),
+                    cache_hit: false,
+                    cached_from_job_id: None,
+                    cached_submitter_device_id: None,
+                    cached_wrapped_keys: Vec::new(),
+                },
+            ],
+            created_at: "2026-12-06T00:00:00Z".into(),
+            completed_at: None,
+        };
+
+        let link_out = dir.join("out-link");
+        std::os::unix::fs::symlink(&outside, &link_out).expect("symlink output_dir");
+        let err_out = download_and_verify_artifacts_with_keys(
+            &cas,
+            account_id,
+            &status_multi,
+            &job_key,
+            &link_out,
+            None,
+        )
+        .await
+        .expect_err("must reject symlinked output_dir");
+        assert!(err_out.to_string().contains("symlink"), "{err_out}");
+
+        let real_out = dir.join("real-out");
+        std::fs::create_dir_all(&real_out).expect("mkdir real_out");
+        std::os::unix::fs::symlink(&outside, real_out.join("s0")).expect("symlink shard_root");
+        let err_shard = download_and_verify_artifacts_with_keys(
+            &cas,
+            account_id,
+            &status_multi,
+            &job_key,
+            &real_out,
+            None,
+        )
+        .await
+        .expect_err("must reject symlinked shard_root");
+        assert!(err_shard.to_string().contains("symlink"), "{err_shard}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

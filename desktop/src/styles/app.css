@@ -391,7 +391,7 @@ button.search kbd {
 .cmdk-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 120;
+  z-index: 130;
   -webkit-app-region: no-drag;
   background: rgba(0, 0, 0, 0.32);
   display: flex;
@@ -1172,7 +1172,7 @@ select.field.priority-select {
   background: var(--raise);
   color: var(--t2);
   border-radius: var(--r-pill);
-  padding: var(--sp-3) var(--sp-9);
+  padding: var(--sp-4) var(--sp-9);
   font-size: var(--fs-11-5);
 }
 

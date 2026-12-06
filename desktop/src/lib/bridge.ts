@@ -747,10 +747,15 @@ export const bridge: ComputeBridge = {
             platform: "browser",
             detail: "Launch the desktop app to configure login startup.",
           },
-  setStartOnLogin: (enabled) =>
-    isDemoPreview()
-      ? demoBridge().setStartOnLogin(enabled)
-      : invoke<ServiceStatusView>("set_start_on_login", { enabled }),
+  setStartOnLogin: async (enabled) => {
+    if (isDemoPreview()) {
+      return demoBridge().setStartOnLogin(enabled);
+    }
+    if (!isTauriRuntime()) {
+      throw new Error("Launch the desktop app to configure OS login startup.");
+    }
+    return invoke<ServiceStatusView>("set_start_on_login", { enabled });
+  },
   getMcpConfig: async () =>
     isTauriRuntime() ? invoke<McpConfigSnippet>("get_mcp_config") : standardMcpConfig(),
   onPolicyUpdated: async (cb) => {

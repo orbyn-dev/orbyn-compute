@@ -28,6 +28,9 @@ use crate::worker::{
 
 pub const MAX_ID_LEN: usize = 128;
 pub const MAX_ARTIFACT_PREVIEW_BYTES: u64 = 16 * 1024;
+pub const MAX_INLINE_PREVIEWS: usize = 32;
+pub const MAX_SYNC_FILES: usize = 10_000;
+pub const MAX_SYNC_BYTES: u64 = 512 * 1024 * 1024;
 pub const DEFAULT_CONTAINER_IMAGE: &str = "alpine:3.20";
 
 /// Request payload for submitting a single-shard encrypted container job.
@@ -157,11 +160,15 @@ pub fn load_saved_job_key(data_dir: &Path, job_id: &str) -> Result<Option<JobKey
     Ok(None)
 }
 
-/// Collects regular workspace files under `root` for CAS upload, skipping VCS/build caches and symlinks.
-pub fn collect_sync_dir(
+/// Collects regular workspace files under `root` for CAS upload, enforcing bounded file count
+/// and byte caps while skipping VCS/build caches and symlinks.
+pub fn collect_sync_dir_with_limits(
     root: &Path,
     dir: &Path,
     out: &mut Vec<(String, bool, Vec<u8>)>,
+    max_files: usize,
+    max_bytes: u64,
+    total_bytes: &mut u64,
 ) -> Result<(), NodeError> {
     if root == dir {
         if !dir.exists() {
@@ -204,8 +211,20 @@ pub fn collect_sync_dir(
             continue;
         }
         if meta.is_dir() {
-            collect_sync_dir(root, &path, out)?;
+            collect_sync_dir_with_limits(root, &path, out, max_files, max_bytes, total_bytes)?;
         } else if meta.is_file() {
+            if out.len() >= max_files {
+                return Err(NodeError::InvalidInput(format!(
+                    "workspace folder exceeds max file limit ({max_files} files)"
+                )));
+            }
+            let next_bytes = total_bytes.saturating_add(meta.len());
+            if next_bytes > max_bytes {
+                return Err(NodeError::InvalidInput(format!(
+                    "workspace folder exceeds max size limit ({} MiB)",
+                    max_bytes / (1024 * 1024)
+                )));
+            }
             let rel = path.strip_prefix(root).map_err(|_| {
                 NodeError::InvalidInput("workspace file fell outside sync root".into())
             })?;
@@ -218,6 +237,15 @@ pub fn collect_sync_dir(
                 context: "read sync workspace file",
                 source,
             })?;
+            let actual_bytes =
+                total_bytes.saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
+            if actual_bytes > max_bytes {
+                return Err(NodeError::InvalidInput(format!(
+                    "workspace folder exceeds max size limit ({} MiB)",
+                    max_bytes / (1024 * 1024)
+                )));
+            }
+            *total_bytes = actual_bytes;
             #[cfg(unix)]
             let exec = {
                 use std::os::unix::fs::PermissionsExt;
@@ -229,6 +257,37 @@ pub fn collect_sync_dir(
         }
     }
     Ok(())
+}
+
+/// Collects regular workspace files under `root` for CAS upload, skipping VCS/build caches and symlinks
+/// and enforcing [`MAX_SYNC_FILES`] / [`MAX_SYNC_BYTES`].
+pub fn collect_sync_dir(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, bool, Vec<u8>)>,
+) -> Result<(), NodeError> {
+    let mut total_bytes = 0u64;
+    collect_sync_dir_with_limits(
+        root,
+        dir,
+        out,
+        MAX_SYNC_FILES,
+        MAX_SYNC_BYTES,
+        &mut total_bytes,
+    )
+}
+
+pub(crate) async fn run_blocking_io<T, F>(context: &'static str, f: F) -> Result<T, NodeError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, NodeError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|err| NodeError::Io {
+            context,
+            source: std::io::Error::other(err),
+        })?
 }
 
 fn load_identity_required(config_dir: &Path) -> Result<StoredDeviceIdentity, NodeError> {
@@ -249,7 +308,12 @@ pub async fn submit_encrypted_shards_with_clients(
 ) -> Result<(SubmitJobResponse, JobKey), NodeError> {
     let keys = identity.decode_keys()?;
     let devices = engine.list_devices(&identity.session_token).await?;
-    let _ = FilePeerCache::new(peer_cache_path).save_from_engine_devices(&devices);
+    let peer_cache_owned = peer_cache_path.to_path_buf();
+    let devices_for_cache = devices.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        FilePeerCache::new(peer_cache_owned).save_from_engine_devices(&devices_for_cache)
+    })
+    .await;
 
     let mut recipients =
         trusted_recipients_from_devices(&devices, &identity.device_id, keys.public());
@@ -270,10 +334,17 @@ pub async fn submit_encrypted_shards_with_clients(
         }
     }
 
-    let mut synced: Vec<(String, bool, Vec<u8>)> = Vec::new();
-    if let Some(sync_dir) = params.sync_dir {
-        collect_sync_dir(sync_dir, sync_dir, &mut synced)?;
-    }
+    let synced: Vec<(String, bool, Vec<u8>)> = if let Some(sync_dir) = params.sync_dir {
+        let sync_owned = sync_dir.to_path_buf();
+        run_blocking_io("collect sync workspace", move || {
+            let mut out = Vec::new();
+            collect_sync_dir(&sync_owned, &sync_owned, &mut out)?;
+            Ok(out)
+        })
+        .await?
+    } else {
+        Vec::new()
+    };
     let input_refs: Vec<ManifestInputFile<'_>> = synced
         .iter()
         .map(|(path, exec, bytes)| ManifestInputFile {
@@ -309,7 +380,13 @@ pub async fn submit_encrypted_shards_with_clients(
     )
     .await?;
     let resp = hub.submit_job(&submit_req).await?;
-    FileJobKeyStore::new(key_dir).save_key(&resp.job_id, &job_key)?;
+    let key_dir_owned = key_dir.to_path_buf();
+    let job_id_saved = resp.job_id.clone();
+    let job_key_saved = job_key.clone();
+    run_blocking_io("save job key", move || {
+        FileJobKeyStore::new(key_dir_owned).save_key(&job_id_saved, &job_key_saved)
+    })
+    .await?;
     Ok((resp, job_key))
 }
 
@@ -320,10 +397,16 @@ pub async fn submit_encrypted_shards(
     fallback_data_dir: &Path,
     params: SubmitEncryptedShardsParams<'_>,
 ) -> Result<(SubmitJobResponse, JobKey), NodeError> {
-    let identity = load_identity_required(config_dir)?;
+    let cfg = config_dir.to_path_buf();
+    let fallback = fallback_data_dir.to_path_buf();
+    let (identity, key_dir) = run_blocking_io("load local job config", move || {
+        let id = load_identity_required(&cfg)?;
+        let dir = resolve_data_dir(&cfg.join("node-policy.toml"), &fallback);
+        Ok((id, dir))
+    })
+    .await?;
     let engine = HttpEngineClient::new(&identity.engine_url)?;
     let hub = HubHttpClient::new(&identity.hub_url, &identity.session_token)?;
-    let key_dir = resolve_data_dir(&config_dir.join("node-policy.toml"), fallback_data_dir);
     let peer_cache_path = config_dir.join("known-peers.json");
     submit_encrypted_shards_with_clients(
         &identity,
@@ -336,6 +419,64 @@ pub async fn submit_encrypted_shards(
     .await
 }
 
+/// Validates and expands a user-supplied path (`~` or `~/...`), rejecting NUL bytes and rooted
+/// or traversing tilde suffixes such as `~//etc/out`, `~/C:\...`, or `~/../escape`.
+pub fn expand_safe_tilde_path(raw: &str) -> Result<PathBuf, NodeError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(NodeError::InvalidInput("path cannot be empty".into()));
+    }
+    if trimmed.contains('\0') {
+        return Err(NodeError::InvalidInput(
+            "path contains invalid NUL byte".into(),
+        ));
+    }
+    if trimmed == "~" {
+        return dirs::home_dir().ok_or_else(|| {
+            NodeError::InvalidInput("cannot expand `~`: home directory unavailable".into())
+        });
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        let rest_path = Path::new(rest);
+        if rest.starts_with('/')
+            || rest.starts_with('\\')
+            || rest.as_bytes().get(1) == Some(&b':')
+            || !rest_path.is_relative()
+            || rest_path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(NodeError::InvalidInput(format!(
+                "unsafe path after `~/`: `{trimmed}`"
+            )));
+        }
+        let home = dirs::home_dir().ok_or_else(|| {
+            NodeError::InvalidInput("cannot expand `~`: home directory unavailable".into())
+        })?;
+        return Ok(home.join(rest));
+    }
+    Ok(PathBuf::from(trimmed))
+}
+
+fn verify_sync_dir_exists(dir: &Path) -> Result<(), NodeError> {
+    if !dir.exists() {
+        return Err(NodeError::InvalidInput(format!(
+            "workspace folder `{}` does not exist",
+            dir.display()
+        )));
+    }
+    if !dir.is_dir() {
+        return Err(NodeError::InvalidInput(format!(
+            "workspace path `{}` is not a directory",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Normalized, validated fields for submitting a single-shard encrypted container job.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValidatedSingleJobRequest {
@@ -345,7 +486,7 @@ pub struct ValidatedSingleJobRequest {
     pub target_device_id: Option<String>,
 }
 
-/// Validates `req` before any network I/O and returns normalized single-shard submission components.
+/// Validates `req` syntactically (expanding safe `~/` in `sync_dir`) before disk/network I/O.
 pub fn validate_single_job_request(
     req: &SubmitEncryptedJobRequest,
 ) -> Result<ValidatedSingleJobRequest, NodeError> {
@@ -353,20 +494,8 @@ pub fn validate_single_job_request(
         return Err(NodeError::InvalidInput("command cannot be empty".into()));
     }
     let sync_dir = match req.sync_dir.as_ref() {
-        Some(dir) if !dir.as_os_str().is_empty() => {
-            if !dir.exists() {
-                return Err(NodeError::InvalidInput(format!(
-                    "workspace folder `{}` does not exist",
-                    dir.display()
-                )));
-            }
-            if !dir.is_dir() {
-                return Err(NodeError::InvalidInput(format!(
-                    "workspace path `{}` is not a directory",
-                    dir.display()
-                )));
-            }
-            Some(dir.clone())
+        Some(dir) if !dir.to_string_lossy().trim().is_empty() => {
+            Some(expand_safe_tilde_path(&dir.to_string_lossy())?)
         }
         _ => None,
     };
@@ -403,10 +532,22 @@ pub async fn submit_encrypted_job(
         sync_dir,
         target_device_id,
     } = validate_single_job_request(&req)?;
-    let identity = load_identity_required(config_dir)?;
+
+    let cfg = config_dir.to_path_buf();
+    let fallback = fallback_data_dir.to_path_buf();
+    let sync_check = sync_dir.clone();
+    let (identity, key_dir) = run_blocking_io("validate job submission config", move || {
+        if let Some(dir) = sync_check.as_deref() {
+            verify_sync_dir_exists(dir)?;
+        }
+        let id = load_identity_required(&cfg)?;
+        let dir = resolve_data_dir(&cfg.join("node-policy.toml"), &fallback);
+        Ok((id, dir))
+    })
+    .await?;
+
     let engine = HttpEngineClient::new(&identity.engine_url)?;
     let hub = HubHttpClient::new(&identity.hub_url, &identity.session_token)?;
-    let key_dir = resolve_data_dir(&config_dir.join("node-policy.toml"), fallback_data_dir);
     let peer_cache_path = config_dir.join("known-peers.json");
 
     let shard_id = "shard-0".to_string();
@@ -465,7 +606,8 @@ fn decode_utf8_preview(bytes: &[u8]) -> Option<String> {
 }
 
 /// Lists decrypted artifact entries across all completed shards of `status`, populating `preview_text`
-/// only for valid UTF-8 text files up to 16 KiB (`None` for binary or larger artifacts).
+/// only for the first [`MAX_INLINE_PREVIEWS`] valid UTF-8 text files up to 16 KiB (`None` for binary,
+/// larger, or subsequent artifacts).
 pub async fn list_job_artifacts_with_clients(
     cas: &dyn CasTransport,
     account_id: &str,
@@ -474,6 +616,7 @@ pub async fn list_job_artifacts_with_clients(
     peer_unwrapper: Option<(&str, &compute_crypto::DeviceKeys, &dyn PeerKeyResolver)>,
 ) -> Result<Vec<JobArtifactEntry>, NodeError> {
     let mut entries = Vec::new();
+    let mut inline_preview_fetches = 0usize;
     for shard in &status.shards {
         let Some((scope_job_id, effective_key, manifest)) = resolve_shard_output_manifest(
             cas,
@@ -489,7 +632,10 @@ pub async fn list_job_artifacts_with_clients(
         };
 
         for item in &manifest.entries {
-            let preview_text = if item.size_bytes <= MAX_ARTIFACT_PREVIEW_BYTES {
+            let preview_text = if item.size_bytes <= MAX_ARTIFACT_PREVIEW_BYTES
+                && inline_preview_fetches < MAX_INLINE_PREVIEWS
+            {
+                inline_preview_fetches += 1;
                 let chunk_bufs = fetch_and_verify_entry_chunks(
                     cas,
                     account_id,
@@ -554,14 +700,27 @@ pub async fn list_job_artifacts(
     job_id: &str,
 ) -> Result<Vec<JobArtifactEntry>, NodeError> {
     let job_id = validate_scope_id("job_id", job_id)?;
-    let identity = load_identity_required(config_dir)?;
-    let data_dir = resolve_data_dir(&config_dir.join("node-policy.toml"), fallback_data_dir);
+    let cfg = config_dir.to_path_buf();
+    let fallback = fallback_data_dir.to_path_buf();
+    let (identity, data_dir) = run_blocking_io("load artifact identity", move || {
+        let id = load_identity_required(&cfg)?;
+        let dir = resolve_data_dir(&cfg.join("node-policy.toml"), &fallback);
+        Ok((id, dir))
+    })
+    .await?;
+
     let hub = HubHttpClient::new(&identity.hub_url, &identity.session_token)?;
     let status = hub.get_job(job_id).await?;
     if status.shards.iter().all(|s| s.output_digest.is_none()) {
         return Ok(Vec::new());
     }
-    let job_key = require_job_key_or_cached(&data_dir, &status)?;
+    let status_for_key = status.clone();
+    let data_dir_for_key = data_dir.clone();
+    let job_key = run_blocking_io("load saved job key", move || {
+        require_job_key_or_cached(&data_dir_for_key, &status_for_key)
+    })
+    .await?;
+
     let keys = identity.decode_keys()?;
     let engine = Arc::new(HttpEngineClient::new(&identity.engine_url)?);
     let peer_keys = EnginePeerResolver::new(engine, &identity)?;
@@ -576,7 +735,7 @@ pub async fn list_job_artifacts(
 }
 
 /// Validates and resolves an artifact download directory: empty strings default to
-/// `<Downloads>/orbyn-compute-<job_id>`, leading `~/` expands to home, and `..` / NUL are rejected.
+/// `<Downloads>/orbyn-compute-<job_id>`, leading `~/` expands safely, and `..` / NUL are rejected.
 pub fn resolve_artifact_output_dir(
     job_id: &str,
     raw_output_dir: &str,
@@ -593,20 +752,8 @@ pub fn resolve_artifact_output_dir(
             .or_else(dirs::home_dir)
             .unwrap_or_else(std::env::temp_dir)
             .join(format!("orbyn-compute-{job_id}"))
-    } else if let Some(rest) = trimmed
-        .strip_prefix("~/")
-        .or_else(|| trimmed.strip_prefix("~\\"))
-    {
-        let home = dirs::home_dir().ok_or_else(|| {
-            NodeError::InvalidInput("cannot expand `~`: home directory unavailable".into())
-        })?;
-        home.join(rest)
-    } else if trimmed == "~" {
-        dirs::home_dir().ok_or_else(|| {
-            NodeError::InvalidInput("cannot expand `~`: home directory unavailable".into())
-        })?
     } else {
-        PathBuf::from(trimmed)
+        expand_safe_tilde_path(trimmed)?
     };
 
     if candidate
@@ -633,25 +780,45 @@ pub async fn download_job_artifacts(
             "artifact output directory cannot be empty".into(),
         ));
     }
-    if let Ok(meta) = std::fs::symlink_metadata(output_dir) {
-        if meta.file_type().is_symlink() {
-            return Err(NodeError::InvalidInput(
-                "refusing to write artifacts into a symlinked directory".into(),
-            ));
+    let cfg = config_dir.to_path_buf();
+    let fallback = fallback_data_dir.to_path_buf();
+    let out_check = output_dir.to_path_buf();
+    let (identity, data_dir) = run_blocking_io("validate artifact destination", move || {
+        match std::fs::symlink_metadata(&out_check) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(NodeError::InvalidInput(
+                    "refusing to write artifacts into a symlinked directory".into(),
+                ));
+            }
+            Ok(meta) if !meta.is_dir() => {
+                return Err(NodeError::InvalidInput(format!(
+                    "artifact destination `{}` exists and is not a directory",
+                    out_check.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(NodeError::Io {
+                    context: "inspect artifact destination directory",
+                    source,
+                });
+            }
         }
-        if !meta.is_dir() {
-            return Err(NodeError::InvalidInput(format!(
-                "artifact destination `{}` exists and is not a directory",
-                output_dir.display()
-            )));
-        }
-    }
+        let id = load_identity_required(&cfg)?;
+        let dir = resolve_data_dir(&cfg.join("node-policy.toml"), &fallback);
+        Ok((id, dir))
+    })
+    .await?;
 
-    let identity = load_identity_required(config_dir)?;
-    let data_dir = resolve_data_dir(&config_dir.join("node-policy.toml"), fallback_data_dir);
     let hub = HubHttpClient::new(&identity.hub_url, &identity.session_token)?;
     let status = hub.get_job(job_id).await?;
-    let job_key = require_job_key_or_cached(&data_dir, &status)?;
+    let status_for_key = status.clone();
+    let job_key = run_blocking_io("load saved job key", move || {
+        require_job_key_or_cached(&data_dir, &status_for_key)
+    })
+    .await?;
+
     let keys = identity.decode_keys()?;
     let engine = Arc::new(HttpEngineClient::new(&identity.engine_url)?);
     let peer_keys = EnginePeerResolver::new(engine, &identity)?;
@@ -733,7 +900,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_single_job_request_rejects_empty_command_bad_target_and_missing_dir() {
+    fn validate_single_job_request_rejects_empty_command_bad_target_and_bad_tilde_paths() {
         let empty = SubmitEncryptedJobRequest {
             command: Vec::new(),
             image: None,
@@ -757,17 +924,36 @@ mod tests {
         };
         assert!(validate_single_job_request(&bad_target).is_err());
 
-        let missing_dir = SubmitEncryptedJobRequest {
-            command: vec!["echo".into()],
-            sync_dir: Some(std::env::temp_dir().join(format!("missing-{}", Uuid::new_v4()))),
-            ..empty.clone()
-        };
-        assert!(validate_single_job_request(&missing_dir).is_err());
+        for bad_tilde in [
+            "~//etc/out",
+            r"~\\evil",
+            r"~/C:\out",
+            "~/../escape",
+            "bad\0",
+        ] {
+            assert!(expand_safe_tilde_path(bad_tilde).is_err(), "{bad_tilde}");
+            assert!(
+                resolve_artifact_output_dir("job_ok_1", bad_tilde).is_err(),
+                "{bad_tilde}"
+            );
+            let bad_sync = SubmitEncryptedJobRequest {
+                command: vec!["echo".into()],
+                sync_dir: Some(PathBuf::from(bad_tilde)),
+                ..empty.clone()
+            };
+            assert!(
+                validate_single_job_request(&bad_sync).is_err(),
+                "{bad_tilde}"
+            );
+        }
+
+        let missing_dir = std::env::temp_dir().join(format!("missing-{}", Uuid::new_v4()));
+        assert!(verify_sync_dir_exists(&missing_dir).is_err());
 
         let ok = SubmitEncryptedJobRequest {
             command: vec!["cargo".into(), "test".into()],
             image: None,
-            sync_dir: None,
+            sync_dir: Some(PathBuf::from("~/projects/demo")),
             priority: JobPriority::Interactive,
             target_device_id: Some("node_01".into()),
             timeout_secs: Some(300),
@@ -775,8 +961,41 @@ mod tests {
         let validated = validate_single_job_request(&ok).expect("valid");
         assert_eq!(validated.command, vec!["cargo", "test"]);
         assert_eq!(validated.image.as_deref(), Some(DEFAULT_CONTAINER_IMAGE));
-        assert!(validated.sync_dir.is_none());
+        assert!(
+            validated
+                .sync_dir
+                .as_ref()
+                .is_some_and(|p| p.ends_with(Path::new("projects").join("demo")))
+        );
         assert_eq!(validated.target_device_id.as_deref(), Some("node_01"));
+    }
+
+    #[test]
+    fn collect_sync_dir_with_limits_enforces_file_and_byte_caps() {
+        let dir = std::env::temp_dir().join(format!("orbyn-sync-cap-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(dir.join("a.txt"), b"12345").expect("write a");
+        std::fs::write(dir.join("b.txt"), b"67890").expect("write b");
+
+        let mut out = Vec::new();
+        let mut total = 0u64;
+        let err_files = collect_sync_dir_with_limits(&dir, &dir, &mut out, 1, 1024, &mut total)
+            .expect_err("file cap must fail");
+        assert!(
+            err_files.to_string().contains("max file limit"),
+            "{err_files}"
+        );
+
+        out.clear();
+        total = 0;
+        let err_bytes = collect_sync_dir_with_limits(&dir, &dir, &mut out, 10, 8, &mut total)
+            .expect_err("byte cap must fail");
+        assert!(
+            err_bytes.to_string().contains("max size limit"),
+            "{err_bytes}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -872,6 +1091,65 @@ mod tests {
         assert_eq!(
             by_path["out/large.log"].size_bytes,
             MAX_ARTIFACT_PREVIEW_BYTES + 128
+        );
+
+        // Inline auto-previews cap at MAX_INLINE_PREVIEWS (32) small entries while keeping all listed.
+        let many_payloads: Vec<(String, Vec<u8>)> = (0..35)
+            .map(|i| {
+                (
+                    format!("out/file_{i:02}.txt"),
+                    format!("line {i}").into_bytes(),
+                )
+            })
+            .collect();
+        let many_inputs: Vec<ManifestInputFile<'_>> = many_payloads
+            .iter()
+            .map(|(p, b)| ManifestInputFile {
+                path: p,
+                executable: false,
+                data: b,
+            })
+            .collect();
+        let (many_manifest, many_chunks) =
+            build_merkle_manifest(&many_inputs, MAX_CHUNK_BYTES).expect("many manifest");
+        for chunk in many_chunks {
+            let sealed = job_key
+                .seal_chunk(account_id, job_id, &chunk.data)
+                .expect("seal chunk");
+            cas.put_chunk(&chunk.digest.blake3_hex, sealed.payload.to_bytes())
+                .await
+                .expect("put chunk");
+        }
+        let sealed_many_manifest = job_key
+            .seal_manifest(account_id, job_id, &many_manifest)
+            .expect("seal many");
+        cas.put_chunk(
+            &many_manifest.root_blake3_hex,
+            sealed_many_manifest.to_bytes(),
+        )
+        .await
+        .expect("put many manifest");
+        let many_status = JobStatusResponse {
+            shards: vec![ShardStatusView {
+                output_digest: Some(CasDigest {
+                    blake3_hex: many_manifest.root_blake3_hex,
+                    size_bytes: many_manifest.total_bytes,
+                }),
+                ..status.shards[0].clone()
+            }],
+            ..status
+        };
+        let many_listed =
+            list_job_artifacts_with_clients(&cas, account_id, &many_status, &job_key, None)
+                .await
+                .expect("list 35 artifacts");
+        assert_eq!(many_listed.len(), 35);
+        assert_eq!(
+            many_listed
+                .iter()
+                .filter(|e| e.preview_text.is_some())
+                .count(),
+            MAX_INLINE_PREVIEWS
         );
     }
 }

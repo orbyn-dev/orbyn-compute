@@ -1,0 +1,710 @@
+//! Job admission, filter-then-score node placement, and LPT shard ordering.
+
+use std::cmp::Reverse;
+use std::collections::HashMap;
+
+use compute_contracts::{
+    ApiError, JobPriority, JobSpec, JobState, NodeStatus, PolitenessMode, RegisteredNode,
+    SandboxKind, ShardSpec, ShardState,
+};
+use thiserror::Error;
+
+use crate::dag::{DagError, DagPlan};
+
+/// Summary of a registered node that matches static job constraints but is currently unavailable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OfflineNodeSummary {
+    pub device_id: String,
+    pub name: String,
+    pub status: NodeStatus,
+    pub sharing_enabled: bool,
+    pub disk_pressure: bool,
+}
+
+/// Reasons a submitted job cannot be admitted to the queue.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum AdmissionError {
+    #[error("job must contain at least one shard")]
+    EmptyJob,
+    #[error("invalid shard dependency graph: {0}")]
+    InvalidDag(#[from] DagError),
+    #[error("no registered node can satisfy constraints for shard `{shard_id}`")]
+    NoCapableNode { shard_id: String },
+    #[error("all capable nodes are currently offline, paused, or under disk pressure")]
+    MatchingNodesOffline {
+        matching_nodes: Vec<OfflineNodeSummary>,
+    },
+}
+
+impl AdmissionError {
+    /// Converts the admission error into a stable HTTP/MCP [`ApiError`].
+    pub fn to_api_error(&self) -> ApiError {
+        match self {
+            Self::EmptyJob => ApiError::new("invalid_job", self.to_string()),
+            Self::InvalidDag(err) => ApiError::new("invalid_dag", err.to_string()),
+            Self::NoCapableNode { .. } => ApiError::new("no_capable_node", self.to_string()),
+            Self::MatchingNodesOffline { matching_nodes } => {
+                let details = matching_nodes
+                    .iter()
+                    .map(|n| {
+                        let reason = if n.disk_pressure {
+                            "disk_pressure".to_string()
+                        } else if !n.sharing_enabled {
+                            "sharing_disabled".to_string()
+                        } else {
+                            format!("{:?}", n.status).to_ascii_lowercase()
+                        };
+                        format!("{} ({}): {}", n.name, n.device_id, reason)
+                    })
+                    .collect();
+                ApiError::with_details("matching_nodes_offline", self.to_string(), details)
+            }
+        }
+    }
+}
+
+/// Successful admission outcome specifying initial job and per-shard states.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdmissionDecision {
+    pub job_state: JobState,
+    pub shard_states: HashMap<String, ShardState>,
+    pub dag: DagPlan,
+}
+
+/// Node placement result with deterministic score in milli-points (`1000 == 1.0`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeSelection {
+    pub device_id: String,
+    /// Score in milli-points (`100_000` = +100 cache affinity, `40_000` = +40 tier, etc.).
+    pub score_millis: i64,
+    pub warm_cache_hit: bool,
+}
+
+/// Returns true if `node` can *ever* satisfy `shard`'s hard constraints (ignoring transient
+/// `Offline`/`Paused`/`Draining`/`disk_pressure` status or currently busy headroom).
+pub fn node_can_ever_match(job: &JobSpec, shard: &ShardSpec, node: &RegisteredNode) -> bool {
+    if !node.role.can_share() || node.status == NodeStatus::Revoked {
+        return false;
+    }
+    if !job
+        .wrapped_key_recipients
+        .iter()
+        .any(|recipient| recipient == &node.device_id)
+    {
+        return false;
+    }
+
+    let c = &shard.constraints;
+    if let Some(pinned) = &c.pinned_node_id
+        && &node.device_id != pinned
+    {
+        return false;
+    }
+    if let Some(os) = &c.os
+        && !node.capabilities.os.eq_ignore_ascii_case(os)
+    {
+        return false;
+    }
+    if let Some(arch) = &c.arch
+        && !node.capabilities.arch.eq_ignore_ascii_case(arch)
+    {
+        return false;
+    }
+    for req_runtime in &c.required_runtimes {
+        let has_rt = node
+            .capabilities
+            .runtimes
+            .iter()
+            .any(|rt| rt.eq_ignore_ascii_case(req_runtime));
+        if !has_rt {
+            return false;
+        }
+    }
+    if c.gpu_required && (!node.budget.gpu_enabled || node.capabilities.gpu_devices.is_empty()) {
+        return false;
+    }
+    if c.min_vram_bytes > 0
+        && (!node.budget.gpu_enabled || node.budget.max_vram_bytes < c.min_vram_bytes)
+    {
+        return false;
+    }
+    if node.budget.max_memory_bytes < c.min_ram_bytes {
+        return false;
+    }
+    if node.budget.max_cpu_cores < c.min_cpu_cores {
+        return false;
+    }
+    if node.budget.max_storage_bytes < c.min_storage_bytes {
+        return false;
+    }
+    if !c.sandbox.is_permitted_by(node.budget.sandbox) {
+        return false;
+    }
+    if c.sandbox == SandboxKind::Container && !node.capabilities.has_container_runtime {
+        return false;
+    }
+    if c.network_bridge && !node.budget.allow_bridge_network {
+        return false;
+    }
+    if let Some(timeout_secs) = c.timeout_secs
+        && timeout_secs > node.budget.max_job_timeout_secs
+    {
+        return false;
+    }
+
+    true
+}
+
+fn node_is_currently_available(node: &RegisteredNode) -> bool {
+    node.status == NodeStatus::Ready
+        && node.budget.sharing_enabled
+        && !node.capabilities.disk_pressure
+}
+
+/// Evaluates whether `job` can be admitted given the account's registered nodes.
+///
+/// - Rejects with [`AdmissionError::NoCapableNode`] if zero registered nodes can ever satisfy a shard.
+/// - If capable nodes exist but all matching nodes are currently unavailable (`Offline`, `Paused`,
+///   `Draining`, `Connecting`, `!sharing_enabled`, or `disk_pressure`):
+///   - Rejects with [`AdmissionError::MatchingNodesOffline`] when `job.queue_timeout_secs == 0`.
+///   - Places affected shards into `ShardState::WaitingForNode` when `job.queue_timeout_secs > 0`.
+/// - Otherwise admits shards into `ShardState::Queued`.
+pub fn admit_job(
+    job: &JobSpec,
+    nodes: &[RegisteredNode],
+) -> Result<AdmissionDecision, AdmissionError> {
+    if job.shards.is_empty() {
+        return Err(AdmissionError::EmptyJob);
+    }
+    let dag = DagPlan::build(&job.shards, &job.edges)?;
+
+    let mut shard_states = HashMap::with_capacity(job.shards.len());
+    let mut any_queued = false;
+
+    for shard in &job.shards {
+        let capable: Vec<&RegisteredNode> = nodes
+            .iter()
+            .filter(|node| node_can_ever_match(job, shard, node))
+            .collect();
+
+        if capable.is_empty() {
+            return Err(AdmissionError::NoCapableNode {
+                shard_id: shard.shard_id.clone(),
+            });
+        }
+
+        let any_available = capable.iter().any(|node| node_is_currently_available(node));
+        if any_available {
+            any_queued = true;
+            shard_states.insert(shard.shard_id.clone(), ShardState::Queued);
+        } else if job.queue_timeout_secs == 0 {
+            let matching_nodes = capable
+                .into_iter()
+                .map(|n| OfflineNodeSummary {
+                    device_id: n.device_id.clone(),
+                    name: n.name.clone(),
+                    status: n.status,
+                    sharing_enabled: n.budget.sharing_enabled,
+                    disk_pressure: n.capabilities.disk_pressure,
+                })
+                .collect();
+            return Err(AdmissionError::MatchingNodesOffline { matching_nodes });
+        } else {
+            shard_states.insert(shard.shard_id.clone(), ShardState::WaitingForNode);
+        }
+    }
+
+    let job_state = if any_queued {
+        JobState::Queued
+    } else {
+        JobState::WaitingForNode
+    };
+
+    Ok(AdmissionDecision {
+        job_state,
+        shard_states,
+        dag,
+    })
+}
+
+/// Filter-then-score node placement for a single ready shard.
+///
+/// Hard filter requires:
+/// - `Ready`, `role != Client`, `sharing_enabled`, `!disk_pressure`
+/// - `device_id` present in `job.wrapped_key_recipients`
+/// - All static capability/constraint checks (`os`, `arch`, `runtimes`, `gpu`, `sandbox`, `pinned_node_id`, etc.)
+/// - Live free headroom (`free_cpu_cores`, `free_memory_bytes`, `free_vram_bytes`, `free_storage_bytes`)
+///
+/// Scoring:
+/// - `+100` (`+100_000` millis) warm cache affinity
+/// - `+40` (`+40_000` millis) tier (`Dedicated` > `IdleOnly` currently idle > `Shared`, penalizing battery unless pinned)
+/// - `+30 * free_headroom_ratio` (`0..=30_000` millis)
+/// - Deterministic tie-break on `device_id` ascending
+pub fn select_node(
+    job: &JobSpec,
+    shard: &ShardSpec,
+    nodes: &[RegisteredNode],
+) -> Option<NodeSelection> {
+    nodes
+        .iter()
+        .filter(|node| node_is_eligible_now(job, shard, node))
+        .map(|node| score_node(job, shard, node))
+        .max_by(|a, b| {
+            a.score_millis
+                .cmp(&b.score_millis)
+                .then_with(|| Reverse(&a.device_id).cmp(&Reverse(&b.device_id)))
+        })
+}
+
+fn node_is_eligible_now(job: &JobSpec, shard: &ShardSpec, node: &RegisteredNode) -> bool {
+    if !node_is_currently_available(node) || !node_can_ever_match(job, shard, node) {
+        return false;
+    }
+    let c = &shard.constraints;
+    node.budget.free_cpu_cores >= c.min_cpu_cores
+        && node.budget.free_memory_bytes >= c.min_ram_bytes
+        && node.budget.free_vram_bytes >= c.min_vram_bytes
+        && node.budget.free_storage_bytes >= c.min_storage_bytes
+}
+
+fn score_node(job: &JobSpec, shard: &ShardSpec, node: &RegisteredNode) -> NodeSelection {
+    let warm_cache_hit = has_warm_cache_hit(job, shard, node);
+    let cache_bonus: i64 = if warm_cache_hit { 100_000 } else { 0 };
+
+    let tier_score: i64 = match node.budget.politeness_mode {
+        PolitenessMode::Dedicated => 40_000,
+        PolitenessMode::IdleOnly if node.capabilities.user_idle => 30_000,
+        PolitenessMode::IdleOnly => 5_000,
+        PolitenessMode::Shared => 20_000,
+    };
+
+    let is_pinned = shard.constraints.pinned_node_id.as_deref() == Some(node.device_id.as_str());
+    let battery_penalty: i64 = if node.capabilities.on_battery && !is_pinned {
+        25_000
+    } else {
+        0
+    };
+
+    let headroom_score = free_headroom_ratio_millis(node) * 30;
+
+    NodeSelection {
+        device_id: node.device_id.clone(),
+        score_millis: cache_bonus + tier_score - battery_penalty + headroom_score,
+        warm_cache_hit,
+    }
+}
+
+fn has_warm_cache_hit(job: &JobSpec, shard: &ShardSpec, node: &RegisteredNode) -> bool {
+    if node.capabilities.warm_cas_digests.is_empty() {
+        return false;
+    }
+    if let Some(manifest) = &job.manifest_digest
+        && node
+            .capabilities
+            .warm_cas_digests
+            .iter()
+            .any(|d| d == &manifest.blake3_hex)
+    {
+        return true;
+    }
+    shard.constraints.cache_affinity_digests.iter().any(|want| {
+        node.capabilities
+            .warm_cas_digests
+            .iter()
+            .any(|have| have == want)
+    })
+}
+
+fn free_headroom_ratio_millis(node: &RegisteredNode) -> i64 {
+    let cpu_ratio = ratio_millis(
+        u64::from(node.budget.free_cpu_cores),
+        u64::from(node.budget.max_cpu_cores),
+    );
+    let mem_ratio = ratio_millis(node.budget.free_memory_bytes, node.budget.max_memory_bytes);
+    let storage_ratio = ratio_millis(
+        node.budget.free_storage_bytes,
+        node.budget.max_storage_bytes,
+    );
+    (cpu_ratio + mem_ratio + storage_ratio) / 3
+}
+
+fn ratio_millis(free: u64, max: u64) -> i64 {
+    if max == 0 {
+        return 0;
+    }
+    let clamped = free.min(max);
+    i64::try_from((clamped.saturating_mul(1000)) / max).unwrap_or(1000)
+}
+
+/// Orders shards using Longest Processing Time first (`estimated_ms DESC`) with a
+/// deterministic tie-break on `(shard_index ASC, shard_id ASC)`.
+pub fn order_shards_lpt(shards: &[ShardSpec]) -> Vec<ShardSpec> {
+    let mut ordered = shards.to_vec();
+    ordered.sort_by(|a, b| {
+        b.estimated_ms
+            .cmp(&a.estimated_ms)
+            .then_with(|| a.shard_index.cmp(&b.shard_index))
+            .then_with(|| a.shard_id.cmp(&b.shard_id))
+    });
+    ordered
+}
+
+/// Orders shards across priority tiers (`Interactive` > `Batch` > `Background`) and LPT within
+/// each priority tier.
+pub fn order_prioritized_shards(
+    items: &[(JobPriority, ShardSpec)],
+) -> Vec<(JobPriority, ShardSpec)> {
+    let mut ordered = items.to_vec();
+    ordered.sort_by(|(pa, a), (pb, b)| {
+        pb.cmp(pa)
+            .then_with(|| b.estimated_ms.cmp(&a.estimated_ms))
+            .then_with(|| a.shard_index.cmp(&b.shard_index))
+            .then_with(|| a.shard_id.cmp(&b.shard_id))
+    });
+    ordered
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use compute_contracts::{
+        CasDigest, DeviceRole, NodeBudget, NodeCapabilities, ShardConstraints,
+    };
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    fn ready_node(id: &str, mode: PolitenessMode) -> RegisteredNode {
+        RegisteredNode {
+            device_id: id.into(),
+            name: format!("name-{id}"),
+            role: DeviceRole::Node,
+            status: NodeStatus::Ready,
+            capabilities: NodeCapabilities {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                runtimes: vec!["docker".into(), "rust".into()],
+                cpu_cores: 16,
+                total_memory_bytes: 32 * GIB,
+                gpu_devices: vec![],
+                total_vram_bytes: 0,
+                on_battery: false,
+                user_idle: false,
+                disk_pressure: false,
+                has_container_runtime: true,
+                warm_cas_digests: vec![],
+            },
+            budget: NodeBudget {
+                sharing_enabled: true,
+                politeness_mode: mode,
+                max_cpu_cores: 16,
+                max_cpu_percent: 100,
+                max_memory_bytes: 32 * GIB,
+                gpu_enabled: false,
+                max_vram_bytes: 0,
+                max_storage_bytes: 100 * GIB,
+                max_job_scratch_bytes: 20 * GIB,
+                sandbox: SandboxKind::Container,
+                allow_bridge_network: false,
+                max_job_timeout_secs: 3600,
+                free_cpu_cores: 16,
+                free_memory_bytes: 32 * GIB,
+                free_vram_bytes: 0,
+                free_storage_bytes: 100 * GIB,
+            },
+        }
+    }
+
+    fn base_job(recipients: Vec<&str>) -> JobSpec {
+        JobSpec {
+            job_id: "job-1".into(),
+            account_id: "acct-1".into(),
+            submitter_device_id: "laptop-1".into(),
+            wrapped_key_recipients: recipients.into_iter().map(String::from).collect(),
+            queue_timeout_secs: 60,
+            shards: vec![ShardSpec {
+                shard_id: "s1".into(),
+                shard_index: 0,
+                estimated_ms: 5_000,
+                constraints: ShardConstraints {
+                    os: Some("linux".into()),
+                    arch: Some("x86_64".into()),
+                    min_ram_bytes: 4 * GIB,
+                    min_cpu_cores: 2,
+                    sandbox: SandboxKind::Container,
+                    ..ShardConstraints::default()
+                },
+                ..ShardSpec::default()
+            }],
+            ..JobSpec::default()
+        }
+    }
+
+    #[test]
+    fn admit_job_rejects_no_capable_node() {
+        let mut node = ready_node("n1", PolitenessMode::Dedicated);
+        node.capabilities.os = "macos".into();
+        let job = base_job(vec!["n1"]);
+        assert_eq!(
+            admit_job(&job, &[node]),
+            Err(AdmissionError::NoCapableNode {
+                shard_id: "s1".into()
+            })
+        );
+    }
+
+    #[test]
+    fn admit_job_waiting_for_node_vs_immediate_503() {
+        let mut offline = ready_node("n1", PolitenessMode::Dedicated);
+        offline.status = NodeStatus::Offline;
+
+        let wait_job = base_job(vec!["n1"]);
+        let decision = admit_job(&wait_job, std::slice::from_ref(&offline)).expect("wait");
+        assert_eq!(decision.job_state, JobState::WaitingForNode);
+        assert_eq!(
+            decision.shard_states.get("s1"),
+            Some(&ShardState::WaitingForNode)
+        );
+
+        let mut no_wait_job = wait_job;
+        no_wait_job.queue_timeout_secs = 0;
+        let err = admit_job(&no_wait_job, &[offline]).expect_err("must fail fast");
+        assert!(matches!(err, AdmissionError::MatchingNodesOffline { .. }));
+        assert_eq!(err.to_api_error().code, "matching_nodes_offline");
+    }
+
+    #[test]
+    fn admit_job_queues_when_capable_node_ready() {
+        let node = ready_node("n1", PolitenessMode::Dedicated);
+        let job = base_job(vec!["n1"]);
+        let decision = admit_job(&job, &[node]).expect("admit");
+        assert_eq!(decision.job_state, JobState::Queued);
+        assert_eq!(decision.shard_states.get("s1"), Some(&ShardState::Queued));
+    }
+
+    #[test]
+    fn select_node_excludes_non_recipients_and_client_role() {
+        let mut client = ready_node("client-1", PolitenessMode::Dedicated);
+        client.role = DeviceRole::Client;
+        let unkeyed = ready_node("new-node", PolitenessMode::Dedicated);
+        let job = base_job(vec!["other-node"]);
+
+        assert_eq!(select_node(&job, &job.shards[0], &[client, unkeyed]), None);
+    }
+
+    #[test]
+    fn select_node_scores_cache_affinity_tier_battery_and_headroom() {
+        let mut warm_shared = ready_node("n-warm", PolitenessMode::Shared);
+        warm_shared.capabilities.warm_cas_digests = vec!["abc123".into()];
+        let dedicated = ready_node("n-ded", PolitenessMode::Dedicated);
+        let mut idle = ready_node("n-idle", PolitenessMode::IdleOnly);
+        idle.capabilities.user_idle = true;
+        let mut battery = ready_node("n-bat", PolitenessMode::Dedicated);
+        battery.capabilities.on_battery = true;
+
+        let mut job = base_job(vec!["n-warm", "n-ded", "n-idle", "n-bat"]);
+        job.manifest_digest = Some(CasDigest {
+            blake3_hex: "abc123".into(),
+            size_bytes: 100,
+        });
+
+        // Warm cache (+100) beats cold dedicated (+40).
+        let picked = select_node(
+            &job,
+            &job.shards[0],
+            &[
+                battery.clone(),
+                idle.clone(),
+                dedicated.clone(),
+                warm_shared.clone(),
+            ],
+        )
+        .expect("picked");
+        assert_eq!(picked.device_id, "n-warm");
+        assert!(picked.warm_cache_hit);
+
+        // Without warm cache: Dedicated > IdleOnly (idle) > Shared > Battery Dedicated.
+        job.manifest_digest = None;
+        let picked2 = select_node(
+            &job,
+            &job.shards[0],
+            &[battery.clone(), idle.clone(), dedicated.clone()],
+        )
+        .expect("picked2");
+        assert_eq!(picked2.device_id, "n-ded");
+
+        let picked3 =
+            select_node(&job, &job.shards[0], &[battery, idle, warm_shared]).expect("picked3");
+        assert_eq!(picked3.device_id, "n-idle");
+    }
+
+    #[test]
+    fn select_node_spreads_by_headroom_and_breaks_ties_deterministically() {
+        let mut busy = ready_node("a-busy", PolitenessMode::Dedicated);
+        busy.budget.free_cpu_cores = 2;
+        busy.budget.free_memory_bytes = 4 * GIB;
+        let free = ready_node("b-free", PolitenessMode::Dedicated);
+        let job = base_job(vec!["a-busy", "b-free", "a-tie", "b-tie"]);
+
+        let picked = select_node(&job, &job.shards[0], &[busy, free]).expect("picked");
+        assert_eq!(picked.device_id, "b-free");
+
+        // Exact tie breaks lexicographically ascending by device_id.
+        let tie_b = ready_node("b-tie", PolitenessMode::Dedicated);
+        let tie_a = ready_node("a-tie", PolitenessMode::Dedicated);
+        let tie_picked = select_node(&job, &job.shards[0], &[tie_b, tie_a]).expect("tie");
+        assert_eq!(tie_picked.device_id, "a-tie");
+    }
+
+    #[test]
+    fn order_shards_lpt_orders_longest_first_with_deterministic_tie_break() {
+        let shards = vec![
+            ShardSpec {
+                shard_id: "c".into(),
+                shard_index: 2,
+                estimated_ms: 100,
+                ..ShardSpec::default()
+            },
+            ShardSpec {
+                shard_id: "a".into(),
+                shard_index: 0,
+                estimated_ms: 500,
+                ..ShardSpec::default()
+            },
+            ShardSpec {
+                shard_id: "b".into(),
+                shard_index: 1,
+                estimated_ms: 500,
+                ..ShardSpec::default()
+            },
+        ];
+        let ordered = order_shards_lpt(&shards);
+        let ids: Vec<&str> = ordered.iter().map(|s| s.shard_id.as_str()).collect();
+        assert_eq!(ids, vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn order_prioritized_shards_respects_priority_then_lpt() {
+        let items = vec![
+            (
+                JobPriority::Background,
+                ShardSpec {
+                    shard_id: "bg-long".into(),
+                    estimated_ms: 99_999,
+                    ..ShardSpec::default()
+                },
+            ),
+            (
+                JobPriority::Batch,
+                ShardSpec {
+                    shard_id: "batch-short".into(),
+                    estimated_ms: 100,
+                    ..ShardSpec::default()
+                },
+            ),
+            (
+                JobPriority::Interactive,
+                ShardSpec {
+                    shard_id: "int-short".into(),
+                    estimated_ms: 10,
+                    ..ShardSpec::default()
+                },
+            ),
+            (
+                JobPriority::Interactive,
+                ShardSpec {
+                    shard_id: "int-long".into(),
+                    estimated_ms: 500,
+                    ..ShardSpec::default()
+                },
+            ),
+        ];
+        let ordered = order_prioritized_shards(&items);
+        let ids: Vec<&str> = ordered.iter().map(|(_, s)| s.shard_id.as_str()).collect();
+        assert_eq!(ids, vec!["int-long", "int-short", "batch-short", "bg-long"]);
+    }
+
+    #[test]
+    fn pinned_battery_node_is_not_penalized_and_hard_filters_work() {
+        let mut bat_pinned = ready_node("n-bat", PolitenessMode::Dedicated);
+        bat_pinned.capabilities.on_battery = true;
+        let mains = ready_node("n-mains", PolitenessMode::Dedicated);
+
+        let mut job = base_job(vec!["n-bat", "n-mains"]);
+        job.shards[0].constraints.pinned_node_id = Some("n-bat".into());
+
+        // Pinned constraint excludes n-mains even though it is on mains.
+        let picked = select_node(&job, &job.shards[0], &[mains, bat_pinned]).expect("pinned");
+        assert_eq!(picked.device_id, "n-bat");
+
+        // GPU / runtime / disk_pressure / free_memory_bytes hard filters.
+        let mut disk_full = ready_node("n-full", PolitenessMode::Dedicated);
+        disk_full.capabilities.disk_pressure = true;
+        let mut low_ram = ready_node("n-low-ram", PolitenessMode::Dedicated);
+        low_ram.budget.free_memory_bytes = GIB;
+        let mut gpu_node = ready_node("n-gpu", PolitenessMode::Dedicated);
+        gpu_node.capabilities.gpu_devices = vec!["rtx-4090".into()];
+        gpu_node.budget.gpu_enabled = true;
+        gpu_node.budget.max_vram_bytes = 24 * GIB;
+        gpu_node.budget.free_vram_bytes = 24 * GIB;
+
+        let mut gpu_job = base_job(vec!["n-full", "n-low-ram", "n-gpu"]);
+        gpu_job.shards[0].constraints.gpu_required = true;
+        gpu_job.shards[0].constraints.min_vram_bytes = 16 * GIB;
+        let picked_gpu = select_node(
+            &gpu_job,
+            &gpu_job.shards[0],
+            &[disk_full, low_ram, gpu_node],
+        )
+        .expect("gpu");
+        assert_eq!(picked_gpu.device_id, "n-gpu");
+    }
+
+    #[test]
+    fn admit_job_mixed_queued_and_waiting_matches_state_machine_job_state() {
+        let linux_ready = ready_node("n-linux", PolitenessMode::Dedicated);
+        let mut windows_offline = ready_node("n-win", PolitenessMode::Dedicated);
+        windows_offline.capabilities.os = "windows".into();
+        windows_offline.status = NodeStatus::Offline;
+
+        let job = JobSpec {
+            job_id: "job-mixed".into(),
+            account_id: "acct-1".into(),
+            submitter_device_id: "laptop-1".into(),
+            wrapped_key_recipients: vec!["n-linux".into(), "n-win".into()],
+            queue_timeout_secs: 60,
+            shards: vec![
+                ShardSpec {
+                    shard_id: "s-linux".into(),
+                    constraints: ShardConstraints {
+                        os: Some("linux".into()),
+                        ..ShardConstraints::default()
+                    },
+                    ..ShardSpec::default()
+                },
+                ShardSpec {
+                    shard_id: "s-win".into(),
+                    constraints: ShardConstraints {
+                        os: Some("windows".into()),
+                        ..ShardConstraints::default()
+                    },
+                    ..ShardSpec::default()
+                },
+            ],
+            ..JobSpec::default()
+        };
+
+        let decision = admit_job(&job, &[linux_ready, windows_offline]).expect("admit mixed");
+        assert_eq!(decision.job_state, JobState::Queued);
+        assert_eq!(
+            decision.shard_states.get("s-linux"),
+            Some(&ShardState::Queued)
+        );
+        assert_eq!(
+            decision.shard_states.get("s-win"),
+            Some(&ShardState::WaitingForNode)
+        );
+
+        let sm = crate::state::JobStateMachine::new(job, decision.shard_states).expect("sm");
+        assert_eq!(sm.job_state(), decision.job_state);
+    }
+}

@@ -1,0 +1,6 @@
+//! Pure domain logic for `orbyn-compute` with zero OS, disk, or network I/O.
+
+pub mod dag;
+pub mod policy;
+pub mod scheduler;
+pub mod state;

@@ -1,0 +1,717 @@
+//! Pure end-to-end encryption, X25519/Ed25519 key wrapping, and BLAKE3 CAS framing.
+//!
+//! Zero OS, disk, or network I/O is performed in this crate.
+
+pub mod cas;
+
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use compute_contracts::{CasDigest, MerkleManifest};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use hkdf::Hkdf;
+use sha2::Sha256;
+use subtle::ConstantTimeEq;
+use thiserror::Error;
+use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+pub use cas::{
+    CasIntegrityError, MAX_CHUNK_BYTES, ManifestInputFile, PlainChunk, build_merkle_manifest,
+    chunk_bytes, compress_chunk, decompress_chunk, verify_chunk_bytes, verify_file_chunks,
+    verify_merkle_manifest,
+};
+
+/// Length of an XChaCha20-Poly1305 nonce in bytes.
+pub const NONCE_LEN: usize = 24;
+
+/// AEAD context for encrypted CAS chunks (`<= 8 MiB`).
+pub const CONTEXT_CHUNK_V1: &str = "orbyn/compute/chunk/v1";
+/// AEAD context for encrypted workspace/artifact [`MerkleManifest`] payloads.
+pub const CONTEXT_MANIFEST_V1: &str = "orbyn/compute/manifest/v1";
+/// AEAD context for encrypted streaming log frames.
+pub const CONTEXT_LOG_V1: &str = "orbyn/compute/log/v1";
+/// Domain-separation context for X25519 + HKDF-SHA256 + Ed25519 job key wrapping.
+pub const CONTEXT_WRAP_V1: &str = "orbyn/compute/wrap/v1";
+
+/// Errors raised during key generation, sealing, opening, signing, or key wrapping.
+/// Error strings never contain secret key material or plaintext.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum CryptoError {
+    #[error("the system random source failed")]
+    Random,
+    #[error(
+        "ciphertext could not be opened: wrong key, wrong context, wrong AAD, or tampered bytes"
+    )]
+    Open,
+    #[error("signature verification failed")]
+    Signature,
+    #[error("invalid cryptographic key bytes")]
+    InvalidKey,
+    #[error("key derivation failed")]
+    Derive,
+    #[error("CAS integrity error: {0}")]
+    Cas(#[from] CasIntegrityError),
+}
+
+fn random<const N: usize>() -> Result<[u8; N], CryptoError> {
+    let mut bytes = [0u8; N];
+    getrandom::fill(&mut bytes).map_err(|_| CryptoError::Random)?;
+    Ok(bytes)
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    bool::from(a.ct_eq(b))
+}
+
+/// Joins a domain-separation `context` and `aad` with a length prefix so distinct
+/// `(context, aad)` pairs never collide.
+pub(crate) fn bind_context(context: &str, aad: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + context.len() + aad.len());
+    out.extend_from_slice(&(context.len() as u64).to_be_bytes());
+    out.extend_from_slice(context.as_bytes());
+    out.extend_from_slice(aad);
+    out
+}
+
+fn push_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+    out.extend_from_slice(bytes);
+}
+
+/// Canonical AAD for chunk sealing/opening: `(account_id, job_id_or_scope, blake3_hex)`.
+pub fn chunk_aad(account_id: &str, scope: &str, blake3_hex: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(24 + account_id.len() + scope.len() + blake3_hex.len());
+    push_len_prefixed(&mut out, account_id.as_bytes());
+    push_len_prefixed(&mut out, scope.as_bytes());
+    push_len_prefixed(&mut out, blake3_hex.as_bytes());
+    out
+}
+
+/// Canonical AAD for manifest sealing/opening: `(account_id, job_id_or_scope, root_blake3_hex)`.
+pub fn manifest_aad(account_id: &str, scope: &str, root_blake3_hex: &str) -> Vec<u8> {
+    chunk_aad(account_id, scope, root_blake3_hex)
+}
+
+/// Canonical AAD for log frame sealing/opening: `(job_id, shard_id, lease_id, seq)`.
+pub fn log_frame_aad(job_id: &str, shard_id: &str, lease_id: u64, seq: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(32 + job_id.len() + shard_id.len());
+    push_len_prefixed(&mut out, job_id.as_bytes());
+    push_len_prefixed(&mut out, shard_id.as_bytes());
+    out.extend_from_slice(&lease_id.to_be_bytes());
+    out.extend_from_slice(&seq.to_be_bytes());
+    out
+}
+
+/// Ciphertext paired with its 24-byte XChaCha20-Poly1305 nonce.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SealedPayload {
+    pub nonce: [u8; NONCE_LEN],
+    pub ciphertext: Vec<u8>,
+}
+
+impl SealedPayload {
+    /// Serializes as `nonce (24 bytes) || ciphertext`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(NONCE_LEN + self.ciphertext.len());
+        out.extend_from_slice(&self.nonce);
+        out.extend_from_slice(&self.ciphertext);
+        out
+    }
+
+    /// Deserializes from `nonce (24 bytes) || ciphertext`.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
+        if bytes.len() < NONCE_LEN {
+            return Err(CryptoError::Open);
+        }
+        let (nonce_slice, ciphertext) = bytes.split_at(NONCE_LEN);
+        let nonce: [u8; NONCE_LEN] = nonce_slice.try_into().map_err(|_| CryptoError::Open)?;
+        Ok(Self {
+            nonce,
+            ciphertext: ciphertext.to_vec(),
+        })
+    }
+}
+
+/// Sealed CAS chunk along with its plaintext [`CasDigest`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SealedChunk {
+    pub digest: CasDigest,
+    pub payload: SealedPayload,
+}
+
+/// 256-bit per-job symmetric key for XChaCha20-Poly1305. Zeroized on drop with redacted Debug.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct JobKey([u8; 32]);
+
+impl PartialEq for JobKey {
+    fn eq(&self, other: &Self) -> bool {
+        constant_time_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for JobKey {}
+
+impl std::fmt::Debug for JobKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JobKey(..)")
+    }
+}
+
+impl JobKey {
+    /// Generates a fresh random 256-bit job key.
+    pub fn generate() -> Result<Self, CryptoError> {
+        Ok(Self(random()?))
+    }
+
+    /// Wraps raw 32-byte key material.
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// Exposes the raw 32-byte key material.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    fn cipher(&self) -> XChaCha20Poly1305 {
+        XChaCha20Poly1305::new(&self.0.into())
+    }
+
+    /// Seals `plaintext` under `context` and `aad` using XChaCha20-Poly1305.
+    pub fn seal(
+        &self,
+        context: &str,
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Result<SealedPayload, CryptoError> {
+        let nonce: [u8; NONCE_LEN] = random()?;
+        let bound = bind_context(context, aad);
+        let ciphertext = self
+            .cipher()
+            .encrypt(
+                &XNonce::from(nonce),
+                Payload {
+                    msg: plaintext,
+                    aad: &bound,
+                },
+            )
+            .map_err(|_| CryptoError::Open)?;
+        Ok(SealedPayload { nonce, ciphertext })
+    }
+
+    /// Opens a [`SealedPayload`] created by [`JobKey::seal`] with the matching `context` and `aad`.
+    pub fn open(
+        &self,
+        context: &str,
+        aad: &[u8],
+        sealed: &SealedPayload,
+    ) -> Result<Vec<u8>, CryptoError> {
+        let bound = bind_context(context, aad);
+        self.cipher()
+            .decrypt(
+                &XNonce::from(sealed.nonce),
+                Payload {
+                    msg: &sealed.ciphertext,
+                    aad: &bound,
+                },
+            )
+            .map_err(|_| CryptoError::Open)
+    }
+
+    /// Compresses (zstd) and seals a `<= 8 MiB` CAS chunk under [`CONTEXT_CHUNK_V1`].
+    pub fn seal_chunk(
+        &self,
+        account_id: &str,
+        scope: &str,
+        plaintext: &[u8],
+    ) -> Result<SealedChunk, CryptoError> {
+        if plaintext.len() > MAX_CHUNK_BYTES {
+            return Err(CasIntegrityError::ChunkTooLarge {
+                size: plaintext.len(),
+                max: MAX_CHUNK_BYTES,
+            }
+            .into());
+        }
+        let blake3_hex = blake3::hash(plaintext).to_hex().to_string();
+        let compressed = compress_chunk(plaintext)?;
+        let aad = chunk_aad(account_id, scope, &blake3_hex);
+        let payload = self.seal(CONTEXT_CHUNK_V1, &aad, &compressed)?;
+        Ok(SealedChunk {
+            digest: CasDigest {
+                blake3_hex,
+                size_bytes: plaintext.len() as u64,
+            },
+            payload,
+        })
+    }
+
+    /// Opens, decompresses, and verifies the BLAKE3 digest of a CAS chunk sealed with [`JobKey::seal_chunk`].
+    pub fn open_chunk(
+        &self,
+        account_id: &str,
+        scope: &str,
+        expected_blake3_hex: &str,
+        sealed: &SealedPayload,
+    ) -> Result<Vec<u8>, CryptoError> {
+        let aad = chunk_aad(account_id, scope, expected_blake3_hex);
+        let compressed = self.open(CONTEXT_CHUNK_V1, &aad, sealed)?;
+        let plaintext = decompress_chunk(&compressed)?;
+        let actual_hex = blake3::hash(&plaintext).to_hex().to_string();
+        if !constant_time_eq(actual_hex.as_bytes(), expected_blake3_hex.as_bytes()) {
+            return Err(CasIntegrityError::DigestMismatch {
+                expected: expected_blake3_hex.to_string(),
+                actual: actual_hex,
+            }
+            .into());
+        }
+        Ok(plaintext)
+    }
+
+    /// Verifies and seals a [`MerkleManifest`] under [`CONTEXT_MANIFEST_V1`].
+    pub fn seal_manifest(
+        &self,
+        account_id: &str,
+        scope: &str,
+        manifest: &MerkleManifest,
+    ) -> Result<SealedPayload, CryptoError> {
+        verify_merkle_manifest(manifest)?;
+        let json = serde_json::to_vec(manifest)
+            .map_err(|_| CryptoError::Cas(CasIntegrityError::InvalidManifestEncoding))?;
+        let aad = manifest_aad(account_id, scope, &manifest.root_blake3_hex);
+        self.seal(CONTEXT_MANIFEST_V1, &aad, &json)
+    }
+
+    /// Opens and verifies a [`MerkleManifest`] sealed under [`CONTEXT_MANIFEST_V1`].
+    pub fn open_manifest(
+        &self,
+        account_id: &str,
+        scope: &str,
+        expected_root_hex: &str,
+        sealed: &SealedPayload,
+    ) -> Result<MerkleManifest, CryptoError> {
+        let aad = manifest_aad(account_id, scope, expected_root_hex);
+        let bytes = self.open(CONTEXT_MANIFEST_V1, &aad, sealed)?;
+        let manifest: MerkleManifest = serde_json::from_slice(&bytes)
+            .map_err(|_| CryptoError::Cas(CasIntegrityError::InvalidManifestEncoding))?;
+        verify_merkle_manifest(&manifest)?;
+        if !constant_time_eq(
+            manifest.root_blake3_hex.as_bytes(),
+            expected_root_hex.as_bytes(),
+        ) {
+            return Err(CasIntegrityError::RootMismatch {
+                expected: expected_root_hex.to_string(),
+                actual: manifest.root_blake3_hex,
+            }
+            .into());
+        }
+        Ok(manifest)
+    }
+
+    /// Seals a log frame under [`CONTEXT_LOG_V1`] bound to `(job_id, shard_id, lease_id, seq)`.
+    pub fn seal_log_frame(
+        &self,
+        job_id: &str,
+        shard_id: &str,
+        lease_id: u64,
+        seq: u64,
+        frame: &[u8],
+    ) -> Result<SealedPayload, CryptoError> {
+        let aad = log_frame_aad(job_id, shard_id, lease_id, seq);
+        self.seal(CONTEXT_LOG_V1, &aad, frame)
+    }
+
+    /// Opens a log frame sealed under [`CONTEXT_LOG_V1`].
+    pub fn open_log_frame(
+        &self,
+        job_id: &str,
+        shard_id: &str,
+        lease_id: u64,
+        seq: u64,
+        sealed: &SealedPayload,
+    ) -> Result<Vec<u8>, CryptoError> {
+        let aad = log_frame_aad(job_id, shard_id, lease_id, seq);
+        self.open(CONTEXT_LOG_V1, &aad, sealed)
+    }
+}
+
+/// Device cryptographic identity (Ed25519 signing + X25519 key agreement).
+pub struct DeviceKeys {
+    signing: SigningKey,
+    agreement: StaticSecret,
+}
+
+impl std::fmt::Debug for DeviceKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DeviceKeys(..)")
+    }
+}
+
+/// Public half of [`DeviceKeys`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DevicePublic {
+    pub signing: [u8; 32],
+    pub agreement: [u8; 32],
+}
+
+impl DeviceKeys {
+    /// Generates a new Ed25519 + X25519 device keypair.
+    pub fn generate() -> Result<Self, CryptoError> {
+        let signing = SigningKey::from_bytes(&random()?);
+        let agreement = StaticSecret::from(random::<32>()?);
+        Ok(Self { signing, agreement })
+    }
+
+    /// Returns the public keys of this device.
+    pub fn public(&self) -> DevicePublic {
+        DevicePublic {
+            signing: self.signing.verifying_key().to_bytes(),
+            agreement: PublicKey::from(&self.agreement).to_bytes(),
+        }
+    }
+
+    /// Exports the 64 secret key bytes (`signing || agreement`) in a zeroizing wrapper.
+    pub fn to_bytes(&self) -> Zeroizing<[u8; 64]> {
+        let mut out = Zeroizing::new([0u8; 64]);
+        out[..32].copy_from_slice(&self.signing.to_bytes());
+        out[32..].copy_from_slice(self.agreement.as_bytes());
+        out
+    }
+
+    /// Restores [`DeviceKeys`] from 64 secret bytes created by [`DeviceKeys::to_bytes`].
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
+        if bytes.len() != 64 {
+            return Err(CryptoError::InvalidKey);
+        }
+        let mut signing = Zeroizing::new([0u8; 32]);
+        signing.copy_from_slice(&bytes[..32]);
+        let mut agreement = Zeroizing::new([0u8; 32]);
+        agreement.copy_from_slice(&bytes[32..]);
+        Ok(Self {
+            signing: SigningKey::from_bytes(&signing),
+            agreement: StaticSecret::from(*agreement),
+        })
+    }
+
+    /// Signs `message` under length-prefixed `context`.
+    pub fn sign(&self, context: &str, message: &[u8]) -> [u8; 64] {
+        self.signing
+            .sign(&bind_context(context, message))
+            .to_bytes()
+    }
+}
+
+/// Verifies an Ed25519 signature created by [`DeviceKeys::sign`].
+pub fn verify_signature(
+    signer: &DevicePublic,
+    context: &str,
+    message: &[u8],
+    signature: &[u8; 64],
+) -> Result<(), CryptoError> {
+    let key = VerifyingKey::from_bytes(&signer.signing).map_err(|_| CryptoError::InvalidKey)?;
+    key.verify_strict(
+        &bind_context(context, message),
+        &Signature::from_bytes(signature),
+    )
+    .map_err(|_| CryptoError::Signature)
+}
+
+/// A [`JobKey`] sealed to a recipient device with one-time X25519 + HKDF-SHA256 and
+/// signed by the sender's Ed25519 key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WrappedJobKey {
+    pub ephemeral: [u8; 32],
+    pub sealed: SealedPayload,
+    pub signature: [u8; 64],
+}
+
+fn derive_wrapping_key(
+    shared: &[u8; 32],
+    ephemeral: &[u8; 32],
+    recipient_agreement: &[u8; 32],
+    context: &str,
+) -> Result<JobKey, CryptoError> {
+    let mut salt = [0u8; 64];
+    salt[..32].copy_from_slice(ephemeral);
+    salt[32..].copy_from_slice(recipient_agreement);
+    let hk = Hkdf::<Sha256>::new(Some(&salt), shared);
+    let mut okm = Zeroizing::new([0u8; 32]);
+    hk.expand(context.as_bytes(), okm.as_mut())
+        .map_err(|_| CryptoError::Derive)?;
+    Ok(JobKey(*okm))
+}
+
+fn wrap_transcript(
+    ephemeral: &[u8; 32],
+    recipient: &DevicePublic,
+    label: &[u8],
+    sealed: &SealedPayload,
+) -> Vec<u8> {
+    let mut out =
+        Vec::with_capacity(32 + 64 + 8 + label.len() + NONCE_LEN + sealed.ciphertext.len());
+    out.extend_from_slice(ephemeral);
+    out.extend_from_slice(&recipient.agreement);
+    out.extend_from_slice(&recipient.signing);
+    push_len_prefixed(&mut out, label);
+    out.extend_from_slice(&sealed.to_bytes());
+    out
+}
+
+/// Wraps `job_key` from `sender` to `recipient` under `context` (typically [`CONTEXT_WRAP_V1`])
+/// and `label` (e.g. `job_id` bytes).
+pub fn wrap_job_key(
+    sender: &DeviceKeys,
+    recipient: &DevicePublic,
+    context: &str,
+    label: &[u8],
+    job_key: &JobKey,
+) -> Result<WrappedJobKey, CryptoError> {
+    let ephemeral_secret = StaticSecret::from(random::<32>()?);
+    let ephemeral = PublicKey::from(&ephemeral_secret).to_bytes();
+    let shared = ephemeral_secret.diffie_hellman(&PublicKey::from(recipient.agreement));
+    if !shared.was_contributory() {
+        return Err(CryptoError::InvalidKey);
+    }
+    let wrap = derive_wrapping_key(shared.as_bytes(), &ephemeral, &recipient.agreement, context)?;
+    let sealed = wrap.seal(context, label, job_key.as_bytes())?;
+    let signature = sender.sign(
+        context,
+        &wrap_transcript(&ephemeral, recipient, label, &sealed),
+    );
+    Ok(WrappedJobKey {
+        ephemeral,
+        sealed,
+        signature,
+    })
+}
+
+/// Verifies `sender`'s signature and unwraps `wrapped` using `recipient`'s private X25519 key.
+pub fn unwrap_job_key(
+    recipient: &DeviceKeys,
+    sender: &DevicePublic,
+    context: &str,
+    label: &[u8],
+    wrapped: &WrappedJobKey,
+) -> Result<JobKey, CryptoError> {
+    let me = recipient.public();
+    verify_signature(
+        sender,
+        context,
+        &wrap_transcript(&wrapped.ephemeral, &me, label, &wrapped.sealed),
+        &wrapped.signature,
+    )?;
+    let shared = recipient
+        .agreement
+        .diffie_hellman(&PublicKey::from(wrapped.ephemeral));
+    if !shared.was_contributory() {
+        return Err(CryptoError::InvalidKey);
+    }
+    let wrap = derive_wrapping_key(
+        shared.as_bytes(),
+        &wrapped.ephemeral,
+        &me.agreement,
+        context,
+    )?;
+    let bytes = Zeroizing::new(wrap.open(context, label, &wrapped.sealed)?);
+    let key: [u8; 32] = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| CryptoError::InvalidKey)?;
+    Ok(JobKey(key))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type R = Result<(), CryptoError>;
+
+    #[test]
+    fn job_key_debug_is_redacted() -> R {
+        let key = JobKey::generate()?;
+        assert_eq!(format!("{key:?}"), "JobKey(..)");
+        let dev = DeviceKeys::generate()?;
+        assert_eq!(format!("{dev:?}"), "DeviceKeys(..)");
+        Ok(())
+    }
+
+    #[test]
+    fn seal_open_round_trip_and_aad_context_isolation() -> R {
+        let key = JobKey::generate()?;
+        let sealed = key.seal(CONTEXT_CHUNK_V1, b"acct:job:hash", b"hello")?;
+        assert_eq!(
+            key.open(CONTEXT_CHUNK_V1, b"acct:job:hash", &sealed)?,
+            b"hello"
+        );
+
+        // Wrong context
+        assert_eq!(
+            key.open(CONTEXT_MANIFEST_V1, b"acct:job:hash", &sealed),
+            Err(CryptoError::Open)
+        );
+        // Wrong AAD
+        assert_eq!(
+            key.open(CONTEXT_CHUNK_V1, b"other", &sealed),
+            Err(CryptoError::Open)
+        );
+        // Context/AAD boundary cannot be shifted
+        let shifted = key.seal("ab", b"c", b"x")?;
+        assert_eq!(key.open("a", b"bc", &shifted), Err(CryptoError::Open));
+
+        // Tampered ciphertext
+        let mut tampered = sealed;
+        tampered.ciphertext[0] ^= 0xff;
+        assert_eq!(
+            key.open(CONTEXT_CHUNK_V1, b"acct:job:hash", &tampered),
+            Err(CryptoError::Open)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn chunk_manifest_and_log_frame_round_trip() -> R {
+        let key = JobKey::generate()?;
+        let data = b"fn main() { println!(\"hello\"); }\n".repeat(64);
+        let sealed_chunk = key.seal_chunk("acct-1", "job-1", &data)?;
+        assert_eq!(
+            key.open_chunk(
+                "acct-1",
+                "job-1",
+                &sealed_chunk.digest.blake3_hex,
+                &sealed_chunk.payload
+            )?,
+            data
+        );
+        // Wrong expected digest fails AEAD open before decompression
+        assert_eq!(
+            key.open_chunk("acct-1", "job-1", &"0".repeat(64), &sealed_chunk.payload),
+            Err(CryptoError::Open)
+        );
+
+        let (manifest, _) = build_merkle_manifest(
+            &[ManifestInputFile {
+                path: "src/main.rs",
+                executable: false,
+                data: &data,
+            }],
+            MAX_CHUNK_BYTES,
+        )?;
+        let sealed_manifest = key.seal_manifest("acct-1", "job-1", &manifest)?;
+        let opened_manifest = key.open_manifest(
+            "acct-1",
+            "job-1",
+            &manifest.root_blake3_hex,
+            &sealed_manifest,
+        )?;
+        assert_eq!(opened_manifest, manifest);
+
+        let sealed_log = key.seal_log_frame("job-1", "s1", 7, 1, b"compiling...")?;
+        assert_eq!(
+            key.open_log_frame("job-1", "s1", 7, 1, &sealed_log)?,
+            b"compiling..."
+        );
+        // Wrong lease_id or seq rejected
+        assert_eq!(
+            key.open_log_frame("job-1", "s1", 8, 1, &sealed_log),
+            Err(CryptoError::Open)
+        );
+        assert_eq!(
+            key.open_log_frame("job-1", "s1", 7, 2, &sealed_log),
+            Err(CryptoError::Open)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn wrap_and_unwrap_rejects_wrong_sender_recipient_context_or_tamper() -> R {
+        let sender = DeviceKeys::generate()?;
+        let recipient = DeviceKeys::generate()?;
+        let other = DeviceKeys::generate()?;
+        let job_key = JobKey::generate()?;
+        let label = b"job-42";
+
+        let wrapped = wrap_job_key(
+            &sender,
+            &recipient.public(),
+            CONTEXT_WRAP_V1,
+            label,
+            &job_key,
+        )?;
+        let unwrapped = unwrap_job_key(
+            &recipient,
+            &sender.public(),
+            CONTEXT_WRAP_V1,
+            label,
+            &wrapped,
+        )?;
+        assert_eq!(unwrapped, job_key);
+
+        // Wrong sender
+        assert_eq!(
+            unwrap_job_key(
+                &recipient,
+                &other.public(),
+                CONTEXT_WRAP_V1,
+                label,
+                &wrapped
+            ),
+            Err(CryptoError::Signature)
+        );
+        // Wrong recipient
+        assert_eq!(
+            unwrap_job_key(&other, &sender.public(), CONTEXT_WRAP_V1, label, &wrapped),
+            Err(CryptoError::Signature)
+        );
+        // Wrong context
+        assert_eq!(
+            unwrap_job_key(
+                &recipient,
+                &sender.public(),
+                "orbyn/compute/other/v1",
+                label,
+                &wrapped
+            ),
+            Err(CryptoError::Signature)
+        );
+        // Wrong label
+        assert_eq!(
+            unwrap_job_key(
+                &recipient,
+                &sender.public(),
+                CONTEXT_WRAP_V1,
+                b"job-99",
+                &wrapped
+            ),
+            Err(CryptoError::Signature)
+        );
+        // Tampered ciphertext
+        let mut tampered = wrapped.clone();
+        tampered.sealed.ciphertext[0] ^= 1;
+        assert_eq!(
+            unwrap_job_key(
+                &recipient,
+                &sender.public(),
+                CONTEXT_WRAP_V1,
+                label,
+                &tampered
+            ),
+            Err(CryptoError::Signature)
+        );
+        // Tampered ephemeral key
+        let mut bad_ephemeral = wrapped;
+        bad_ephemeral.ephemeral[0] ^= 1;
+        assert_eq!(
+            unwrap_job_key(
+                &recipient,
+                &sender.public(),
+                CONTEXT_WRAP_V1,
+                label,
+                &bad_ephemeral
+            ),
+            Err(CryptoError::Signature)
+        );
+        Ok(())
+    }
+}

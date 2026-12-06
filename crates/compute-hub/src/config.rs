@@ -54,6 +54,7 @@ pub struct HubConfig {
     pub ws_idle_secs: u64,
     pub session_recheck_secs: u64,
     pub max_queued_jobs: u32,
+    pub web_dist_dir: Option<PathBuf>,
 }
 
 impl fmt::Debug for HubConfig {
@@ -80,6 +81,7 @@ impl fmt::Debug for HubConfig {
             .field("ws_idle_secs", &self.ws_idle_secs)
             .field("session_recheck_secs", &self.session_recheck_secs)
             .field("max_queued_jobs", &self.max_queued_jobs)
+            .field("web_dist_dir", &self.web_dist_dir)
             .finish()
     }
 }
@@ -135,15 +137,22 @@ impl HubConfig {
             "COMPUTE_CAS_TTL_SECS",
         )?;
 
-        let allowed_origins = non_empty("COMPUTE_ALLOWED_ORIGINS")
-            .map(|raw| {
-                raw.split(',')
-                    .map(str::trim)
+        let mut allowed_origins = Vec::new();
+        for env_name in ["COMPUTE_CORS_ORIGINS", "COMPUTE_ALLOWED_ORIGINS"] {
+            if let Some(raw) = non_empty(env_name) {
+                for origin in raw
+                    .split(',')
+                    .map(|s| s.trim().trim_end_matches('/'))
                     .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
+                {
+                    if !allowed_origins.iter().any(|existing| existing == origin) {
+                        allowed_origins.push(origin.to_owned());
+                    }
+                }
+            }
+        }
+
+        let web_dist_dir = non_empty("COMPUTE_WEB_DIST_DIR").map(PathBuf::from);
 
         let client_ip_header = non_empty("COMPUTE_CLIENT_IP_HEADER");
         let engine_internal_token = non_empty("ORBYN_ENGINE_INTERNAL_TOKEN");
@@ -211,6 +220,7 @@ impl HubConfig {
             ws_idle_secs,
             session_recheck_secs,
             max_queued_jobs,
+            web_dist_dir,
         })
     }
 
@@ -293,6 +303,31 @@ mod tests {
         assert_eq!(cfg.cas_max_bytes, 50 * 1024 * 1024 * 1024);
         assert_eq!(cfg.cas_ttl_secs, 7 * 24 * 3600);
         assert_eq!(cfg.max_queued_jobs, 64);
+        assert_eq!(cfg.web_dist_dir, None);
+
+        let web_map: HashMap<&str, &str> = HashMap::from([
+            ("COMPUTE_DATABASE_URL", "postgres://user:pass@db/app"),
+            ("ORBYN_ENGINE_INTERNAL_URL", "http://server:8082"),
+            (
+                "COMPUTE_CORS_ORIGINS",
+                "https://compute.orbyn.dev/, https://pages.dev",
+            ),
+            ("COMPUTE_ALLOWED_ORIGINS", "https://compute.orbyn.dev"),
+            ("COMPUTE_WEB_DIST_DIR", "/srv/compute-web/dist"),
+        ]);
+        let web_cfg =
+            HubConfig::from_lookup(|k| web_map.get(k).map(|v| (*v).to_owned())).expect("web cfg");
+        assert_eq!(
+            web_cfg.allowed_origins,
+            vec![
+                "https://compute.orbyn.dev".to_owned(),
+                "https://pages.dev".to_owned(),
+            ]
+        );
+        assert_eq!(
+            web_cfg.web_dist_dir,
+            Some(PathBuf::from("/srv/compute-web/dist"))
+        );
 
         let dbg = format!("{cfg:?}");
         assert!(!dbg.contains("supersecret"));

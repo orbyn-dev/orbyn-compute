@@ -153,6 +153,7 @@ async fn setup_harness(node_b_runner: Arc<dyn SandboxRunner>) -> TestHarness {
         ws_idle_secs: 90,
         session_recheck_secs: 30,
         max_queued_jobs: 64,
+        web_dist_dir: None,
     };
 
     let pool: PgPool = compute_hub::connect_pool(&config)

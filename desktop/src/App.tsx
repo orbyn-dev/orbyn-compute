@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Icon, type IconName } from "./components/Icon";
 import { endBoot } from "./lib/bootSplash";
-import { bridge, isTauriRuntime, type ComputeBridge } from "./lib/bridge";
+import { bridge, getRuntimeMode, isTauriRuntime, type ComputeBridge } from "./lib/bridge";
 import {
   emitOsNotification,
   readNotificationsEnabled,
@@ -17,11 +17,11 @@ import {
   type DarkTheme,
   type ThemeChoice,
 } from "./lib/theme";
-import type { DaemonStatusView } from "./lib/types";
+import type { DaemonStatusView, RuntimeMode } from "./lib/types";
 import { FleetView } from "./views/FleetView";
 import { JobsView } from "./views/JobsView";
 import { MachineView } from "./views/MachineView";
-import { SettingsView } from "./views/SettingsView";
+import { SettingsView, type SettingsSection } from "./views/SettingsView";
 
 export type NavTab = "fleet" | "machine" | "jobs" | "settings";
 
@@ -91,8 +91,21 @@ function resetScrollTop(el: Element | null): void {
   }
 }
 
-export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
-  const [tab, setTab] = useState<NavTab>("machine");
+export function App({
+  bridgeApi = bridge,
+  runtimeMode,
+}: {
+  bridgeApi?: ComputeBridge;
+  runtimeMode?: RuntimeMode;
+}) {
+  const effectiveMode: RuntimeMode =
+    runtimeMode ?? (bridgeApi === bridge ? getRuntimeMode() : "desktop");
+  const webMode = effectiveMode === "web";
+  const [tab, setTab] = useState<NavTab>(() => (webMode ? "fleet" : "machine"));
+  const [settingsNavRequest, setSettingsNavRequest] = useState<{
+    section: SettingsSection;
+    nonce: number;
+  }>({ section: "account", nonce: 0 });
   const [daemon, setDaemon] = useState<DaemonStatusView | null>(null);
   const [daemonError, setDaemonError] = useState<string | null>(null);
   const [themeChoice, setThemeChoice] = useState<ThemeChoice>(() => readStoredChoice());
@@ -126,6 +139,12 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
       setRunJobSignal(0);
     }
   }, [tab, runJobSignal]);
+
+  useEffect(() => {
+    if (webMode && tab === "machine") {
+      setTab("fleet");
+    }
+  }, [tab, webMode]);
 
   useLayoutEffect(() => {
     const sheet = sheetRef.current;
@@ -486,14 +505,18 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
         icon: "cpu",
         run: () => setTab("fleet"),
       },
-      {
-        id: "nav-machine",
-        label: "This Machine",
-        keywords: "local node telemetry cpu ram gpu leases",
-        hint: "Jump",
-        icon: "laptop",
-        run: () => setTab("machine"),
-      },
+      ...(webMode
+        ? []
+        : [
+            {
+              id: "nav-machine",
+              label: "This Machine",
+              keywords: "local node telemetry cpu ram gpu leases",
+              hint: "Jump",
+              icon: "laptop" as IconName,
+              run: () => setTab("machine"),
+            },
+          ]),
       {
         id: "nav-jobs",
         label: "Jobs & Logs",
@@ -520,8 +543,8 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
       },
       {
         id: "act-refresh",
-        label: "Refresh daemon status",
-        keywords: "reload sync telemetry ipc",
+        label: webMode ? "Refresh session status" : "Refresh daemon status",
+        keywords: "reload sync telemetry ipc hub",
         hint: "Action",
         icon: "refresh",
         run: () => {
@@ -530,7 +553,7 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
       },
     ];
 
-    if (loggedIn) {
+    if (loggedIn && !webMode) {
       cmds.push({
         id: "act-run-job",
         label: "Run new job…",
@@ -544,7 +567,7 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
       });
     }
 
-    if (canControlNode) {
+    if (canControlNode && !webMode) {
       cmds.push(
         {
           id: "act-pause",
@@ -580,7 +603,7 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
     }
 
     return cmds;
-  }, [bridgeApi, canControlNode, loggedIn, refreshDaemon, sidebarHidden, toggleSidebar]);
+  }, [bridgeApi, canControlNode, loggedIn, refreshDaemon, sidebarHidden, toggleSidebar, webMode]);
 
   const filteredPalette = useMemo(() => {
     const q = paletteQuery.trim().toLowerCase();
@@ -630,7 +653,14 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
     }
   };
 
-  const browserPreview = !isTauriRuntime();
+  const visibleNavItems = webMode
+    ? NAV_ITEMS.filter((item) => item.id !== "machine")
+    : NAV_ITEMS;
+  const openAccountSettings = useCallback(() => {
+    setSettingsNavRequest((prev) => ({ section: "account", nonce: prev.nonce + 1 }));
+    setTab("settings");
+  }, []);
+  const browserPreview = effectiveMode === "demo";
   const activeLeaseCount = daemon
     ? (daemon.capabilities.active_lease_count ?? daemon.active_leases.length)
     : 0;
@@ -690,7 +720,7 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
 
         <nav className="side-nav">
           <div className="grp">Compute</div>
-          {NAV_ITEMS.map((item) => {
+          {visibleNavItems.map((item) => {
             const active = tab === item.id;
             return (
               <button
@@ -741,7 +771,7 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
       />
 
       <main ref={sheetRef} className="sheet">
-        {daemon && !daemon.running && (
+        {!webMode && daemon && !daemon.running && (
           <div className="banner-wrap">
             <div className="ask" role="status">
               <span className="lab">
@@ -780,8 +810,15 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
           </div>
         )}
 
-        {tab === "fleet" && <FleetView daemon={daemon} bridgeApi={bridgeApi} />}
-        {tab === "machine" && (
+        {tab === "fleet" && (
+          <FleetView
+            daemon={daemon}
+            bridgeApi={bridgeApi}
+            runtimeMode={effectiveMode}
+            onConnectHub={openAccountSettings}
+          />
+        )}
+        {!webMode && tab === "machine" && (
           <MachineView daemon={daemon} onDaemonChange={applyDaemonChange} bridgeApi={bridgeApi} />
         )}
         {tab === "jobs" && (
@@ -789,6 +826,8 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
             daemon={daemon}
             bridgeApi={bridgeApi}
             openRunModalSignal={runJobSignal}
+            runtimeMode={effectiveMode}
+            onConnectHub={openAccountSettings}
           />
         )}
         {tab === "settings" && (
@@ -801,6 +840,9 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
             onRefreshDaemon={() => refreshDaemon(true)}
             notificationsEnabled={notificationsEnabled}
             onNotificationsChange={handleNotificationsChange}
+            initialSection={settingsNavRequest.section}
+            sectionNonce={settingsNavRequest.nonce}
+            runtimeMode={effectiveMode}
             bridgeApi={bridgeApi}
           />
         )}

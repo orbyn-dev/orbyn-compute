@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../components/Icon";
-import { bridge, type ComputeBridge } from "../lib/bridge";
+import { bridge, getRuntimeMode, type ComputeBridge } from "../lib/bridge";
 import {
   formatBytes,
   jobStateTone,
@@ -18,6 +18,7 @@ import type {
   JobStatusResponse,
   QueueStatusResponse,
   RegisteredNode,
+  RuntimeMode,
 } from "../lib/types";
 
 const IMAGE_PRESETS = [
@@ -153,11 +154,18 @@ export function JobsView({
   daemon,
   bridgeApi = bridge,
   openRunModalSignal = 0,
+  runtimeMode,
+  onConnectHub,
 }: {
   daemon: DaemonStatusView | null;
   bridgeApi?: ComputeBridge;
   openRunModalSignal?: number;
+  runtimeMode?: RuntimeMode;
+  onConnectHub?: () => void;
 }) {
+  const effectiveMode: RuntimeMode =
+    runtimeMode ?? (bridgeApi === bridge ? getRuntimeMode() : "desktop");
+  const webMode = effectiveMode === "web";
   const [jobs, setJobs] = useState<JobStatusResponse[]>([]);
   const [queueStatus, setQueueStatus] = useState<QueueStatusResponse | null>(null);
   const [queueBusy, setQueueBusy] = useState(false);
@@ -198,12 +206,15 @@ export function JobsView({
   const [runError, setRunError] = useState<string | null>(null);
 
   const refreshSeqRef = useRef(0);
+  const detailSeqRef = useRef(0);
+  const attemptedHydrateIdsRef = useRef<Set<string>>(new Set());
   const lastOpenSignalRef = useRef(0);
   const runBusyRef = useRef(false);
   const loggedIn = Boolean(daemon?.auth.logged_in);
 
   const refresh = useCallback(async () => {
     const seq = ++refreshSeqRef.current;
+    attemptedHydrateIdsRef.current.clear();
     if (!loggedIn) {
       setJobs([]);
       setQueueStatus(null);
@@ -262,6 +273,30 @@ export function JobsView({
   }, [refresh]);
 
   const selectedJob = jobs.find((j) => j.job_id === selectedId) ?? null;
+  const selectedHasShards = (selectedJob?.shards.length ?? 0) > 0;
+
+  useEffect(() => {
+    if (!webMode || !loggedIn || !selectedId || !selectedJob || selectedHasShards) {
+      return;
+    }
+    if (attemptedHydrateIdsRef.current.has(selectedId)) {
+      return;
+    }
+    attemptedHydrateIdsRef.current.add(selectedId);
+    const seq = ++detailSeqRef.current;
+    const targetId = selectedId;
+    void bridgeApi
+      .getJobStatus(targetId)
+      .then((full) => {
+        if (detailSeqRef.current !== seq || activeJobIdRef.current !== targetId) {
+          return;
+        }
+        setJobs((prev) => prev.map((item) => (item.job_id === full.job_id ? full : item)));
+      })
+      .catch(() => {
+        // Keep summary row if on-demand hydration fails; user can click Refresh or Inspect.
+      });
+  }, [bridgeApi, loggedIn, selectedHasShards, selectedId, selectedJob, webMode]);
 
   const logRequestIdRef = useRef(0);
   const artifactRequestIdRef = useRef(0);
@@ -346,7 +381,7 @@ export function JobsView({
     setDownloadingArtifacts(false);
     setDownloadResult(null);
     setDownloadError(null);
-    if (selectedId && loggedIn) {
+    if (selectedId && loggedIn && !webMode) {
       void loadLogs(selectedId, false);
       void loadArtifacts(selectedId);
     }
@@ -355,17 +390,17 @@ export function JobsView({
       artifactRequestIdRef.current += 1;
       downloadRequestIdRef.current += 1;
     };
-  }, [selectedId, loggedIn, loadLogs, loadArtifacts]);
+  }, [selectedId, loggedIn, loadLogs, loadArtifacts, webMode]);
 
   const openRunModal = useCallback(() => {
-    if (!loggedIn) return;
+    if (!loggedIn || webMode) return;
     setRunError(null);
     setRunModalOpen(true);
     void bridgeApi
       .listFleetNodes()
       .then((res) => setFleetNodes(res.nodes.filter((n) => n.role !== "client")))
       .catch(() => undefined);
-  }, [bridgeApi, loggedIn]);
+  }, [bridgeApi, loggedIn, webMode]);
 
   useEffect(() => {
     if (openRunModalSignal > lastOpenSignalRef.current) {
@@ -394,6 +429,7 @@ export function JobsView({
     setError(null);
     try {
       const job = await bridgeApi.getJobStatus(id);
+      attemptedHydrateIdsRef.current.add(job.job_id);
       setJobs((prev) => [job, ...prev.filter((j) => j.job_id !== job.job_id)]);
       setSelectedId(job.job_id);
       setLookupId("");
@@ -589,25 +625,42 @@ export function JobsView({
             <Icon name="refresh" small />
             {loading ? "Refreshing..." : "Refresh"}
           </button>
-          <button
-            type="button"
-            className="btn"
-            onClick={openRunModal}
-            disabled={!loggedIn}
-          >
-            <Icon name="plus" small />
-            Run Job
-          </button>
+          {!webMode && (
+            <button
+              type="button"
+              className="btn"
+              onClick={openRunModal}
+              disabled={!loggedIn}
+            >
+              <Icon name="plus" small />
+              Run Job
+            </button>
+          )}
         </div>
       </div>
 
       {!loggedIn ? (
         <div className="empty">
-          <h3>Sign in to inspect jobs and E2E logs</h3>
+          <h3>
+            {webMode
+              ? "Connect to Compute Hub to manage account jobs"
+              : "Sign in to inspect jobs and E2E logs"}
+          </h3>
           <p>
-            Authenticate with <span className="mono">orbyn-compute login</span> to query job state
-            from the Hub and decrypt log streams using local job keys.
+            {webMode ? (
+              "Inspect queue state, reprioritize queued jobs, or cancel running workloads remotely. E2E logs and artifacts always decrypt locally in Desktop or CLI."
+            ) : (
+              <>
+                Authenticate with <span className="mono">orbyn-compute login</span> to query job state
+                from the Hub and decrypt log streams using local job keys.
+              </>
+            )}
           </p>
+          {webMode && onConnectHub && (
+            <button type="button" className="btn" onClick={onConnectHub}>
+              Connect to Compute Hub
+            </button>
+          )}
         </div>
       ) : (
         <>
@@ -662,11 +715,22 @@ export function JobsView({
 
           {jobs.length === 0 && !error ? (
             <div className="empty">
-              <h3>No local job keys found</h3>
+              <h3>{webMode ? "No account jobs found" : "No local job keys found"}</h3>
               <p>
-                Jobs submitted from this machine via <span className="mono">orbyn-compute run</span>{" "}
-                or MCP store a local <span className="mono">JobKey</span> so only your devices can
-                decrypt their logs.
+                {webMode ? (
+                  <>
+                    Jobs submitted from the Desktop app or{" "}
+                    <span className="mono">orbyn-compute run</span> will appear here for queue,
+                    priority, and cancellation management.
+                  </>
+                ) : (
+                  <>
+                    Jobs submitted from this machine via{" "}
+                    <span className="mono">orbyn-compute run</span> or MCP store a local{" "}
+                    <span className="mono">JobKey</span> so only your devices can decrypt their
+                    logs.
+                  </>
+                )}
               </p>
             </div>
           ) : (
@@ -702,7 +766,9 @@ export function JobsView({
                       >
                         <span>{statusLabel(job.kind)}</span>
                         <span className="num">
-                          {doneCount}/{job.shards.length} shards
+                          {webMode && job.shards.length === 0
+                            ? "Summary"
+                            : `${doneCount}/${job.shards.length} shards`}
                         </span>
                       </div>
                     </button>
@@ -832,167 +898,184 @@ export function JobsView({
                       </div>
                     </div>
 
-                    <div className="blk">
-                      <div className="bh">
-                        <b>Artifacts</b>
-                        <div className="artifact-acts">
-                          <span className="t3">
-                            {artifactsLoading
-                              ? "Loading..."
-                              : `${artifacts.length} file${artifacts.length === 1 ? "" : "s"}`}
-                          </span>
-                          <input
-                            aria-label="Artifact destination directory"
-                            className="field mono artifact-dest"
-                            placeholder={`~/Downloads/orbyn-compute-${selectedJob.job_id}`}
-                            value={downloadDir}
-                            disabled={downloadingArtifacts}
-                            onChange={(e) => setDownloadDir(e.target.value)}
-                          />
-                          <button
-                            type="button"
-                            className="ghost"
-                            disabled={artifacts.length === 0 || downloadingArtifacts}
-                            onClick={() => void handleDownloadArtifacts(selectedJob.job_id)}
-                          >
-                            <Icon name="download" small />
-                            {downloadingArtifacts ? "Saving..." : "Download All"}
-                          </button>
-                        </div>
+                    {webMode ? (
+                      <div className="ask" role="note">
+                        <span className="lab">
+                          <Icon name="lock" small />
+                          End-to-end encrypted
+                        </span>
+                        <span className="msg">
+                          E2E logs and artifacts decrypt locally in the Desktop app or CLI — job keys
+                          never enter the browser.
+                        </span>
                       </div>
-
-                      {artifactsError && (
-                        <div className="ask" role="note">
-                          <span className="lab">
-                            <Icon name="lock" small />
-                            Artifacts unavailable
-                          </span>
-                          <span className="msg">{artifactsError}</span>
-                        </div>
-                      )}
-
-                      {downloadError && (
-                        <div className="ask error" role="alert">
-                          <span className="lab">
-                            <Icon name="alert" small />
-                            Download failed
-                          </span>
-                          <span className="msg">{downloadError}</span>
-                        </div>
-                      )}
-
-                      {downloadResult && (
-                        <div className="ask" role="status">
-                          <span className="lab">
-                            <Icon name="ok" small />
-                            Saved
-                          </span>
-                          <span className="msg">
-                            Verified {downloadResult.file_count} file
-                            {downloadResult.file_count === 1 ? "" : "s"} (
-                            {formatBytes(downloadResult.total_bytes)}) to{" "}
-                            <span className="mono">{downloadResult.output_dir}</span>
-                          </span>
-                        </div>
-                      )}
-
-                      {!artifactsError && artifacts.length === 0 ? (
-                        <div className="term t3">
-                          {artifactsLoading
-                            ? "Decrypting artifact manifest..."
-                            : "No output artifacts emitted yet."}
-                        </div>
-                      ) : (
-                        <>
-                          <ul className="artifact-list" aria-label="Job artifacts">
-                            {artifacts.map((entry) => {
-                              const key = `${entry.shard_name}:${entry.path}`;
-                              const active = key === selectedArtifactKey;
-                              return (
-                                <li key={key}>
-                                  <button
-                                    type="button"
-                                    aria-pressed={active}
-                                    className={`artifact-row${active ? " on" : ""}`}
-                                    onClick={() => setSelectedArtifactKey(key)}
-                                  >
-                                    <Icon name="files" small />
-                                    <span className="mono truncate">{entry.path}</span>
-                                    <span className="t3 artifact-shard">{entry.shard_name}</span>
-                                    <span className="mono t3 num">
-                                      {formatBytes(entry.size_bytes)}
-                                    </span>
-                                  </button>
-                                </li>
-                              );
-                            })}
-                          </ul>
-
-                          {selectedArtifact &&
-                            (selectedArtifact.preview_text !== undefined &&
-                            selectedArtifact.preview_text !== null ? (
-                              <pre
-                                className="term artifact-preview"
-                                aria-label="Artifact preview"
+                    ) : (
+                      <>
+                        <div className="blk">
+                          <div className="bh">
+                            <b>Artifacts</b>
+                            <div className="artifact-acts">
+                              <span className="t3">
+                                {artifactsLoading
+                                  ? "Loading..."
+                                  : `${artifacts.length} file${artifacts.length === 1 ? "" : "s"}`}
+                              </span>
+                              <input
+                                aria-label="Artifact destination directory"
+                                className="field mono artifact-dest"
+                                placeholder={`~/Downloads/orbyn-compute-${selectedJob.job_id}`}
+                                value={downloadDir}
+                                disabled={downloadingArtifacts}
+                                onChange={(e) => setDownloadDir(e.target.value)}
+                              />
+                              <button
+                                type="button"
+                                className="ghost"
+                                disabled={artifacts.length === 0 || downloadingArtifacts}
+                                onClick={() => void handleDownloadArtifacts(selectedJob.job_id)}
                               >
-                                {selectedArtifact.preview_text}
-                              </pre>
-                            ) : (
-                              <div className="term t3">
-                                Preview unavailable for binary or &gt; 16 KiB artifacts — use{" "}
-                                <b>Download All</b> to extract locally.
-                              </div>
-                            ))}
-                        </>
-                      )}
-                    </div>
+                                <Icon name="download" small />
+                                {downloadingArtifacts ? "Saving..." : "Download All"}
+                              </button>
+                            </div>
+                          </div>
 
-                    <div className="blk">
-                      <div className="bh">
-                        <b>Decrypted Output Logs</b>
-                        <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-                          <button
-                            type="button"
-                            className="ghost"
-                            disabled={logsLoading}
-                            onClick={() => void loadLogs(selectedJob.job_id, false)}
-                          >
-                            <Icon name="refresh" small />
-                            {logsLoading ? "Decrypting..." : "Reload Logs"}
-                          </button>
-                          {logsHasMore && (
-                            <button
-                              type="button"
-                              className="ghost"
-                              disabled={logsLoading}
-                              onClick={() => void loadLogs(selectedJob.job_id, true, logCursor)}
-                            >
-                              Load More
-                            </button>
+                          {artifactsError && (
+                            <div className="ask" role="note">
+                              <span className="lab">
+                                <Icon name="lock" small />
+                                Artifacts unavailable
+                              </span>
+                              <span className="msg">{artifactsError}</span>
+                            </div>
+                          )}
+
+                          {downloadError && (
+                            <div className="ask error" role="alert">
+                              <span className="lab">
+                                <Icon name="alert" small />
+                                Download failed
+                              </span>
+                              <span className="msg">{downloadError}</span>
+                            </div>
+                          )}
+
+                          {downloadResult && (
+                            <div className="ask" role="status">
+                              <span className="lab">
+                                <Icon name="ok" small />
+                                Saved
+                              </span>
+                              <span className="msg">
+                                Verified {downloadResult.file_count} file
+                                {downloadResult.file_count === 1 ? "" : "s"} (
+                                {formatBytes(downloadResult.total_bytes)}) to{" "}
+                                <span className="mono">{downloadResult.output_dir}</span>
+                              </span>
+                            </div>
+                          )}
+
+                          {!artifactsError && artifacts.length === 0 ? (
+                            <div className="term t3">
+                              {artifactsLoading
+                                ? "Decrypting artifact manifest..."
+                                : "No output artifacts emitted yet."}
+                            </div>
+                          ) : (
+                            <>
+                              <ul className="artifact-list" aria-label="Job artifacts">
+                                {artifacts.map((entry) => {
+                                  const key = `${entry.shard_name}:${entry.path}`;
+                                  const active = key === selectedArtifactKey;
+                                  return (
+                                    <li key={key}>
+                                      <button
+                                        type="button"
+                                        aria-pressed={active}
+                                        className={`artifact-row${active ? " on" : ""}`}
+                                        onClick={() => setSelectedArtifactKey(key)}
+                                      >
+                                        <Icon name="files" small />
+                                        <span className="mono truncate">{entry.path}</span>
+                                        <span className="t3 artifact-shard">{entry.shard_name}</span>
+                                        <span className="mono t3 num">
+                                          {formatBytes(entry.size_bytes)}
+                                        </span>
+                                      </button>
+                                    </li>
+                                  );
+                                })}
+                              </ul>
+
+                              {selectedArtifact &&
+                                (selectedArtifact.preview_text !== undefined &&
+                                selectedArtifact.preview_text !== null ? (
+                                  <pre
+                                    className="term artifact-preview"
+                                    aria-label="Artifact preview"
+                                  >
+                                    {selectedArtifact.preview_text}
+                                  </pre>
+                                ) : (
+                                  <div className="term t3">
+                                    Preview unavailable for binary or &gt; 16 KiB artifacts — use{" "}
+                                    <b>Download All</b> to extract locally.
+                                  </div>
+                                ))}
+                            </>
                           )}
                         </div>
-                      </div>
 
-                      {logsError ? (
-                        <div className="ask" role="note">
-                          <span className="lab">
-                            <Icon name="lock" small />
-                            Encrypted
-                          </span>
-                          <span className="msg">{logsError}</span>
+                        <div className="blk">
+                          <div className="bh">
+                            <b>Decrypted Output Logs</b>
+                            <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                              <button
+                                type="button"
+                                className="ghost"
+                                disabled={logsLoading}
+                                onClick={() => void loadLogs(selectedJob.job_id, false)}
+                              >
+                                <Icon name="refresh" small />
+                                {logsLoading ? "Decrypting..." : "Reload Logs"}
+                              </button>
+                              {logsHasMore && (
+                                <button
+                                  type="button"
+                                  className="ghost"
+                                  disabled={logsLoading}
+                                  onClick={() => void loadLogs(selectedJob.job_id, true, logCursor)}
+                                >
+                                  Load More
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {logsError ? (
+                            <div className="ask" role="note">
+                              <span className="lab">
+                                <Icon name="lock" small />
+                                Encrypted
+                              </span>
+                              <span className="msg">{logsError}</span>
+                            </div>
+                          ) : logs.length === 0 ? (
+                            <pre className="term t3">
+                              {logsLoading
+                                ? "Decrypting sealed log frames..."
+                                : "No log frames emitted yet."}
+                            </pre>
+                          ) : (
+                            <pre className="term" aria-label="Decrypted logs">
+                              {logs
+                                .map((entry) => `[${entry.shard_id} #${entry.seq}] ${entry.text}`)
+                                .join("")}
+                            </pre>
+                          )}
                         </div>
-                      ) : logs.length === 0 ? (
-                        <pre className="term t3">
-                          {logsLoading ? "Decrypting sealed log frames..." : "No log frames emitted yet."}
-                        </pre>
-                      ) : (
-                        <pre className="term" aria-label="Decrypted logs">
-                          {logs
-                            .map((entry) => `[${entry.shard_id} #${entry.seq}] ${entry.text}`)
-                            .join("")}
-                        </pre>
-                      )}
-                    </div>
+                      </>
+                    )}
                   </>
                 ) : (
                   <div className="empty">

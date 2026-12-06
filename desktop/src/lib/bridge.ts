@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
   AuthSummary,
+  ConnectWebHubRequest,
   CreatePairingCodeResponse,
   DaemonStatusView,
   DecryptedLogsPage,
@@ -20,6 +21,7 @@ import type {
   QuietHoursPolicy,
   RegisteredNode,
   RunJobRequest,
+  RuntimeMode,
   ServiceStatusView,
   ShellClosedEvent,
   ShellOutputEvent,
@@ -28,6 +30,7 @@ import type {
   TelemetrySample,
   WakeNodeResponse,
 } from "./types";
+import { createWebBridge } from "./webBridge";
 
 export const POLICY_UPDATED_EVENT = "orbyn://policy-updated";
 export const SHELL_OUTPUT_EVENT = "orbyn://shell-output";
@@ -48,7 +51,7 @@ export interface ComputeBridge {
   logout: (forgetKeys: boolean) => Promise<string | null>;
   signInAccount: (request: SignInAccountRequest) => Promise<AuthSummary>;
   signOutAccount: (forgetKeys?: boolean) => Promise<string | null>;
-  createPairingCode: (suggestedName?: string) => Promise<CreatePairingCodeResponse>;
+  createPairingCode: (suggestedName?: string, accountEmail?: string) => Promise<CreatePairingCodeResponse>;
   listFleetNodes: () => Promise<NodeListResponse>;
   remoteControlNode: (deviceId: string, action: NodeControlAction) => Promise<void>;
   remoteUpdateBudget: (deviceId: string, budget: NodeBudget) => Promise<void>;
@@ -75,6 +78,7 @@ export interface ComputeBridge {
   onShellOutput: (cb: (payload: ShellOutputEvent) => void) => Promise<() => void>;
   onShellClosed: (cb: (payload: ShellClosedEvent) => void) => Promise<() => void>;
   onPolicyUpdated: (cb: (policy: NodePolicyFile) => void) => Promise<() => void>;
+  connectWebHub?: (request: ConnectWebHubRequest) => Promise<DaemonStatusView>;
 }
 
 export function isTauriRuntime(
@@ -89,6 +93,14 @@ export function isDemoPreview(
   if (isTauriRuntime(target)) return false;
   const search = target.location?.search ?? "";
   return new URLSearchParams(search).get("demo") === "1";
+}
+
+export function getRuntimeMode(
+  target: { location?: { search?: string } } = typeof window === "undefined" ? {} : window,
+): RuntimeMode {
+  if (isTauriRuntime(target)) return "desktop";
+  if (isDemoPreview(target)) return "demo";
+  return "web";
 }
 
 const PREVIEW_GIB = 1024 ** 3;
@@ -927,6 +939,22 @@ function demoBridge(): ComputeBridge {
   return cachedDemoBridge;
 }
 
+let cachedWebBridge: ComputeBridge | null = null;
+function webBridge(): ComputeBridge {
+  if (!cachedWebBridge) {
+    cachedWebBridge = createWebBridge({
+      standardMcpConfig,
+      defaultMcpClients,
+      offlineSnapshot: previewDaemonStatus,
+    });
+  }
+  return cachedWebBridge;
+}
+
+function activeNonTauriBridge(): ComputeBridge {
+  return getRuntimeMode() === "demo" ? demoBridge() : webBridge();
+}
+
 export function previewDaemonStatus(): DaemonStatusView {
   return {
     running: false,
@@ -1039,242 +1067,182 @@ export const bridge: ComputeBridge = {
     await invoke<void>("show_window", { background });
   },
   openLink: (url) =>
-    isDemoPreview() ? demoBridge().openLink(url) : invoke<void>("open_link", { url }),
+    isTauriRuntime() ? invoke<void>("open_link", { url }) : activeNonTauriBridge().openLink(url),
+  connectWebHub: async (request) => {
+    if (isTauriRuntime()) {
+      throw new Error("Web Hub token connection is only used in web dashboard mode.");
+    }
+    if (isDemoPreview()) {
+      return demoBridge().getDaemonStatus();
+    }
+    return webBridge().connectWebHub!(request);
+  },
   getDaemonStatus: async () =>
     isTauriRuntime()
       ? invoke<DaemonStatusView>("get_daemon_status")
-      : isDemoPreview()
-        ? demoBridge().getDaemonStatus()
-        : previewDaemonStatus(),
+      : activeNonTauriBridge().getDaemonStatus(),
   setSharing: (enabled) =>
-    isDemoPreview() ? demoBridge().setSharing(enabled) : invoke<NodePolicyFile>("set_sharing", { enabled }),
+    isTauriRuntime()
+      ? invoke<NodePolicyFile>("set_sharing", { enabled })
+      : activeNonTauriBridge().setSharing(enabled),
   setNodeName: (name) =>
-    isDemoPreview() ? demoBridge().setNodeName(name) : invoke<NodePolicyFile>("set_node_name", { name }),
+    isTauriRuntime()
+      ? invoke<NodePolicyFile>("set_node_name", { name })
+      : activeNonTauriBridge().setNodeName(name),
   updateBudget: (budget) =>
-    isDemoPreview() ? demoBridge().updateBudget(budget) : invoke<NodePolicyFile>("update_budget", { budget }),
+    isTauriRuntime()
+      ? invoke<NodePolicyFile>("update_budget", { budget })
+      : activeNonTauriBridge().updateBudget(budget),
   controlLocalNode: (action) =>
-    isDemoPreview()
-      ? demoBridge().controlLocalNode(action)
-      : invoke<NodePolicyFile>("control_local_node", { action }),
-  setQuietHours: async (quietHours) => {
-    if (isDemoPreview()) {
-      return demoBridge().setQuietHours(quietHours);
-    }
-    if (!isTauriRuntime()) {
-      throw new Error("Launch the desktop app to configure Quiet Hours.");
-    }
-    return invoke<NodePolicyFile>("set_quiet_hours", { quietHours });
-  },
-  setWolMac: async (macAddress) => {
-    if (isDemoPreview()) {
-      return demoBridge().setWolMac(macAddress);
-    }
-    if (!isTauriRuntime()) {
-      throw new Error("Launch the desktop app to configure Wake-on-LAN.");
-    }
-    return invoke<NodePolicyFile>("set_wol_mac", { macAddress });
-  },
-  wakeNode: async (deviceId) => {
-    if (isDemoPreview()) {
-      return demoBridge().wakeNode(deviceId);
-    }
-    if (!isTauriRuntime()) {
-      throw new Error("Launch the desktop app to wake remote nodes.");
-    }
-    return invoke<WakeNodeResponse>("wake_node", { deviceId });
-  },
+    isTauriRuntime()
+      ? invoke<NodePolicyFile>("control_local_node", { action })
+      : activeNonTauriBridge().controlLocalNode(action),
+  setQuietHours: async (quietHours) =>
+    isTauriRuntime()
+      ? invoke<NodePolicyFile>("set_quiet_hours", { quietHours })
+      : activeNonTauriBridge().setQuietHours(quietHours),
+  setWolMac: async (macAddress) =>
+    isTauriRuntime()
+      ? invoke<NodePolicyFile>("set_wol_mac", { macAddress })
+      : activeNonTauriBridge().setWolMac(macAddress),
+  wakeNode: async (deviceId) =>
+    isTauriRuntime()
+      ? invoke<WakeNodeResponse>("wake_node", { deviceId })
+      : activeNonTauriBridge().wakeNode(deviceId),
   pruneCache: (targetFreeBytes) =>
-    isDemoPreview()
-      ? demoBridge().pruneCache(targetFreeBytes)
-      : invoke<PruneCacheResult>("prune_cache", { targetFreeBytes }),
+    isTauriRuntime()
+      ? invoke<PruneCacheResult>("prune_cache", { targetFreeBytes })
+      : activeNonTauriBridge().pruneCache(targetFreeBytes),
   logout: (forgetKeys) =>
-    isDemoPreview() ? demoBridge().logout(forgetKeys) : invoke<string | null>("logout", { forgetKeys }),
-  signInAccount: async (request) => {
-    if (isDemoPreview()) {
-      return demoBridge().signInAccount(request);
-    }
-    if (!isTauriRuntime()) {
-      throw new Error("Launch the desktop app to sign in.");
-    }
-    return invoke<AuthSummary>("sign_in_account", {
-      email: request.email,
-      password: request.password,
-      engineUrl: request.engine_url,
-      hubUrl: request.hub_url,
-      deviceName: request.device_name,
-    });
-  },
-  signOutAccount: async (forgetKeys = true) => {
-    if (isDemoPreview()) {
-      return demoBridge().signOutAccount(forgetKeys);
-    }
-    if (!isTauriRuntime()) {
-      throw new Error("Launch the desktop app to sign out.");
-    }
-    return invoke<string | null>("sign_out_account", { forgetKeys });
-  },
-  createPairingCode: async (suggestedName) => {
-    if (isDemoPreview()) {
-      return demoBridge().createPairingCode(suggestedName);
-    }
-    if (!isTauriRuntime()) {
-      throw new Error("Launch the desktop app to generate pairing codes.");
-    }
-    return invoke<CreatePairingCodeResponse>("create_pairing_code", { suggestedName });
-  },
+    isTauriRuntime()
+      ? invoke<string | null>("logout", { forgetKeys })
+      : activeNonTauriBridge().logout(forgetKeys),
+  signInAccount: async (request) =>
+    isTauriRuntime()
+      ? invoke<AuthSummary>("sign_in_account", {
+          email: request.email,
+          password: request.password,
+          engineUrl: request.engine_url,
+          hubUrl: request.hub_url,
+          deviceName: request.device_name,
+        })
+      : activeNonTauriBridge().signInAccount(request),
+  signOutAccount: async (forgetKeys = true) =>
+    isTauriRuntime()
+      ? invoke<string | null>("sign_out_account", { forgetKeys })
+      : activeNonTauriBridge().signOutAccount(forgetKeys),
+  createPairingCode: async (suggestedName, accountEmail) =>
+    isTauriRuntime()
+      ? invoke<CreatePairingCodeResponse>("create_pairing_code", { suggestedName })
+      : activeNonTauriBridge().createPairingCode(suggestedName, accountEmail),
   listFleetNodes: () =>
-    isDemoPreview() ? demoBridge().listFleetNodes() : invoke<NodeListResponse>("list_fleet_nodes"),
+    isTauriRuntime()
+      ? invoke<NodeListResponse>("list_fleet_nodes")
+      : activeNonTauriBridge().listFleetNodes(),
   remoteControlNode: (deviceId, action) =>
-    isDemoPreview()
-      ? demoBridge().remoteControlNode(deviceId, action)
-      : invoke<void>("remote_control_node", { deviceId, action }),
+    isTauriRuntime()
+      ? invoke<void>("remote_control_node", { deviceId, action })
+      : activeNonTauriBridge().remoteControlNode(deviceId, action),
   remoteUpdateBudget: (deviceId, budget) =>
-    isDemoPreview()
-      ? demoBridge().remoteUpdateBudget(deviceId, budget)
-      : invoke<void>("remote_update_budget", { deviceId, budget }),
+    isTauriRuntime()
+      ? invoke<void>("remote_update_budget", { deviceId, budget })
+      : activeNonTauriBridge().remoteUpdateBudget(deviceId, budget),
   listTrackedJobs: () =>
-    isDemoPreview() ? demoBridge().listTrackedJobs() : invoke<JobStatusResponse[]>("list_tracked_jobs"),
+    isTauriRuntime()
+      ? invoke<JobStatusResponse[]>("list_tracked_jobs")
+      : activeNonTauriBridge().listTrackedJobs(),
   getJobStatus: (jobId) =>
-    isDemoPreview() ? demoBridge().getJobStatus(jobId) : invoke<JobStatusResponse>("get_job_status", { jobId }),
+    isTauriRuntime()
+      ? invoke<JobStatusResponse>("get_job_status", { jobId })
+      : activeNonTauriBridge().getJobStatus(jobId),
   getJobLogs: (jobId, after) =>
-    isDemoPreview()
-      ? demoBridge().getJobLogs(jobId, after)
-      : invoke<DecryptedLogsPage>("get_job_logs", { jobId, after }),
+    isTauriRuntime()
+      ? invoke<DecryptedLogsPage>("get_job_logs", { jobId, after })
+      : activeNonTauriBridge().getJobLogs(jobId, after),
   cancelJob: (jobId) =>
-    isDemoPreview() ? demoBridge().cancelJob(jobId) : invoke<void>("cancel_job", { jobId }),
+    isTauriRuntime()
+      ? invoke<void>("cancel_job", { jobId })
+      : activeNonTauriBridge().cancelJob(jobId),
   getQueueStatus: async () =>
     isTauriRuntime()
       ? invoke<QueueStatusResponse>("get_queue_status")
-      : isDemoPreview()
-        ? demoBridge().getQueueStatus()
-        : {
-            paused: false,
-            max_queued_jobs: 64,
-            queued_jobs: 0,
-            queued_shards: 0,
-            running_shards: 0,
-            active_nodes: 0,
-            total_node_slots: 0,
-            used_node_slots: 0,
-          },
+      : activeNonTauriBridge().getQueueStatus(),
   pauseQueue: () =>
-    isDemoPreview() ? demoBridge().pauseQueue() : invoke<QueueStatusResponse>("pause_queue"),
+    isTauriRuntime()
+      ? invoke<QueueStatusResponse>("pause_queue")
+      : activeNonTauriBridge().pauseQueue(),
   resumeQueue: () =>
-    isDemoPreview() ? demoBridge().resumeQueue() : invoke<QueueStatusResponse>("resume_queue"),
+    isTauriRuntime()
+      ? invoke<QueueStatusResponse>("resume_queue")
+      : activeNonTauriBridge().resumeQueue(),
   setJobPriority: (jobId, priority) =>
-    isDemoPreview()
-      ? demoBridge().setJobPriority(jobId, priority)
-      : invoke<JobStatusResponse>("set_job_priority", { jobId, priority }),
+    isTauriRuntime()
+      ? invoke<JobStatusResponse>("set_job_priority", { jobId, priority })
+      : activeNonTauriBridge().setJobPriority(jobId, priority),
   runJob: (request) =>
-    isDemoPreview() ? demoBridge().runJob(request) : invoke<JobStatusResponse>("run_job", { request }),
+    isTauriRuntime()
+      ? invoke<JobStatusResponse>("run_job", { request })
+      : activeNonTauriBridge().runJob(request),
   listJobArtifacts: (jobId) =>
-    isDemoPreview()
-      ? demoBridge().listJobArtifacts(jobId)
-      : invoke<JobArtifactEntry[]>("list_job_artifacts", { jobId }),
+    isTauriRuntime()
+      ? invoke<JobArtifactEntry[]>("list_job_artifacts", { jobId })
+      : activeNonTauriBridge().listJobArtifacts(jobId),
   downloadJobArtifacts: (jobId, outputDir) =>
-    isDemoPreview()
-      ? demoBridge().downloadJobArtifacts(jobId, outputDir)
-      : invoke<DownloadArtifactsResult>("download_job_artifacts", { jobId, outputDir }),
+    isTauriRuntime()
+      ? invoke<DownloadArtifactsResult>("download_job_artifacts", { jobId, outputDir })
+      : activeNonTauriBridge().downloadJobArtifacts(jobId, outputDir),
   getServiceStatus: async () =>
     isTauriRuntime()
       ? invoke<ServiceStatusView>("get_service_status")
-      : isDemoPreview()
-        ? demoBridge().getServiceStatus()
-        : {
-            installed: false,
-            platform: "browser",
-            detail: "Launch the desktop app to configure login startup.",
-          },
-  setStartOnLogin: async (enabled) => {
-    if (isDemoPreview()) {
-      return demoBridge().setStartOnLogin(enabled);
-    }
-    if (!isTauriRuntime()) {
-      throw new Error("Launch the desktop app to configure OS login startup.");
-    }
-    return invoke<ServiceStatusView>("set_start_on_login", { enabled });
-  },
+      : activeNonTauriBridge().getServiceStatus(),
+  setStartOnLogin: async (enabled) =>
+    isTauriRuntime()
+      ? invoke<ServiceStatusView>("set_start_on_login", { enabled })
+      : activeNonTauriBridge().setStartOnLogin(enabled),
   getMcpConfig: async () =>
-    isTauriRuntime() ? invoke<McpConfigSnippet>("get_mcp_config") : standardMcpConfig(),
+    isTauriRuntime()
+      ? invoke<McpConfigSnippet>("get_mcp_config")
+      : activeNonTauriBridge().getMcpConfig(),
   listMcpClients: async () =>
     isTauriRuntime()
       ? invoke<McpClientStatus[]>("list_mcp_clients")
-      : isDemoPreview()
-        ? demoBridge().listMcpClients()
-        : defaultMcpClients(false),
-  configureMcpClient: async (clientId) => {
-    if (isDemoPreview()) {
-      return demoBridge().configureMcpClient(clientId);
-    }
-    if (!isTauriRuntime()) {
-      throw new Error("Launch the desktop app to configure local agent MCP files.");
-    }
-    return invoke<McpClientStatus>("configure_mcp_client", { clientId });
-  },
-  removeMcpClient: async (clientId) => {
-    if (isDemoPreview()) {
-      return demoBridge().removeMcpClient(clientId);
-    }
-    if (!isTauriRuntime()) {
-      throw new Error("Launch the desktop app to modify local agent MCP files.");
-    }
-    return invoke<McpClientStatus>("remove_mcp_client", { clientId });
-  },
-  openShellSession: async (deviceId, image) => {
-    if (isDemoPreview()) {
-      return demoBridge().openShellSession(deviceId, image);
-    }
-    if (!isTauriRuntime()) {
-      throw new Error("Launch the desktop app to open an E2E-encrypted remote shell.");
-    }
-    return invoke<ShellSessionInfo>("open_shell_session", { deviceId, image });
-  },
-  sendShellInput: async (sessionId, data) => {
-    if (isDemoPreview()) {
-      return demoBridge().sendShellInput(sessionId, data);
-    }
-    if (!isTauriRuntime()) {
-      throw new Error("Launch the desktop app to send shell input.");
-    }
-    return invoke<void>("send_shell_input", { sessionId, data });
-  },
-  closeShellSession: async (sessionId) => {
-    if (isDemoPreview()) {
-      return demoBridge().closeShellSession(sessionId);
-    }
-    if (!isTauriRuntime()) {
-      return;
-    }
-    return invoke<void>("close_shell_session", { sessionId });
-  },
-  onShellOutput: async (cb) => {
-    if (isDemoPreview()) {
-      return demoBridge().onShellOutput(cb);
-    }
-    if (!isTauriRuntime()) {
-      return () => undefined;
-    }
-    return listen<ShellOutputEvent>(SHELL_OUTPUT_EVENT, (event) => {
-      cb(event.payload);
-    });
-  },
-  onShellClosed: async (cb) => {
-    if (isDemoPreview()) {
-      return demoBridge().onShellClosed(cb);
-    }
-    if (!isTauriRuntime()) {
-      return () => undefined;
-    }
-    return listen<ShellClosedEvent>(SHELL_CLOSED_EVENT, (event) => {
-      cb(event.payload);
-    });
-  },
-  onPolicyUpdated: async (cb) => {
-    if (!isTauriRuntime()) {
-      return () => undefined;
-    }
-    return listen<NodePolicyFile>(POLICY_UPDATED_EVENT, (event) => {
-      cb(event.payload);
-    });
-  },
+      : activeNonTauriBridge().listMcpClients(),
+  configureMcpClient: async (clientId) =>
+    isTauriRuntime()
+      ? invoke<McpClientStatus>("configure_mcp_client", { clientId })
+      : activeNonTauriBridge().configureMcpClient(clientId),
+  removeMcpClient: async (clientId) =>
+    isTauriRuntime()
+      ? invoke<McpClientStatus>("remove_mcp_client", { clientId })
+      : activeNonTauriBridge().removeMcpClient(clientId),
+  openShellSession: async (deviceId, image) =>
+    isTauriRuntime()
+      ? invoke<ShellSessionInfo>("open_shell_session", { deviceId, image })
+      : activeNonTauriBridge().openShellSession(deviceId, image),
+  sendShellInput: async (sessionId, data) =>
+    isTauriRuntime()
+      ? invoke<void>("send_shell_input", { sessionId, data })
+      : activeNonTauriBridge().sendShellInput(sessionId, data),
+  closeShellSession: async (sessionId) =>
+    isTauriRuntime()
+      ? invoke<void>("close_shell_session", { sessionId })
+      : activeNonTauriBridge().closeShellSession(sessionId),
+  onShellOutput: async (cb) =>
+    isTauriRuntime()
+      ? listen<ShellOutputEvent>(SHELL_OUTPUT_EVENT, (event) => {
+          cb(event.payload);
+        })
+      : activeNonTauriBridge().onShellOutput(cb),
+  onShellClosed: async (cb) =>
+    isTauriRuntime()
+      ? listen<ShellClosedEvent>(SHELL_CLOSED_EVENT, (event) => {
+          cb(event.payload);
+        })
+      : activeNonTauriBridge().onShellClosed(cb),
+  onPolicyUpdated: async (cb) =>
+    isTauriRuntime()
+      ? listen<NodePolicyFile>(POLICY_UPDATED_EVENT, (event) => {
+          cb(event.payload);
+        })
+      : activeNonTauriBridge().onPolicyUpdated(cb),
 };

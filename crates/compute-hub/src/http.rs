@@ -2,14 +2,16 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequest, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{any, delete, get, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
 use compute_contracts::{
@@ -24,6 +26,7 @@ use compute_core::policy::normalize_mac_address;
 use compute_crypto::{MAX_CHUNK_BYTES, verify_scoped_worker_cert};
 use serde::Deserialize;
 use tower_http::cors::CorsLayer;
+use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
 use crate::HubState;
@@ -38,6 +41,142 @@ const PAIRING_REDEEM_MAX_ATTEMPTS: usize = 10;
 const PAIRING_RATE_LIMIT_MAX_KEYS: usize = 4096;
 const WAKE_COOLDOWN: Duration = Duration::from_secs(5);
 const WAKE_COOLDOWN_MAX_KEYS: usize = 4096;
+const WEB_CSP: &str = "default-src 'self'; script-src 'self'; font-src 'self' data:; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self' https: http://127.0.0.1:* http://localhost:* http://[::1]:*; object-src 'none'; form-action 'self'; frame-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+
+fn validated_web_dist_dir(path: Option<&std::path::Path>) -> Option<PathBuf> {
+    let dir = path?;
+    let Ok(dir_meta) = std::fs::symlink_metadata(dir) else {
+        tracing::warn!(dir = %dir.display(), "COMPUTE_WEB_DIST_DIR does not exist; static web UI disabled");
+        return None;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        tracing::warn!(dir = %dir.display(), "COMPUTE_WEB_DIST_DIR must be a non-symlink directory; static web UI disabled");
+        return None;
+    }
+    let Ok(canonical_dir) = std::fs::canonicalize(dir) else {
+        tracing::warn!(dir = %dir.display(), "COMPUTE_WEB_DIST_DIR failed canonicalization; static web UI disabled");
+        return None;
+    };
+    let index_path = canonical_dir.join("index.html");
+    let Ok(idx_meta) = std::fs::symlink_metadata(&index_path) else {
+        tracing::warn!(index = %index_path.display(), "COMPUTE_WEB_DIST_DIR missing index.html; static web UI disabled");
+        return None;
+    };
+    if idx_meta.file_type().is_symlink() || !idx_meta.is_file() {
+        tracing::warn!(index = %index_path.display(), "COMPUTE_WEB_DIST_DIR/index.html must be a regular non-symlink file; static web UI disabled");
+        return None;
+    }
+    let Ok(canonical_index) = std::fs::canonicalize(&index_path) else {
+        tracing::warn!(index = %index_path.display(), "COMPUTE_WEB_DIST_DIR/index.html failed canonicalization; static web UI disabled");
+        return None;
+    };
+    if !canonical_index.starts_with(&canonical_dir) {
+        tracing::warn!(index = %index_path.display(), "COMPUTE_WEB_DIST_DIR/index.html escapes dist dir; static web UI disabled");
+        return None;
+    }
+    Some(canonical_dir)
+}
+
+fn decode_pct_segment(seg: &str) -> Option<String> {
+    let bytes = seg.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn web_dist_path_is_safe(canonical_dist: &std::path::Path, req_path: &str) -> bool {
+    let mut cur = canonical_dist.to_path_buf();
+    let mut missing_target = false;
+
+    for raw_seg in req_path.trim_start_matches('/').split('/') {
+        if raw_seg.is_empty() || raw_seg == "." {
+            continue;
+        }
+        let Some(seg) = decode_pct_segment(raw_seg) else {
+            return false;
+        };
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." || seg.contains('/') || seg.contains('\\') || seg.contains('\0') {
+            return false;
+        }
+        cur.push(&seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return false;
+                }
+                let Ok(canon) = std::fs::canonicalize(&cur) else {
+                    return false;
+                };
+                if !canon.starts_with(canonical_dist) {
+                    return false;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                missing_target = true;
+                break;
+            }
+            Err(_) => return false,
+        }
+    }
+
+    if missing_target || req_path == "/" {
+        let index = canonical_dist.join("index.html");
+        let Ok(meta) = std::fs::symlink_metadata(&index) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return false;
+        }
+    }
+    true
+}
+
+async fn guard_web_dist_symlinks(
+    State(canonical_dist): State<PathBuf>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if !web_dist_path_is_safe(&canonical_dist, request.uri().path()) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    next.run(request).await
+}
+
+async fn apply_web_security_headers(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(WEB_CSP),
+    );
+    response
+}
 
 /// Per-`(account_id, device_id)` cooldown limiter preventing Wake-on-LAN UDP broadcast storms.
 #[derive(Debug, Default)]
@@ -138,7 +277,13 @@ pub fn router(state: HubState) -> Router {
     let allowed_headers = vec![header::CONTENT_TYPE, header::AUTHORIZATION];
     let cors = CorsLayer::new()
         .allow_origin(origins)
-        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE])
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
         .allow_headers(allowed_headers);
 
     let json_routes = Router::new()
@@ -171,15 +316,33 @@ pub fn router(state: HubState) -> Router {
         .route("/v1/cas/{hash}", put(put_cas_chunk).get(get_cas_chunk))
         .layer(DefaultBodyLimit::max(MAX_CHUNK_BYTES));
 
-    Router::new()
+    let api_router = Router::new()
         .route("/health", get(health))
         .route("/ready", get(ready))
         .route("/v1/nodes/ws", get(ws::ws_upgrade))
         .route("/v1/nodes/{id}/shell", get(ws::shell_ws_upgrade))
         .merge(json_routes)
         .merge(cas_routes)
-        .fallback(not_found)
-        .layer(cors)
+        .route("/v1", any(not_found))
+        .route("/v1/", any(not_found))
+        .route("/v1/{*rest}", any(not_found));
+
+    let app = if let Some(dist_dir) = validated_web_dist_dir(state.config.web_dist_dir.as_deref()) {
+        let spa_service =
+            ServeDir::new(&dist_dir).fallback(ServeFile::new(dist_dir.join("index.html")));
+        let web_router = Router::new()
+            .fallback_service(spa_service)
+            .layer(middleware::from_fn_with_state(
+                dist_dir,
+                guard_web_dist_symlinks,
+            ))
+            .layer(middleware::from_fn(apply_web_security_headers));
+        api_router.fallback_service(web_router)
+    } else {
+        api_router.fallback(not_found)
+    };
+
+    app.layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
@@ -751,5 +914,244 @@ mod tests {
                 .check_and_record("acct-1", "node-1", t0 + Duration::from_secs(5))
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn static_web_dist_serving_enforces_security_headers_and_never_swallows_api_404() {
+        use std::sync::Arc;
+
+        use axum::body::{Body, to_bytes};
+        use sqlx::postgres::PgPoolOptions;
+        use tower::ServiceExt as _;
+
+        use crate::{HubConfig, HubState, MockSessionVerifier};
+
+        let dir = std::env::temp_dir().join(format!("orbyn-web-dist-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("assets")).expect("mkdir assets");
+        std::fs::write(
+            dir.join("index.html"),
+            b"<html><body>Orbyn Web</body></html>",
+        )
+        .expect("write index");
+        std::fs::write(dir.join("assets/app.js"), b"console.log('ok');").expect("write js");
+
+        let cfg = HubConfig {
+            database_url: "postgres://orbyn:orbyn@127.0.0.1:15432/orbyn_compute_dev".into(),
+            database_pool_size: 2,
+            bind: "127.0.0.1:0".parse().expect("bind"),
+            engine_internal_url: "http://127.0.0.1:8082".into(),
+            engine_internal_token: None,
+            cas_dir: dir.join("cas"),
+            cas_max_bytes: 1024 * 1024,
+            cas_ttl_secs: 60,
+            allowed_origins: vec!["https://compute.orbyn.dev".into()],
+            client_ip_header: None,
+            startup_grace_secs: 45,
+            engine_outage_grace_secs: 120,
+            lease_ttl_secs: 30,
+            sweep_interval_ms: 2000,
+            ws_ping_secs: 30,
+            ws_idle_secs: 90,
+            session_recheck_secs: 30,
+            max_queued_jobs: 64,
+            web_dist_dir: Some(dir.clone()),
+        };
+        let pool = PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(50))
+            .connect_lazy(&cfg.database_url)
+            .expect("lazy pool");
+        let app = router(HubState::new(
+            cfg.clone(),
+            pool.clone(),
+            Arc::new(MockSessionVerifier::new()),
+        ));
+
+        // 1. Root serves index.html with strict security headers.
+        let root_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("root resp");
+        assert_eq!(root_resp.status(), StatusCode::OK);
+        assert_eq!(
+            root_resp.headers().get(header::X_FRAME_OPTIONS),
+            Some(&HeaderValue::from_static("DENY"))
+        );
+        assert_eq!(
+            root_resp.headers().get(header::X_CONTENT_TYPE_OPTIONS),
+            Some(&HeaderValue::from_static("nosniff"))
+        );
+        assert_eq!(
+            root_resp.headers().get(header::REFERRER_POLICY),
+            Some(&HeaderValue::from_static("no-referrer"))
+        );
+        let csp = root_resp
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok())
+            .expect("csp header");
+        assert!(csp.contains("script-src 'self'"), "{csp}");
+        assert!(csp.contains("font-src 'self' data:"), "{csp}");
+        assert!(csp.contains("object-src 'none'"), "{csp}");
+        assert!(csp.contains("form-action 'self'"), "{csp}");
+        assert!(csp.contains("frame-src 'none'"), "{csp}");
+        assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
+        let root_body = to_bytes(root_resp.into_body(), 1024 * 1024)
+            .await
+            .expect("body");
+        assert!(String::from_utf8_lossy(&root_body).contains("Orbyn Web"));
+
+        // 2. Client-side SPA route (/fleet) falls back to index.html cleanly, and /health works.
+        let health_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("health resp");
+        assert_eq!(health_resp.status(), StatusCode::OK);
+        let health_body = to_bytes(health_resp.into_body(), 1024).await.expect("body");
+        let health_json: serde_json::Value =
+            serde_json::from_slice(&health_body).expect("health json");
+        assert_eq!(health_json["version"], env!("CARGO_PKG_VERSION"));
+
+        let spa_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/fleet")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("spa resp");
+        assert_eq!(spa_resp.status(), StatusCode::OK);
+        let spa_body = to_bytes(spa_resp.into_body(), 1024 * 1024)
+            .await
+            .expect("body");
+        assert!(String::from_utf8_lossy(&spa_body).contains("Orbyn Web"));
+
+        // 3. Missing /v1, /v1/, and /v1/* endpoints must return JSON 404 (never fall through to index.html!).
+        for api_path in ["/v1", "/v1/", "/v1/does-not-exist"] {
+            let missing_api = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(api_path)
+                        .body(Body::empty())
+                        .expect("req"),
+                )
+                .await
+                .expect("missing api");
+            assert_eq!(missing_api.status(), StatusCode::NOT_FOUND, "{api_path}");
+            let missing_body = to_bytes(missing_api.into_body(), 1024 * 1024)
+                .await
+                .expect("body");
+            let missing_json: serde_json::Value =
+                serde_json::from_slice(&missing_body).expect("json 404");
+            assert_eq!(missing_json["code"], "not_found", "{api_path}");
+        }
+
+        // 4. Known protected /v1/jobs route still enforces 401 unauthorized JSON (not SPA fallback).
+        let unauth_jobs = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/jobs")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("jobs unauth");
+        assert_eq!(unauth_jobs.status(), StatusCode::UNAUTHORIZED);
+
+        // 5. CORS preflight OPTIONS works for allowed origins and omits header for disallowed origins.
+        let preflight = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/v1/jobs")
+                    .header(header::ORIGIN, "https://compute.orbyn.dev")
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                    .header(
+                        header::ACCESS_CONTROL_REQUEST_HEADERS,
+                        "authorization,content-type",
+                    )
+                    .body(Body::empty())
+                    .expect("preflight"),
+            )
+            .await
+            .expect("preflight resp");
+        assert_eq!(preflight.status(), StatusCode::OK);
+        assert_eq!(
+            preflight.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            Some(&HeaderValue::from_static("https://compute.orbyn.dev"))
+        );
+
+        let evil_preflight = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/v1/jobs")
+                    .header(header::ORIGIN, "https://evil.example")
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                    .body(Body::empty())
+                    .expect("evil preflight"),
+            )
+            .await
+            .expect("evil preflight resp");
+        assert!(
+            evil_preflight
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
+
+        // 6. Symlinked web_dist_dir, symlinked index.html, and symlinks inside dist_dir are refused.
+        #[cfg(unix)]
+        {
+            let link_dir = dir.join("symlink-dist");
+            std::os::unix::fs::symlink(&dir, &link_dir).expect("symlink");
+            assert!(validated_web_dist_dir(Some(&link_dir)).is_none());
+
+            let outside_secret = std::env::temp_dir()
+                .join(format!("orbyn-outside-secret-{}.txt", uuid::Uuid::new_v4()));
+            std::fs::write(&outside_secret, b"top-secret").expect("secret");
+
+            let bad_dist =
+                std::env::temp_dir().join(format!("orbyn-bad-dist-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&bad_dist).expect("mkdir bad_dist");
+            std::os::unix::fs::symlink(&outside_secret, bad_dist.join("index.html"))
+                .expect("symlink index");
+            assert!(validated_web_dist_dir(Some(&bad_dist)).is_none());
+            let _ = std::fs::remove_dir_all(&bad_dist);
+
+            std::os::unix::fs::symlink(&outside_secret, dir.join("leak.txt"))
+                .expect("symlink file");
+            let leak_resp = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/leak.txt")
+                        .body(Body::empty())
+                        .expect("req"),
+                )
+                .await
+                .expect("leak resp");
+            assert_eq!(leak_resp.status(), StatusCode::NOT_FOUND);
+
+            let _ = std::fs::remove_file(&outside_secret);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

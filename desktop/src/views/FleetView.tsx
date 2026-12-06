@@ -1,7 +1,7 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../components/Icon";
 import { TerminalDrawer } from "../components/TerminalDrawer";
-import { bridge, type ComputeBridge } from "../lib/bridge";
+import { bridge, getRuntimeMode, type ComputeBridge } from "../lib/bridge";
 import {
   formatBytes,
   nodeStatusTone,
@@ -14,6 +14,7 @@ import type {
   NodeControlAction,
   PolitenessMode,
   RegisteredNode,
+  RuntimeMode,
   SandboxKind,
 } from "../lib/types";
 
@@ -25,10 +26,17 @@ const clampPercent = (val: number | undefined): number | undefined =>
 export function FleetView({
   daemon,
   bridgeApi = bridge,
+  runtimeMode,
+  onConnectHub,
 }: {
   daemon: DaemonStatusView | null;
   bridgeApi?: ComputeBridge;
+  runtimeMode?: RuntimeMode;
+  onConnectHub?: () => void;
 }) {
+  const effectiveMode: RuntimeMode =
+    runtimeMode ?? (bridgeApi === bridge ? getRuntimeMode() : "desktop");
+  const webMode = effectiveMode === "web";
   const [nodes, setNodes] = useState<RegisteredNode[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -202,11 +210,24 @@ export function FleetView({
 
       {!loggedIn ? (
         <div className="empty">
-          <h3>Sign in to view your compute fleet</h3>
+          <h3>
+            {webMode ? "Connect to Compute Hub to inspect your fleet" : "Sign in to view your compute fleet"}
+          </h3>
           <p>
-            Authenticate locally with <span className="mono">orbyn-compute login</span> to list
-            registered nodes, inspect capacity, and pause or drain workers across your account.
+            {webMode ? (
+              "Connect with a session bearer token in memory (never written to browser storage) to monitor nodes, toggle sharing limits, and send Wake-on-LAN."
+            ) : (
+              <>
+                Authenticate locally with <span className="mono">orbyn-compute login</span> to list
+                registered nodes, inspect capacity, and pause or drain workers across your account.
+              </>
+            )}
           </p>
+          {webMode && onConnectHub && (
+            <button type="button" className="btn" onClick={onConnectHub}>
+              Connect to Compute Hub
+            </button>
+          )}
         </div>
       ) : (
         <div className="pad">
@@ -428,7 +449,7 @@ export function FleetView({
                                         >
                                           Drain
                                         </button>
-                                        {node.capabilities.allow_shell && (
+                                        {!webMode && node.capabilities.allow_shell && (
                                           <button
                                             type="button"
                                             className="btn"

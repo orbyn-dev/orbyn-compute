@@ -1,0 +1,1294 @@
+//! Real Postgres integration tests for `compute-hub`.
+//!
+//! Run with:
+//! `DATABASE_URL=postgres://orbyn:orbyn@127.0.0.1:15432/orbyn_compute_dev cargo test -p compute-hub --test hub_postgres -- --include-ignored`
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::Utc;
+use compute_contracts::{
+    ActiveLeaseRef, CasDigest, CasMissingRequest, CasMissingResponse, DeviceRole, FailurePolicy,
+    JobKind, JobPriority, JobSpec, JobState, JobStatusResponse, LogsPageResponse, NodeBudget,
+    NodeCapabilities, NodeClientMessage, NodeConnectProof, NodeControlAction, NodeListResponse,
+    NodeServerMessage, NodeStatus, PolitenessMode, RemoteBudgetUpdateRequest,
+    RemoteNodeControlRequest, RetryPolicy, SandboxKind, ShardConstraints, ShardSpec, ShardState,
+    SubmitJobRequest, SubmitJobResponse, WrappedKeyEnvelope,
+};
+use compute_crypto::{DeviceKeys, MAX_CHUNK_BYTES, sign_connect_proof};
+use compute_hub::{
+    DeviceState, HubConfig, HubError, HubState, MockSessionVerifier, VerifiedSession, connect_pool,
+    db, migrate, router, scheduler,
+};
+use futures_util::{SinkExt, StreamExt};
+use reqwest::StatusCode;
+use sqlx::PgPool;
+use tokio::sync::Mutex;
+use tokio_tungstenite::tungstenite::Message;
+use uuid::Uuid;
+
+const GIB: u64 = 1024 * 1024 * 1024;
+type WsSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+static DB_GUARD: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn db_guard() -> &'static Mutex<()> {
+    DB_GUARD.get_or_init(|| Mutex::new(()))
+}
+
+struct TestHub {
+    base_url: String,
+    ws_base: String,
+    state: HubState,
+    verifier: Arc<MockSessionVerifier>,
+    cas_dir: PathBuf,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl Drop for TestHub {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        let _ = std::fs::remove_dir_all(&self.cas_dir);
+    }
+}
+
+fn test_config(database_url: String, cas_dir: PathBuf) -> HubConfig {
+    let map: HashMap<&str, String> = HashMap::from([
+        ("COMPUTE_DATABASE_URL", database_url),
+        ("ORBYN_ENGINE_INTERNAL_URL", "http://127.0.0.1:18082".into()),
+        ("COMPUTE_BIND", "127.0.0.1:0".into()),
+        ("COMPUTE_CAS_DIR", cas_dir.to_string_lossy().into_owned()),
+        ("COMPUTE_CAS_MAX_BYTES", (20 * 1024 * 1024).to_string()),
+        ("COMPUTE_CAS_TTL_SECS", "604800".into()),
+        ("COMPUTE_STARTUP_GRACE_SECS", "45".into()),
+        ("COMPUTE_ENGINE_OUTAGE_GRACE_SECS", "1".into()),
+        ("COMPUTE_LEASE_TTL_SECS", "30".into()),
+        ("COMPUTE_SWEEP_INTERVAL_MS", "150".into()),
+        ("COMPUTE_WS_PING_SECS", "30".into()),
+        ("COMPUTE_WS_IDLE_SECS", "90".into()),
+        ("COMPUTE_SESSION_RECHECK_SECS", "1".into()),
+    ]);
+    HubConfig::from_lookup(|k| map.get(k).cloned()).expect("test config")
+}
+
+async fn setup_clean_db() -> (String, PgPool) {
+    let url = std::env::var("DATABASE_URL")
+        .or_else(|_| std::env::var("COMPUTE_DATABASE_URL"))
+        .expect("DATABASE_URL must be set for ignored Postgres tests");
+    let cfg = test_config(url.clone(), std::env::temp_dir().join("unused"));
+    let pool = connect_pool(&cfg).await.expect("connect pool");
+    migrate(&pool).await.expect("migrate");
+    sqlx::query("TRUNCATE nodes, jobs, cas_objects, shard_duration_stats RESTART IDENTITY CASCADE")
+        .execute(&pool)
+        .await
+        .expect("truncate");
+    (url, pool)
+}
+
+async fn start_hub_with_config(cfg: HubConfig, pool: PgPool) -> TestHub {
+    let verifier = Arc::new(MockSessionVerifier::new());
+    let state = HubState::new(cfg.clone(), pool, verifier.clone());
+    let app = router(state.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let bg_state = state.clone();
+    tokio::spawn(scheduler::run_background(bg_state, shutdown_rx));
+
+    let mut srv_rx = shutdown_tx.subscribe();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = srv_rx.wait_for(|d| *d).await;
+            })
+            .await;
+    });
+
+    TestHub {
+        base_url: format!("http://{addr}"),
+        ws_base: format!("ws://{addr}"),
+        state,
+        verifier,
+        cas_dir: cfg.cas_dir,
+        shutdown_tx,
+    }
+}
+
+fn temp_cas_dir(tag: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("orbyn-compute-hub-test-{tag}-{}", Uuid::new_v4()))
+}
+
+fn ready_caps() -> NodeCapabilities {
+    NodeCapabilities {
+        os: "linux".into(),
+        arch: "x86_64".into(),
+        runtimes: vec!["docker".into(), "rust".into()],
+        cpu_cores: 16,
+        total_memory_bytes: 32 * GIB,
+        gpu_devices: vec![],
+        total_vram_bytes: 0,
+        on_battery: false,
+        user_idle: false,
+        disk_pressure: false,
+        has_container_runtime: true,
+        warm_cas_digests: vec![],
+    }
+}
+
+fn ready_budget(sharing_enabled: bool) -> NodeBudget {
+    NodeBudget {
+        sharing_enabled,
+        politeness_mode: PolitenessMode::Dedicated,
+        max_cpu_cores: 16,
+        max_cpu_percent: 100,
+        max_memory_bytes: 32 * GIB,
+        gpu_enabled: false,
+        max_vram_bytes: 0,
+        max_storage_bytes: 100 * GIB,
+        max_job_scratch_bytes: 20 * GIB,
+        sandbox: SandboxKind::Container,
+        allow_bridge_network: false,
+        max_job_timeout_secs: 1800,
+        free_cpu_cores: 16,
+        free_memory_bytes: 32 * GIB,
+        free_vram_bytes: 0,
+        free_storage_bytes: 100 * GIB,
+    }
+}
+
+fn register_device(
+    verifier: &MockSessionVerifier,
+    token: &str,
+    account_id: &str,
+    device_id: &str,
+) -> DeviceKeys {
+    let keys = DeviceKeys::generate().expect("keys");
+    let pubk = keys.public();
+    verifier.insert(
+        token,
+        VerifiedSession {
+            account_id: account_id.into(),
+            device_id: device_id.into(),
+            device_state: DeviceState::Trusted,
+            app: Some("compute".into()),
+            signing_key: pubk.signing,
+            agreement_key: pubk.agreement,
+        },
+    );
+    keys
+}
+
+async fn next_ws_msg(socket: &mut WsSocket) -> NodeServerMessage {
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .expect("ws timeout")
+            .expect("ws stream open")
+            .expect("ws ok");
+        match frame {
+            Message::Text(text) => {
+                let msg: NodeServerMessage = serde_json::from_str(&text).expect("parse server msg");
+                if matches!(msg, NodeServerMessage::Ping { .. }) {
+                    let _ = send_ws_msg(socket, &NodeClientMessage::Pong { ts_unix_ms: 0 }).await;
+                    continue;
+                }
+                return msg;
+            }
+            Message::Ping(p) => {
+                let _ = socket.send(Message::Pong(p)).await;
+            }
+            other => panic!("unexpected ws frame: {other:?}"),
+        }
+    }
+}
+
+async fn send_ws_msg(socket: &mut WsSocket, msg: &NodeClientMessage) {
+    let json = serde_json::to_string(msg).expect("serialize client msg");
+    socket
+        .send(Message::Text(json.into()))
+        .await
+        .expect("send ws");
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connect_and_auth_node(
+    hub: &TestHub,
+    token: &str,
+    account_id: &str,
+    device_id: &str,
+    keys: &DeviceKeys,
+    role: DeviceRole,
+    budget: NodeBudget,
+    active_leases: Vec<ActiveLeaseRef>,
+) -> (WsSocket, NodeStatus, Vec<ActiveLeaseRef>) {
+    let (mut socket, _) = tokio_tungstenite::connect_async(format!("{}/v1/nodes/ws", hub.ws_base))
+        .await
+        .expect("ws connect");
+
+    let challenge = match next_ws_msg(&mut socket).await {
+        NodeServerMessage::Challenge { challenge } => challenge,
+        other => panic!("expected Challenge, got {other:?}"),
+    };
+    let nonce_vec = URL_SAFE_NO_PAD
+        .decode(challenge.nonce_b64.as_bytes())
+        .expect("nonce b64");
+    let nonce: [u8; 32] = nonce_vec.try_into().expect("nonce 32");
+    let now = Utc::now().timestamp();
+    let sig = sign_connect_proof(keys, account_id, device_id, &nonce, now).expect("sign");
+
+    send_ws_msg(
+        &mut socket,
+        &NodeClientMessage::Authenticate {
+            proof: NodeConnectProof {
+                account_id: account_id.into(),
+                device_id: device_id.into(),
+                nonce_b64: challenge.nonce_b64,
+                signed_at_unix: now,
+                signature_b64: URL_SAFE_NO_PAD.encode(sig),
+                bearer_token: Some(token.into()),
+                role,
+                capabilities: ready_caps(),
+                active_budget: budget,
+                active_leases,
+            },
+        },
+    )
+    .await;
+
+    match next_ws_msg(&mut socket).await {
+        NodeServerMessage::Authenticated {
+            device_id: got_id,
+            status,
+            reattached_leases,
+        } => {
+            assert_eq!(got_id, device_id);
+            (socket, status, reattached_leases)
+        }
+        other => panic!("expected Authenticated, got {other:?}"),
+    }
+}
+
+fn sample_submit_request(
+    recipients: Vec<String>,
+    queue_timeout_secs: u64,
+    idempotency_key: Option<String>,
+    constraints: ShardConstraints,
+    retry_policy: RetryPolicy,
+) -> SubmitJobRequest {
+    let wrapped_keys = recipients
+        .iter()
+        .map(|d| WrappedKeyEnvelope {
+            device_id: d.clone(),
+            ephemeral_public: "ZXBo".into(),
+            ciphertext: "Y3Q".into(),
+            sender_signing_key: "c2s".into(),
+            signature: "c2ln".into(),
+        })
+        .collect();
+    SubmitJobRequest {
+        job: JobSpec {
+            job_id: String::new(),
+            account_id: String::new(),
+            submitter_device_id: String::new(),
+            kind: JobKind::Single,
+            priority: JobPriority::Batch,
+            retry_policy,
+            failure_policy: FailurePolicy::FailFast,
+            queue_timeout_secs,
+            manifest_digest: None,
+            wrapped_key_recipients: recipients,
+            idempotency_key,
+            shards: vec![ShardSpec {
+                shard_id: "s1".into(),
+                shard_index: 0,
+                shard_key_hash: "h1".into(),
+                estimated_ms: 100,
+                max_attempts: 2,
+                constraints,
+            }],
+            edges: vec![],
+        },
+        wrapped_keys,
+        sealed_manifest: "bWFuaWZlc3Q".into(),
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn submission_admission_idempotency_and_waiting_for_node_wakeup() {
+    let _guard = db_guard().lock().await;
+    let (url, pool) = setup_clean_db().await;
+    let hub = start_hub_with_config(test_config(url, temp_cas_dir("admit")), pool).await;
+    let client = reqwest::Client::new();
+
+    let submit_keys = register_device(&hub.verifier, "tok-laptop", "acct-1", "laptop-1");
+    let node_keys = register_device(&hub.verifier, "tok-node", "acct-1", "node-1");
+
+    // 1. No capable node -> 400 no_capable_node.
+    let bad_req = sample_submit_request(
+        vec!["node-1".into()],
+        60,
+        None,
+        ShardConstraints {
+            os: Some("linux".into()),
+            ..ShardConstraints::default()
+        },
+        RetryPolicy::Idempotent,
+    );
+    let resp = client
+        .post(format!("{}/v1/jobs", hub.base_url))
+        .bearer_auth("tok-laptop")
+        .json(&bad_req)
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = resp.json().await.expect("json");
+    assert_eq!(body["code"], "no_capable_node");
+
+    // Register node-1 via WS, then disconnect so it is Offline in Postgres.
+    let (mut ws_node, st, _) = connect_and_auth_node(
+        &hub,
+        "tok-node",
+        "acct-1",
+        "node-1",
+        &node_keys,
+        DeviceRole::Node,
+        ready_budget(true),
+        vec![],
+    )
+    .await;
+    assert_eq!(st, NodeStatus::Ready);
+    let _ = ws_node.close(None).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // 2. Offline node with queue_timeout_secs == 0 -> 503 matching_nodes_offline.
+    let no_wait_req = sample_submit_request(
+        vec!["node-1".into()],
+        0,
+        None,
+        ShardConstraints {
+            os: Some("linux".into()),
+            ..ShardConstraints::default()
+        },
+        RetryPolicy::Idempotent,
+    );
+    let resp = client
+        .post(format!("{}/v1/jobs", hub.base_url))
+        .bearer_auth("tok-laptop")
+        .json(&no_wait_req)
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let err_body: serde_json::Value = resp.json().await.expect("json");
+    assert_eq!(err_body["code"], "matching_nodes_offline");
+
+    // 3. Offline node with queue_timeout_secs > 0 -> WaitingForNode + idempotency replay.
+    let wait_req = sample_submit_request(
+        vec!["node-1".into()],
+        30,
+        Some("idem-key-1".into()),
+        ShardConstraints {
+            os: Some("linux".into()),
+            ..ShardConstraints::default()
+        },
+        RetryPolicy::Idempotent,
+    );
+    let resp1 = client
+        .post(format!("{}/v1/jobs", hub.base_url))
+        .bearer_auth("tok-laptop")
+        .json(&wait_req)
+        .send()
+        .await
+        .expect("send1");
+    assert_eq!(resp1.status(), StatusCode::CREATED);
+    let sub1: SubmitJobResponse = resp1.json().await.expect("sub1");
+    assert!(!sub1.replayed);
+    assert_eq!(sub1.state, JobState::WaitingForNode);
+    assert_eq!(sub1.shards[0].state, ShardState::WaitingForNode);
+
+    // Replay same idempotency_key -> replayed: true, same job_id.
+    let resp2 = client
+        .post(format!("{}/v1/jobs", hub.base_url))
+        .bearer_auth("tok-laptop")
+        .json(&wait_req)
+        .send()
+        .await
+        .expect("send2");
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let sub2: SubmitJobResponse = resp2.json().await.expect("sub2");
+    assert!(sub2.replayed);
+    assert_eq!(sub2.job_id, sub1.job_id);
+
+    // 4. Node reconnects Ready -> WaitingForNode wakes up and leases shard!
+    let (mut ws_node2, st2, _) = connect_and_auth_node(
+        &hub,
+        "tok-node",
+        "acct-1",
+        "node-1",
+        &node_keys,
+        DeviceRole::Node,
+        ready_budget(true),
+        vec![],
+    )
+    .await;
+    assert_eq!(st2, NodeStatus::Ready);
+
+    let assigned = next_ws_msg(&mut ws_node2).await;
+    match assigned {
+        NodeServerMessage::LeaseAssign { lease, shard, .. } => {
+            assert_eq!(lease.job_id, sub1.job_id);
+            assert_eq!(shard.shard_id, "s1");
+            assert_eq!(lease.attempt, 1);
+        }
+        other => panic!("expected LeaseAssign after wake-up, got {other:?}"),
+    }
+
+    // Also confirm laptop-1 cannot enable sharing via PUT /v1/nodes/{id}/budget when role=client.
+    let (mut ws_client, client_st, _) = connect_and_auth_node(
+        &hub,
+        "tok-laptop",
+        "acct-1",
+        "laptop-1",
+        &submit_keys,
+        DeviceRole::Client,
+        ready_budget(true),
+        vec![],
+    )
+    .await;
+    assert_eq!(client_st, NodeStatus::Paused);
+    let budget_resp = client
+        .put(format!("{}/v1/nodes/laptop-1/budget", hub.base_url))
+        .bearer_auth("tok-laptop")
+        .json(&RemoteBudgetUpdateRequest {
+            budget: ready_budget(true),
+        })
+        .send()
+        .await
+        .expect("budget");
+    assert_eq!(budget_resp.status(), StatusCode::FORBIDDEN);
+    let _ = ws_client.close(None).await;
+    let _ = ws_node2.close(None).await;
+}
+
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn lease_grant_stale_409_rejection_and_logs_pagination() {
+    let _guard = db_guard().lock().await;
+    let (url, pool) = setup_clean_db().await;
+    let mut cfg = test_config(url, temp_cas_dir("lease"));
+    cfg.lease_ttl_secs = 1; // fast 1s TTL to test expiry + reassignment
+    let hub = start_hub_with_config(cfg, pool.clone()).await;
+    let client = reqwest::Client::new();
+
+    let _submit_keys = register_device(&hub.verifier, "tok-laptop", "acct-1", "laptop-1");
+    let n1_keys = register_device(&hub.verifier, "tok-n1", "acct-1", "n1");
+    let n2_keys = register_device(&hub.verifier, "tok-n2", "acct-1", "n2");
+
+    let (mut ws1, _, _) = connect_and_auth_node(
+        &hub,
+        "tok-n1",
+        "acct-1",
+        "n1",
+        &n1_keys,
+        DeviceRole::Node,
+        ready_budget(true),
+        vec![],
+    )
+    .await;
+
+    let req = sample_submit_request(
+        vec!["n1".into(), "n2".into()],
+        60,
+        None,
+        ShardConstraints::default(),
+        RetryPolicy::Idempotent,
+    );
+    let sub: SubmitJobResponse = client
+        .post(format!("{}/v1/jobs", hub.base_url))
+        .bearer_auth("tok-laptop")
+        .json(&req)
+        .send()
+        .await
+        .expect("submit")
+        .json()
+        .await
+        .expect("json");
+
+    let l1 = match next_ws_msg(&mut ws1).await {
+        NodeServerMessage::LeaseAssign { lease, .. } => lease,
+        other => panic!("expected L1, got {other:?}"),
+    };
+    send_ws_msg(
+        &mut ws1,
+        &NodeClientMessage::ShardProgress {
+            job_id: sub.job_id.clone(),
+            shard_id: "s1".into(),
+            lease_id: l1.lease_id,
+            state: ShardState::Staging,
+        },
+    )
+    .await;
+    send_ws_msg(
+        &mut ws1,
+        &NodeClientMessage::ShardProgress {
+            job_id: sub.job_id.clone(),
+            shard_id: "s1".into(),
+            lease_id: l1.lease_id,
+            state: ShardState::Running,
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Sleep past 1s TTL + sweeper tick without heartbeat so L1 expires and re-queues.
+    let _ = ws1.close(None).await;
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+
+    let (mut ws2, _, _) = connect_and_auth_node(
+        &hub,
+        "tok-n2",
+        "acct-1",
+        "n2",
+        &n2_keys,
+        DeviceRole::Node,
+        ready_budget(true),
+        vec![],
+    )
+    .await;
+
+    let l2 = match next_ws_msg(&mut ws2).await {
+        NodeServerMessage::LeaseAssign { lease, .. } => lease,
+        other => panic!("expected L2, got {other:?}"),
+    };
+    assert!(l2.lease_id > l1.lease_id);
+    assert_eq!(l2.attempt, 2);
+
+    // n1 reconnects and tries to commit stale L1 -> rejected with LeaseRevoked(lease_superseded)
+    // and db::complete_shard returns HubError::LeaseSuperseded (HTTP 409).
+    let stale_err = db::complete_shard(&pool, "n1", &sub.job_id, "s1", l1.lease_id, None, 10)
+        .await
+        .expect_err("stale lease must be rejected");
+    assert!(matches!(stale_err, HubError::LeaseSuperseded { .. }));
+    let resp = axum::response::IntoResponse::into_response(stale_err);
+    assert_eq!(resp.status(), axum::http::StatusCode::CONFLICT);
+
+    let (mut ws1_reconn, _, _) = connect_and_auth_node(
+        &hub,
+        "tok-n1",
+        "acct-1",
+        "n1",
+        &n1_keys,
+        DeviceRole::Node,
+        ready_budget(true),
+        vec![],
+    )
+    .await;
+    send_ws_msg(
+        &mut ws1_reconn,
+        &NodeClientMessage::ShardCompleted {
+            job_id: sub.job_id.clone(),
+            shard_id: "s1".into(),
+            lease_id: l1.lease_id,
+            output_digest: None,
+            duration_ms: 50,
+        },
+    )
+    .await;
+    match next_ws_msg(&mut ws1_reconn).await {
+        NodeServerMessage::LeaseRevoked {
+            lease_id, reason, ..
+        } => {
+            assert_eq!(lease_id, l1.lease_id);
+            assert_eq!(reason, "lease_superseded");
+        }
+        other => panic!("expected LeaseRevoked, got {other:?}"),
+    }
+
+    // L2 progresses, streams logs (>64 KiB total across 3 frames), and completes cleanly.
+    send_ws_msg(
+        &mut ws2,
+        &NodeClientMessage::ShardProgress {
+            job_id: sub.job_id.clone(),
+            shard_id: "s1".into(),
+            lease_id: l2.lease_id,
+            state: ShardState::Staging,
+        },
+    )
+    .await;
+    send_ws_msg(
+        &mut ws2,
+        &NodeClientMessage::ShardProgress {
+            job_id: sub.job_id.clone(),
+            shard_id: "s1".into(),
+            lease_id: l2.lease_id,
+            state: ShardState::Running,
+        },
+    )
+    .await;
+    let big_frame = "A".repeat(30 * 1024);
+    for seq in 1..=3 {
+        send_ws_msg(
+            &mut ws2,
+            &NodeClientMessage::LogFrame {
+                job_id: sub.job_id.clone(),
+                shard_id: "s1".into(),
+                lease_id: l2.lease_id,
+                seq,
+                sealed_frame_b64: big_frame.clone(),
+            },
+        )
+        .await;
+    }
+    send_ws_msg(
+        &mut ws2,
+        &NodeClientMessage::ShardCompleted {
+            job_id: sub.job_id.clone(),
+            shard_id: "s1".into(),
+            lease_id: l2.lease_id,
+            output_digest: Some(CasDigest {
+                blake3_hex: "b".repeat(64),
+                size_bytes: 123,
+            }),
+            duration_ms: 200,
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let status: JobStatusResponse = client
+        .get(format!("{}/v1/jobs/{}", hub.base_url, sub.job_id))
+        .bearer_auth("tok-laptop")
+        .send()
+        .await
+        .expect("get job")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(status.state, JobState::Completed);
+
+    // Logs page 1 must enforce <= 64 KiB (2 frames * 30 KiB = 60 KiB <= 64 KiB; 3rd spills to page 2).
+    let page1: LogsPageResponse = client
+        .get(format!("{}/v1/jobs/{}/logs", hub.base_url, sub.job_id))
+        .bearer_auth("tok-laptop")
+        .send()
+        .await
+        .expect("logs1")
+        .json()
+        .await
+        .expect("logs1 json");
+    assert_eq!(page1.frames.len(), 2);
+    assert!(page1.has_more);
+    let cursor = page1.next_cursor.expect("cursor");
+
+    let page2: LogsPageResponse = client
+        .get(format!(
+            "{}/v1/jobs/{}/logs?after={cursor}",
+            hub.base_url, sub.job_id
+        ))
+        .bearer_auth("tok-laptop")
+        .send()
+        .await
+        .expect("logs2")
+        .json()
+        .await
+        .expect("logs2 json");
+    assert_eq!(page2.frames.len(), 1);
+    assert!(!page2.has_more);
+
+    let _ = ws2.close(None).await;
+    let _ = ws1_reconn.close(None).await;
+}
+
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn startup_grace_45s_reattach_and_engine_outage_120s_vs_401_revoke() {
+    let _guard = db_guard().lock().await;
+    let (url, pool) = setup_clean_db().await;
+
+    // Seed a pre-existing node, job, shard, and active lease created BEFORE Hub startup.
+    let n1_keys = DeviceKeys::generate().expect("keys");
+    db::upsert_connected_node(
+        &pool,
+        "acct-1",
+        "n1",
+        DeviceRole::Node,
+        &ready_caps(),
+        ready_budget(true),
+    )
+    .await
+    .expect("upsert");
+
+    let req = sample_submit_request(
+        vec!["n1".into()],
+        60,
+        None,
+        ShardConstraints::default(),
+        RetryPolicy::Idempotent,
+    );
+    let (sub, _) = db::submit_job(&pool, "acct-1", "laptop-1", req)
+        .await
+        .expect("submit");
+    let lease = db::grant_lease_for_ready_shard(&pool, &sub.job_id, "s1", "n1", 30)
+        .await
+        .expect("grant")
+        .expect("lease");
+    db::update_shard_progress(
+        &pool,
+        "n1",
+        &sub.job_id,
+        "s1",
+        lease.lease_id,
+        ShardState::Staging,
+    )
+    .await
+    .expect("staging");
+    db::update_shard_progress(
+        &pool,
+        "n1",
+        &sub.job_id,
+        "s1",
+        lease.lease_id,
+        ShardState::Running,
+    )
+    .await
+    .expect("running");
+    // Simulate lease expiry shortly before Hub restart so 45s startup grace protects it.
+    sqlx::query("UPDATE leases SET expires_at = now() - interval '3 seconds' WHERE lease_id = $1")
+        .bind(i64::try_from(lease.lease_id).expect("i64"))
+        .execute(&pool)
+        .await
+        .expect("expire");
+
+    // Boot Hub with 45s startup grace, 1s session recheck, 2s engine outage grace.
+    let mut cfg = test_config(url, temp_cas_dir("grace"));
+    cfg.startup_grace_secs = 45;
+    cfg.session_recheck_secs = 1;
+    cfg.engine_outage_grace_secs = 2;
+    let hub = start_hub_with_config(cfg, pool.clone()).await;
+
+    let pubk = n1_keys.public();
+    hub.verifier.insert(
+        "tok-n1",
+        VerifiedSession {
+            account_id: "acct-1".into(),
+            device_id: "n1".into(),
+            device_state: DeviceState::Trusted,
+            app: Some("compute".into()),
+            signing_key: pubk.signing,
+            agreement_key: pubk.agreement,
+        },
+    );
+
+    // Wait two sweep ticks to prove the 45s startup grace prevents sweeping the pre-existing lease.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    let active_ref = ActiveLeaseRef {
+        job_id: sub.job_id.clone(),
+        shard_id: "s1".into(),
+        lease_id: lease.lease_id,
+    };
+    let (mut ws, _st, reattached) = connect_and_auth_node(
+        &hub,
+        "tok-n1",
+        "acct-1",
+        "n1",
+        &n1_keys,
+        DeviceRole::Node,
+        ready_budget(true),
+        vec![active_ref.clone()],
+    )
+    .await;
+    assert_eq!(reattached, vec![active_ref]);
+
+    // Test 5xx transient outage grace: keep existing WS alive during < 2s outage while blocking new handshakes.
+    hub.verifier
+        .set_transient_outage(Some("orbyn-engine 503".into()));
+    let (mut blocked_ws, _) =
+        tokio_tungstenite::connect_async(format!("{}/v1/nodes/ws", hub.ws_base))
+            .await
+            .expect("ws connect");
+    let ch = match next_ws_msg(&mut blocked_ws).await {
+        NodeServerMessage::Challenge { challenge } => challenge,
+        other => panic!("expected challenge, got {other:?}"),
+    };
+    let nonce: [u8; 32] = URL_SAFE_NO_PAD
+        .decode(ch.nonce_b64.as_bytes())
+        .expect("b64")
+        .try_into()
+        .expect("32");
+    let now = Utc::now().timestamp();
+    let sig = sign_connect_proof(&n1_keys, "acct-1", "n1", &nonce, now).expect("sig");
+    send_ws_msg(
+        &mut blocked_ws,
+        &NodeClientMessage::Authenticate {
+            proof: NodeConnectProof {
+                account_id: "acct-1".into(),
+                device_id: "n1".into(),
+                nonce_b64: ch.nonce_b64,
+                signed_at_unix: now,
+                signature_b64: URL_SAFE_NO_PAD.encode(sig),
+                bearer_token: Some("tok-n1".into()),
+                role: DeviceRole::Node,
+                capabilities: ready_caps(),
+                active_budget: ready_budget(true),
+                active_leases: vec![],
+            },
+        },
+    )
+    .await;
+    match next_ws_msg(&mut blocked_ws).await {
+        NodeServerMessage::Error { error } => assert_eq!(error.code, "engine_unavailable"),
+        other => panic!("expected engine_unavailable, got {other:?}"),
+    }
+
+    // Recover engine before 2s grace expires -> existing ws survives!
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    hub.verifier.set_transient_outage(None);
+    send_ws_msg(
+        &mut ws,
+        &NodeClientMessage::Heartbeat {
+            capabilities: ready_caps(),
+            active_budget: ready_budget(true),
+            active_leases: vec![],
+        },
+    )
+    .await;
+
+    // Now test explicit 401 session revocation -> immediate WS close (1008), node Revoked, shard requeued!
+    hub.verifier.revoke("tok-n1");
+    let frame = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Text(txt))) => {
+                    let msg: NodeServerMessage = serde_json::from_str(&txt).expect("parse");
+                    if let NodeServerMessage::Error { error } = msg {
+                        return error.code;
+                    }
+                }
+                Some(Ok(Message::Close(_))) => return "closed".into(),
+                other => panic!("unexpected during revoke: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("revoke timeout");
+    assert_eq!(frame, "unauthorized");
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let node = db::get_account_node(&pool, "acct-1", "n1")
+        .await
+        .expect("get node")
+        .expect("node");
+    assert_eq!(node.status, NodeStatus::Revoked);
+
+    let status = db::get_job_status(&pool, "acct-1", &sub.job_id)
+        .await
+        .expect("job");
+    assert_eq!(status.shards[0].state, ShardState::Queued);
+}
+
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn cas_upload_missing_get_and_8_mib_limit() {
+    let _guard = db_guard().lock().await;
+    let (url, pool) = setup_clean_db().await;
+    let hub = start_hub_with_config(test_config(url, temp_cas_dir("cas")), pool).await;
+    let client = reqwest::Client::new();
+    let _keys = register_device(&hub.verifier, "tok-1", "acct-1", "dev-1");
+
+    let hash_small = blake3::hash(b"cipher-1").to_hex().to_string();
+    let hash_max = blake3::hash(b"cipher-8mib").to_hex().to_string();
+    let hash_over = blake3::hash(b"cipher-over").to_hex().to_string();
+
+    // Missing check reports all digests initially.
+    let missing: CasMissingResponse = client
+        .post(format!("{}/v1/cas/missing", hub.base_url))
+        .bearer_auth("tok-1")
+        .json(&CasMissingRequest {
+            digests: vec![hash_small.clone(), hash_max.clone()],
+        })
+        .send()
+        .await
+        .expect("missing")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(missing.missing, vec![hash_small.clone(), hash_max.clone()]);
+
+    // Upload small chunk and exact 8 MiB chunk -> 204.
+    let put_small = client
+        .put(format!("{}/v1/cas/{hash_small}", hub.base_url))
+        .bearer_auth("tok-1")
+        .body(b"opaque-ciphertext-bytes".to_vec())
+        .send()
+        .await
+        .expect("put small");
+    assert_eq!(put_small.status(), StatusCode::NO_CONTENT);
+
+    let exact_8mib = vec![0xABu8; MAX_CHUNK_BYTES];
+    let put_8mib = client
+        .put(format!("{}/v1/cas/{hash_max}", hub.base_url))
+        .bearer_auth("tok-1")
+        .body(exact_8mib.clone())
+        .send()
+        .await
+        .expect("put 8mib");
+    assert_eq!(put_8mib.status(), StatusCode::NO_CONTENT);
+
+    // > 8 MiB chunk rejected with 413 payload_too_large.
+    let over_8mib = vec![0xCDu8; MAX_CHUNK_BYTES + 1];
+    let put_over = client
+        .put(format!("{}/v1/cas/{hash_over}", hub.base_url))
+        .bearer_auth("tok-1")
+        .body(over_8mib)
+        .send()
+        .await
+        .expect("put over");
+    assert_eq!(put_over.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // Missing check now returns empty.
+    let missing_after: CasMissingResponse = client
+        .post(format!("{}/v1/cas/missing", hub.base_url))
+        .bearer_auth("tok-1")
+        .json(&CasMissingRequest {
+            digests: vec![hash_small.clone(), hash_max.clone()],
+        })
+        .send()
+        .await
+        .expect("missing after")
+        .json()
+        .await
+        .expect("json");
+    assert!(missing_after.missing.is_empty());
+
+    // GET /v1/cas/{hash} returns exact ciphertext bytes.
+    let got = client
+        .get(format!("{}/v1/cas/{hash_small}", hub.base_url))
+        .bearer_auth("tok-1")
+        .send()
+        .await
+        .expect("get small");
+    assert_eq!(got.status(), StatusCode::OK);
+    assert_eq!(
+        got.bytes().await.expect("bytes").as_ref(),
+        b"opaque-ciphertext-bytes"
+    );
+
+    // GET /v1/nodes & POST /v1/nodes/{id}/control smoke check.
+    let nodes: NodeListResponse = client
+        .get(format!("{}/v1/nodes", hub.base_url))
+        .bearer_auth("tok-1")
+        .send()
+        .await
+        .expect("nodes")
+        .json()
+        .await
+        .expect("json");
+    assert!(nodes.nodes.is_empty());
+
+    let ctrl = client
+        .post(format!("{}/v1/nodes/missing-node/control", hub.base_url))
+        .bearer_auth("tok-1")
+        .json(&RemoteNodeControlRequest {
+            action: NodeControlAction::Pause,
+        })
+        .send()
+        .await
+        .expect("ctrl");
+    assert_eq!(ctrl.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn health_ready_cancel_at_most_once_and_cas_quota_ttl() {
+    let _guard = db_guard().lock().await;
+    let (url, pool) = setup_clean_db().await;
+    let mut cfg = test_config(url, temp_cas_dir("quota"));
+    cfg.cas_max_bytes = 100;
+    cfg.lease_ttl_secs = 1;
+    let hub = start_hub_with_config(cfg, pool.clone()).await;
+    let client = reqwest::Client::new();
+
+    // /health & /ready return 200.
+    let health = client
+        .get(format!("{}/health", hub.base_url))
+        .send()
+        .await
+        .expect("health");
+    assert_eq!(health.status(), StatusCode::OK);
+    let ready = client
+        .get(format!("{}/ready", hub.base_url))
+        .send()
+        .await
+        .expect("ready");
+    assert_eq!(ready.status(), StatusCode::OK);
+
+    let _submit_keys = register_device(&hub.verifier, "tok-laptop", "acct-1", "laptop-1");
+    let n1_keys = register_device(&hub.verifier, "tok-n1", "acct-1", "n1");
+
+    // Quota 100 bytes: 60 bytes succeeds, another 60 bytes fails with 507 cas_quota_exceeded.
+    let h1 = blake3::hash(b"chunk-1").to_hex().to_string();
+    let h2 = blake3::hash(b"chunk-2").to_hex().to_string();
+    let put1 = client
+        .put(format!("{}/v1/cas/{h1}", hub.base_url))
+        .bearer_auth("tok-laptop")
+        .body(vec![1u8; 60])
+        .send()
+        .await
+        .expect("put1");
+    assert_eq!(put1.status(), StatusCode::NO_CONTENT);
+    let put2 = client
+        .put(format!("{}/v1/cas/{h2}", hub.base_url))
+        .bearer_auth("tok-laptop")
+        .body(vec![2u8; 60])
+        .send()
+        .await
+        .expect("put2");
+    assert_eq!(put2.status(), StatusCode::INSUFFICIENT_STORAGE);
+
+    // Expire chunk-1 and run sweep_once -> file & row removed, chunk-2 now fits!
+    sqlx::query("UPDATE cas_objects SET expires_at = now() - interval '1 second'")
+        .execute(&pool)
+        .await
+        .expect("expire cas");
+    scheduler::sweep_once(&hub.state).await.expect("sweep");
+    let put2_after = client
+        .put(format!("{}/v1/cas/{h2}", hub.base_url))
+        .bearer_auth("tok-laptop")
+        .body(vec![2u8; 60])
+        .send()
+        .await
+        .expect("put2 after");
+    assert_eq!(put2_after.status(), StatusCode::NO_CONTENT);
+
+    // AtMostOnce shard in Running -> lease loss moves to UnknownOutcome without retry.
+    let (mut ws1, _, _) = connect_and_auth_node(
+        &hub,
+        "tok-n1",
+        "acct-1",
+        "n1",
+        &n1_keys,
+        DeviceRole::Node,
+        ready_budget(true),
+        vec![],
+    )
+    .await;
+    let req = sample_submit_request(
+        vec!["n1".into()],
+        60,
+        None,
+        ShardConstraints::default(),
+        RetryPolicy::AtMostOnce,
+    );
+    let sub: SubmitJobResponse = client
+        .post(format!("{}/v1/jobs", hub.base_url))
+        .bearer_auth("tok-laptop")
+        .json(&req)
+        .send()
+        .await
+        .expect("submit")
+        .json()
+        .await
+        .expect("json");
+    let l1 = match next_ws_msg(&mut ws1).await {
+        NodeServerMessage::LeaseAssign { lease, .. } => lease,
+        other => panic!("expected L1, got {other:?}"),
+    };
+    send_ws_msg(
+        &mut ws1,
+        &NodeClientMessage::ShardProgress {
+            job_id: sub.job_id.clone(),
+            shard_id: "s1".into(),
+            lease_id: l1.lease_id,
+            state: ShardState::Staging,
+        },
+    )
+    .await;
+    send_ws_msg(
+        &mut ws1,
+        &NodeClientMessage::ShardProgress {
+            job_id: sub.job_id.clone(),
+            shard_id: "s1".into(),
+            lease_id: l1.lease_id,
+            state: ShardState::Running,
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let _ = ws1.close(None).await;
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+
+    let status: JobStatusResponse = client
+        .get(format!("{}/v1/jobs/{}", hub.base_url, sub.job_id))
+        .bearer_auth("tok-laptop")
+        .send()
+        .await
+        .expect("status")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(status.state, JobState::Failed);
+    assert_eq!(status.shards[0].state, ShardState::UnknownOutcome);
+
+    // Submit another job and cancel it via POST /v1/jobs/{id}/cancel -> Cancelled.
+    let (mut ws2, _, _) = connect_and_auth_node(
+        &hub,
+        "tok-n1",
+        "acct-1",
+        "n1",
+        &n1_keys,
+        DeviceRole::Node,
+        ready_budget(true),
+        vec![],
+    )
+    .await;
+    let sub_cancel: SubmitJobResponse = client
+        .post(format!("{}/v1/jobs", hub.base_url))
+        .bearer_auth("tok-laptop")
+        .json(&sample_submit_request(
+            vec!["n1".into()],
+            60,
+            None,
+            ShardConstraints::default(),
+            RetryPolicy::Idempotent,
+        ))
+        .send()
+        .await
+        .expect("submit cancel")
+        .json()
+        .await
+        .expect("json");
+    let _l_cancel = next_ws_msg(&mut ws2).await;
+    let cancelled: JobStatusResponse = client
+        .post(format!(
+            "{}/v1/jobs/{}/cancel",
+            hub.base_url, sub_cancel.job_id
+        ))
+        .bearer_auth("tok-laptop")
+        .send()
+        .await
+        .expect("cancel")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(cancelled.state, JobState::Cancelled);
+    assert_eq!(cancelled.shards[0].state, ShardState::Cancelled);
+    match next_ws_msg(&mut ws2).await {
+        NodeServerMessage::CancelShard { job_id, .. } => assert_eq!(job_id, sub_cancel.job_id),
+        other => panic!("expected CancelShard, got {other:?}"),
+    }
+    let _ = ws2.close(None).await;
+}
+
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn reconnect_after_startup_grace_keeps_unexpired_lease_and_offline_budget_does_not_mutate_db()
+{
+    let _guard = db_guard().lock().await;
+    let (url, pool) = setup_clean_db().await;
+    let mut cfg = test_config(url, temp_cas_dir("reattach-after-grace"));
+    cfg.startup_grace_secs = 0; // Startup grace already elapsed!
+    cfg.lease_ttl_secs = 30;
+    let hub = start_hub_with_config(cfg, pool.clone()).await;
+    let client = reqwest::Client::new();
+
+    let _sub = register_device(&hub.verifier, "tok-laptop", "acct-1", "laptop-1");
+    let n1_keys = register_device(&hub.verifier, "tok-n1", "acct-1", "n1");
+
+    let (mut ws1, _, _) = connect_and_auth_node(
+        &hub,
+        "tok-n1",
+        "acct-1",
+        "n1",
+        &n1_keys,
+        DeviceRole::Node,
+        ready_budget(true),
+        vec![],
+    )
+    .await;
+
+    let sub: SubmitJobResponse = client
+        .post(format!("{}/v1/jobs", hub.base_url))
+        .bearer_auth("tok-laptop")
+        .json(&sample_submit_request(
+            vec!["n1".into()],
+            60,
+            None,
+            ShardConstraints::default(),
+            RetryPolicy::Idempotent,
+        ))
+        .send()
+        .await
+        .expect("submit")
+        .json()
+        .await
+        .expect("json");
+
+    let lease = match next_ws_msg(&mut ws1).await {
+        NodeServerMessage::LeaseAssign { lease, .. } => lease,
+        other => panic!("expected LeaseAssign, got {other:?}"),
+    };
+
+    // Transient WS disconnect while lease is still unexpired.
+    let _ = ws1.close(None).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Offline PUT /v1/nodes/{id}/budget must return 409 NodeOffline and NOT mutate Postgres.
+    let mut inflated = ready_budget(true);
+    inflated.max_cpu_cores = 256;
+    let budget_resp = client
+        .put(format!("{}/v1/nodes/n1/budget", hub.base_url))
+        .bearer_auth("tok-laptop")
+        .json(&compute_contracts::RemoteBudgetUpdateRequest { budget: inflated })
+        .send()
+        .await
+        .expect("put budget");
+    assert_eq!(budget_resp.status(), StatusCode::CONFLICT);
+    let stored_node = compute_hub::db::get_account_node(&pool, "acct-1", "n1")
+        .await
+        .expect("get node")
+        .expect("node exists");
+    assert_ne!(stored_node.budget.max_cpu_cores, 256);
+
+    // Reconnect after startup grace: unexpired lease MUST re-attach (plus stale lease is revoked).
+    let active_ref = ActiveLeaseRef {
+        job_id: sub.job_id.clone(),
+        shard_id: "s1".into(),
+        lease_id: lease.lease_id,
+    };
+    let stale_ref = ActiveLeaseRef {
+        job_id: sub.job_id.clone(),
+        shard_id: "s1".into(),
+        lease_id: lease.lease_id + 999,
+    };
+    let (mut ws2, _, reattached) = connect_and_auth_node(
+        &hub,
+        "tok-n1",
+        "acct-1",
+        "n1",
+        &n1_keys,
+        DeviceRole::Node,
+        ready_budget(true),
+        vec![active_ref.clone(), stale_ref.clone()],
+    )
+    .await;
+    assert_eq!(reattached, vec![active_ref]);
+    match next_ws_msg(&mut ws2).await {
+        NodeServerMessage::LeaseRevoked { lease_id, .. } => {
+            assert_eq!(lease_id, stale_ref.lease_id)
+        }
+        other => panic!("expected LeaseRevoked for stale ref, got {other:?}"),
+    }
+    let _ = ws2.close(None).await;
+}

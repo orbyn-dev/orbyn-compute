@@ -1,0 +1,235 @@
+//! Local `node-policy.toml` persistence and strict [`clamp_budget`] enforcement.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use compute_contracts::{
+    DeviceRole, NodeBudget, NodeCeiling, NodePolicyFile, POLICY_SCHEMA_VERSION,
+};
+use compute_core::policy::clamp_budget;
+use tokio::sync::RwLock;
+
+use crate::error::NodeError;
+use crate::platform::set_restrictive_file_permissions;
+
+/// Creates a safe default [`NodePolicyFile`] (`role = client`, `sharing_enabled = false`).
+pub fn default_policy(data_dir: impl Into<String>) -> NodePolicyFile {
+    let ceiling = NodeCeiling::default();
+    let requested = NodeBudget {
+        sharing_enabled: false,
+        ..NodeBudget::default()
+    };
+    let active_budget = clamp_budget(DeviceRole::Client, &ceiling, &requested)
+        .unwrap_or_else(|_| NodeBudget::default());
+    NodePolicyFile {
+        schema_version: POLICY_SCHEMA_VERSION,
+        role: DeviceRole::Client,
+        ceiling,
+        active_budget,
+        sharing_enabled: false,
+        data_dir: data_dir.into(),
+    }
+}
+
+/// Loads `node-policy.toml`, verifying `schema_version == 1` and clamping `active_budget`.
+pub fn load_policy(path: &Path) -> Result<NodePolicyFile, NodeError> {
+    let raw = std::fs::read_to_string(path).map_err(|source| NodeError::Io {
+        context: "read node-policy.toml",
+        source,
+    })?;
+    let mut policy: NodePolicyFile = toml::from_str(&raw)?;
+    if policy.schema_version != POLICY_SCHEMA_VERSION {
+        return Err(NodeError::UnsupportedPolicyVersion(policy.schema_version));
+    }
+    if policy.ceiling.schema_version != POLICY_SCHEMA_VERSION {
+        return Err(NodeError::UnsupportedPolicyVersion(
+            policy.ceiling.schema_version,
+        ));
+    }
+
+    let mut requested = policy.active_budget.clone();
+    requested.sharing_enabled = policy.role.can_share() && policy.sharing_enabled;
+    let clamped = clamp_budget(policy.role, &policy.ceiling, &requested)?;
+    policy.sharing_enabled = clamped.sharing_enabled;
+    policy.active_budget = clamped;
+    Ok(policy)
+}
+
+/// Atomically writes `node-policy.toml` after clamping `active_budget` against local ceilings.
+pub fn save_policy(path: &Path, policy: &NodePolicyFile) -> Result<NodePolicyFile, NodeError> {
+    if policy.schema_version != POLICY_SCHEMA_VERSION {
+        return Err(NodeError::UnsupportedPolicyVersion(policy.schema_version));
+    }
+    let mut sanitized = policy.clone();
+    let mut requested = sanitized.active_budget.clone();
+    requested.sharing_enabled = sanitized.role.can_share() && sanitized.sharing_enabled;
+    let clamped = clamp_budget(sanitized.role, &sanitized.ceiling, &requested)?;
+    sanitized.sharing_enabled = clamped.sharing_enabled;
+    sanitized.active_budget = clamped;
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|source| NodeError::Io {
+            context: "create policy directory",
+            source,
+        })?;
+    }
+
+    let encoded = toml::to_string_pretty(&sanitized)?;
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, encoded.as_bytes()).map_err(|source| NodeError::Io {
+        context: "write temporary node-policy.toml",
+        source,
+    })?;
+    set_restrictive_file_permissions(&tmp)?;
+    std::fs::rename(&tmp, path).map_err(|source| NodeError::Io {
+        context: "replace node-policy.toml",
+        source,
+    })?;
+    Ok(sanitized)
+}
+
+/// Thread-safe local policy manager enforcing local ceilings on every update.
+#[derive(Clone)]
+pub struct PolicyManager {
+    path: PathBuf,
+    state: Arc<RwLock<NodePolicyFile>>,
+}
+
+impl PolicyManager {
+    /// Loads an existing policy file or initializes a safe default (`role = client`) on disk.
+    pub fn load_or_init(path: PathBuf, default_data_dir: &str) -> Result<Self, NodeError> {
+        let policy = if path.exists() {
+            load_policy(&path)?
+        } else {
+            let init = default_policy(default_data_dir);
+            save_policy(&path, &init)?
+        };
+        Ok(Self {
+            path,
+            state: Arc::new(RwLock::new(policy)),
+        })
+    }
+
+    /// Wraps an already-constructed policy (primarily for tests).
+    pub fn from_policy(path: PathBuf, policy: NodePolicyFile) -> Result<Self, NodeError> {
+        let saved = save_policy(&path, &policy)?;
+        Ok(Self {
+            path,
+            state: Arc::new(RwLock::new(saved)),
+        })
+    }
+
+    pub async fn snapshot(&self) -> NodePolicyFile {
+        self.state.read().await.clone()
+    }
+
+    /// Toggles `sharing_enabled`, refusing to enable sharing on `DeviceRole::Client`.
+    pub async fn set_sharing(&self, enabled: bool) -> Result<NodePolicyFile, NodeError> {
+        let mut guard = self.state.write().await;
+        let mut requested = guard.active_budget.clone();
+        requested.sharing_enabled = enabled;
+        let clamped = clamp_budget(guard.role, &guard.ceiling, &requested)?;
+        let mut next = guard.clone();
+        next.sharing_enabled = clamped.sharing_enabled;
+        next.active_budget = clamped;
+        let saved = save_policy(&self.path, &next)?;
+        *guard = saved.clone();
+        Ok(saved)
+    }
+
+    /// Applies a remote or IPC live budget update, strictly clamped below local `ceiling`.
+    /// Remote callers can never enable sharing on `Client`, raise ceilings, or widen sandbox.
+    pub async fn apply_budget_update(
+        &self,
+        requested: &NodeBudget,
+    ) -> Result<NodePolicyFile, NodeError> {
+        let mut guard = self.state.write().await;
+        let clamped = clamp_budget(guard.role, &guard.ceiling, requested)?;
+        let mut next = guard.clone();
+        next.sharing_enabled = clamped.sharing_enabled;
+        next.active_budget = clamped;
+        let saved = save_policy(&self.path, &next)?;
+        *guard = saved.clone();
+        Ok(saved)
+    }
+
+    /// Updates the local role and hard ceiling (`orbyn-compute node init` / `node limits set --ceiling`).
+    pub async fn update_local_ceiling(
+        &self,
+        role: DeviceRole,
+        ceiling: NodeCeiling,
+        sharing_enabled: Option<bool>,
+        data_dir: Option<String>,
+    ) -> Result<NodePolicyFile, NodeError> {
+        let mut guard = self.state.write().await;
+        let mut next = guard.clone();
+        next.role = role;
+        next.ceiling = ceiling;
+        if let Some(dir) = data_dir {
+            next.data_dir = dir;
+        }
+        let want_share = sharing_enabled.unwrap_or(next.sharing_enabled) && role.can_share();
+        let mut requested = next.active_budget.clone();
+        requested.sharing_enabled = want_share;
+        let clamped = clamp_budget(role, &next.ceiling, &requested)?;
+        next.sharing_enabled = clamped.sharing_enabled;
+        next.active_budget = clamped;
+        let saved = save_policy(&self.path, &next)?;
+        *guard = saved.clone();
+        Ok(saved)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use compute_contracts::{PolitenessMode, SandboxKind};
+    use uuid::Uuid;
+
+    fn temp_policy_path() -> PathBuf {
+        std::env::temp_dir()
+            .join(format!("orbyn-policy-test-{}", Uuid::new_v4()))
+            .join("node-policy.toml")
+    }
+
+    #[tokio::test]
+    async fn client_default_refuses_sharing_and_remote_budget_cannot_raise_ceiling() {
+        let path = temp_policy_path();
+        let mgr = PolicyManager::load_or_init(path.clone(), "/tmp/orbyn-data").expect("init");
+        let snap = mgr.snapshot().await;
+        assert_eq!(snap.role, DeviceRole::Client);
+        assert!(!snap.sharing_enabled);
+
+        assert!(mgr.set_sharing(true).await.is_err());
+
+        // Switch locally to Node with Container ceiling
+        let ceiling = NodeCeiling {
+            max_cpu_cores: 4,
+            max_sandbox: SandboxKind::Container,
+            ..NodeCeiling::default()
+        };
+        let node_snap = mgr
+            .update_local_ceiling(DeviceRole::Node, ceiling, Some(true), None)
+            .await
+            .expect("node init");
+        assert!(node_snap.sharing_enabled);
+
+        // Remote BudgetUpdate tries to escalate CPU cores and widen sandbox to Process
+        let remote_req = NodeBudget {
+            sharing_enabled: true,
+            politeness_mode: PolitenessMode::Dedicated,
+            max_cpu_cores: 64,
+            sandbox: SandboxKind::Process,
+            free_cpu_cores: 64,
+            ..NodeBudget::default()
+        };
+        let clamped = mgr.apply_budget_update(&remote_req).await.expect("clamp");
+        assert_eq!(clamped.active_budget.max_cpu_cores, 4);
+        assert_eq!(clamped.active_budget.free_cpu_cores, 4);
+        assert_eq!(clamped.active_budget.sandbox, SandboxKind::Container);
+
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}

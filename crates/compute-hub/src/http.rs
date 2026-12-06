@@ -1,0 +1,323 @@
+//! Axum HTTP router and handlers for Compute Hub.
+
+use axum::body::Bytes;
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State};
+use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use compute_contracts::{
+    ApiError, CasMissingRequest, CasMissingResponse, DeviceRole, JobStatusResponse,
+    LogsPageResponse, NodeControlAction, NodeListResponse, NodeServerMessage, NodeStatus,
+    RemoteBudgetUpdateRequest, RemoteNodeControlRequest, SubmitJobRequest,
+};
+use compute_crypto::MAX_CHUNK_BYTES;
+use serde::Deserialize;
+use tower_http::cors::CorsLayer;
+use tower_http::trace::TraceLayer;
+
+use crate::HubState;
+use crate::auth::AuthUser;
+use crate::db;
+use crate::error::{HubError, api_error};
+use crate::ws;
+
+const JSON_BODY_LIMIT: usize = 256 * 1024; // 256 KiB
+
+/// Builds the complete HTTP + WebSocket Axum router for Compute Hub.
+pub fn router(state: HubState) -> Router {
+    let origins: Vec<HeaderValue> = state
+        .config
+        .allowed_origins
+        .iter()
+        .filter_map(|o| o.parse().ok())
+        .collect();
+    let mut allowed_headers = vec![header::CONTENT_TYPE, header::AUTHORIZATION];
+    if let Some(ip_hdr) = &state.config.client_ip_header
+        && let Ok(name) = HeaderName::from_bytes(ip_hdr.as_bytes())
+    {
+        allowed_headers.push(name);
+    }
+    let cors = CorsLayer::new()
+        .allow_origin(origins)
+        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE])
+        .allow_headers(allowed_headers);
+
+    let json_routes = Router::new()
+        .route("/v1/jobs", post(submit_job))
+        .route("/v1/jobs/{id}", get(get_job))
+        .route("/v1/jobs/{id}/cancel", post(cancel_job))
+        .route("/v1/jobs/{id}/logs", get(get_job_logs))
+        .route("/v1/nodes", get(list_nodes))
+        .route("/v1/nodes/{id}/control", post(control_node))
+        .route("/v1/nodes/{id}/budget", put(update_node_budget))
+        .route("/v1/cas/missing", post(cas_missing))
+        .layer(DefaultBodyLimit::max(JSON_BODY_LIMIT));
+
+    let cas_routes = Router::new()
+        .route("/v1/cas/{hash}", put(put_cas_chunk).get(get_cas_chunk))
+        .layer(DefaultBodyLimit::max(MAX_CHUNK_BYTES));
+
+    Router::new()
+        .route("/health", get(health))
+        .route("/ready", get(ready))
+        .route("/v1/nodes/ws", get(ws::ws_upgrade))
+        .merge(json_routes)
+        .merge(cas_routes)
+        .fallback(not_found)
+        .layer(cors)
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+/// JSON body extractor mapping `PayloadTooLarge` to `256 KiB` error message.
+struct JsonBody<T>(T);
+
+impl<S: Send + Sync, T: serde::de::DeserializeOwned> FromRequest<S> for JsonBody<T> {
+    type Rejection = HubError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Json::<T>::from_request(req, state).await {
+            Ok(Json(val)) => Ok(Self(val)),
+            Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => Err(
+                HubError::PayloadTooLarge("The request body is larger than 256 KiB."),
+            ),
+            Err(JsonRejection::BytesRejection(r))
+                if r.status() == StatusCode::PAYLOAD_TOO_LARGE =>
+            {
+                Err(HubError::PayloadTooLarge(
+                    "The request body is larger than 256 KiB.",
+                ))
+            }
+            Err(_) => Err(HubError::BadRequest("Invalid JSON request body.".into())),
+        }
+    }
+}
+
+async fn health(State(state): State<HubState>) -> Json<serde_json::Value> {
+    let db_ok = sqlx::query_scalar::<_, i32>("SELECT 1")
+        .fetch_one(&state.pool)
+        .await
+        .is_ok();
+    let db_state = if db_ok { "ok" } else { "unavailable" };
+    Json(serde_json::json!({
+        "status": db_state,
+        "version": env!("CARGO_PKG_VERSION"),
+        "database": db_state,
+    }))
+}
+
+async fn ready(State(state): State<HubState>) -> Response {
+    let db_ok = sqlx::query_scalar::<_, i32>("SELECT 1")
+        .fetch_one(&state.pool)
+        .await
+        .is_ok();
+    if db_ok {
+        StatusCode::OK.into_response()
+    } else {
+        api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ApiError::new("database_unavailable", "The database is not reachable."),
+        )
+    }
+}
+
+async fn not_found() -> Response {
+    api_error(
+        StatusCode::NOT_FOUND,
+        ApiError::new("not_found", "There is nothing at this address."),
+    )
+}
+
+async fn submit_job(
+    State(state): State<HubState>,
+    AuthUser(session): AuthUser,
+    JsonBody(req): JsonBody<SubmitJobRequest>,
+) -> Result<(StatusCode, Json<compute_contracts::SubmitJobResponse>), HubError> {
+    let mut touch_hashes = Vec::new();
+    if let Some(m) = &req.job.manifest_digest {
+        touch_hashes.push(m.blake3_hex.clone());
+    }
+    for shard in &req.job.shards {
+        touch_hashes.extend(shard.constraints.cache_affinity_digests.iter().cloned());
+    }
+
+    let (resp, is_new) =
+        db::submit_job(&state.pool, &session.account_id, &session.device_id, req).await?;
+
+    if is_new {
+        let _ = state
+            .cas
+            .touch_chunks(&state.pool, &session.account_id, &touch_hashes)
+            .await;
+        state.notify_scheduler();
+        Ok((StatusCode::CREATED, Json(resp)))
+    } else {
+        Ok((StatusCode::OK, Json(resp)))
+    }
+}
+
+async fn get_job(
+    State(state): State<HubState>,
+    AuthUser(session): AuthUser,
+    Path(job_id): Path<String>,
+) -> Result<Json<JobStatusResponse>, HubError> {
+    let job = db::get_job_status(&state.pool, &session.account_id, &job_id).await?;
+    Ok(Json(job))
+}
+
+async fn cancel_job(
+    State(state): State<HubState>,
+    AuthUser(session): AuthUser,
+    Path(job_id): Path<String>,
+) -> Result<Json<JobStatusResponse>, HubError> {
+    let (status, targets) = db::cancel_job(&state.pool, &session.account_id, &job_id).await?;
+    state.live_nodes.send_cancellations(&targets);
+    state.notify_scheduler();
+    Ok(Json(status))
+}
+
+#[derive(Deserialize)]
+struct LogsQuery {
+    after: Option<u64>,
+    limit: Option<usize>,
+}
+
+async fn get_job_logs(
+    State(state): State<HubState>,
+    AuthUser(session): AuthUser,
+    Path(job_id): Path<String>,
+    Query(query): Query<LogsQuery>,
+) -> Result<Json<LogsPageResponse>, HubError> {
+    let page = db::get_job_logs(
+        &state.pool,
+        &session.account_id,
+        &job_id,
+        query.after.unwrap_or(0),
+        query.limit,
+    )
+    .await?;
+    Ok(Json(page))
+}
+
+async fn list_nodes(
+    State(state): State<HubState>,
+    AuthUser(session): AuthUser,
+) -> Result<Json<NodeListResponse>, HubError> {
+    let nodes = db::list_account_nodes(&state.pool, &session.account_id).await?;
+    Ok(Json(NodeListResponse { nodes }))
+}
+
+async fn control_node(
+    State(state): State<HubState>,
+    AuthUser(session): AuthUser,
+    Path(device_id): Path<String>,
+    JsonBody(req): JsonBody<RemoteNodeControlRequest>,
+) -> Result<StatusCode, HubError> {
+    let node = db::get_account_node(&state.pool, &session.account_id, &device_id)
+        .await?
+        .ok_or(HubError::NotFound)?;
+    if node.role == DeviceRole::Client && req.action == NodeControlAction::Resume {
+        return Err(HubError::ClientCannotShare);
+    }
+    if !state.live_nodes.send_to(
+        &device_id,
+        NodeServerMessage::Control { action: req.action },
+    ) {
+        return Err(HubError::NodeOffline);
+    }
+    let next_status = match req.action {
+        NodeControlAction::Pause | NodeControlAction::Drain => NodeStatus::Draining,
+        NodeControlAction::Resume => NodeStatus::Ready,
+    };
+    db::update_node_status(&state.pool, &device_id, next_status).await?;
+    if next_status == NodeStatus::Ready {
+        let live_ids = state.live_nodes.connected_device_ids();
+        let _ = db::activate_waiting_shards(&state.pool, &live_ids).await;
+        state.notify_scheduler();
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn update_node_budget(
+    State(state): State<HubState>,
+    AuthUser(session): AuthUser,
+    Path(device_id): Path<String>,
+    JsonBody(req): JsonBody<RemoteBudgetUpdateRequest>,
+) -> Result<StatusCode, HubError> {
+    let node = db::get_account_node(&state.pool, &session.account_id, &device_id)
+        .await?
+        .ok_or(HubError::NotFound)?;
+    if node.role == DeviceRole::Client && req.budget.sharing_enabled {
+        return Err(HubError::ClientCannotShare);
+    }
+    let mut forwarded = req.budget;
+    if node.role == DeviceRole::Client {
+        forwarded.sharing_enabled = false;
+    }
+    // Push to the live node first without mutating Postgres; the node clamps locally
+    // against its hard ceiling and reports the clamped budget back via Heartbeat.
+    if !state.live_nodes.send_to(
+        &device_id,
+        NodeServerMessage::BudgetUpdate { budget: forwarded },
+    ) {
+        return Err(HubError::NodeOffline);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn cas_missing(
+    State(state): State<HubState>,
+    AuthUser(session): AuthUser,
+    JsonBody(req): JsonBody<CasMissingRequest>,
+) -> Result<Json<CasMissingResponse>, HubError> {
+    let missing = state
+        .cas
+        .find_missing(&state.pool, &session.account_id, &req.digests)
+        .await?;
+    Ok(Json(CasMissingResponse { missing }))
+}
+
+async fn put_cas_chunk(
+    State(state): State<HubState>,
+    AuthUser(session): AuthUser,
+    Path(hash): Path<String>,
+    req: Request,
+) -> Result<StatusCode, HubError> {
+    let bytes = match Bytes::from_request(req, &state).await {
+        Ok(b) => b,
+        Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return Err(HubError::PayloadTooLarge(
+                "CAS chunk exceeds the 8 MiB maximum size.",
+            ));
+        }
+        Err(_) => {
+            return Err(HubError::BadRequest(
+                "Failed to read CAS chunk body.".into(),
+            ));
+        }
+    };
+    state
+        .cas
+        .put_chunk(&state.pool, &session.account_id, &hash, &bytes)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_cas_chunk(
+    State(state): State<HubState>,
+    AuthUser(session): AuthUser,
+    Path(hash): Path<String>,
+) -> Result<Response, HubError> {
+    let bytes = state
+        .cas
+        .get_chunk(&state.pool, &session.account_id, &hash)
+        .await?;
+    Ok((
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/octet-stream")],
+        bytes,
+    )
+        .into_response())
+}

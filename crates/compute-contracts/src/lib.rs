@@ -4,14 +4,18 @@
 //! `bindings/`; commit the bindings in the same change as any contract update.
 
 mod cas;
+mod ipc;
 mod jobs;
 mod mcp;
 mod policy;
+mod protocol;
 
 pub use cas::*;
+pub use ipc::*;
 pub use jobs::*;
 pub use mcp::*;
 pub use policy::*;
+pub use protocol::*;
 
 #[cfg(test)]
 mod tests {
@@ -129,5 +133,195 @@ mod tests {
             serde_json::from_value::<ApiError>(err_val).expect("roundtrip"),
             err
         );
+    }
+
+    #[test]
+    fn protocol_and_ipc_messages_round_trip_and_redact_secrets() {
+        let client_msg = NodeClientMessage::Authenticate {
+            proof: NodeConnectProof {
+                account_id: "acct-1".into(),
+                device_id: "dev-1".into(),
+                nonce_b64: "bm9uY2U".into(),
+                signed_at_unix: 1_700_000_000,
+                signature_b64: "c2ln".into(),
+                bearer_token: Some("super-secret-bearer-token".into()),
+                role: DeviceRole::Node,
+                capabilities: NodeCapabilities::default(),
+                active_budget: NodeBudget::default(),
+                active_leases: vec![ActiveLeaseRef {
+                    job_id: "job-1".into(),
+                    shard_id: "s1".into(),
+                    lease_id: 42,
+                }],
+            },
+        };
+        let debug_str = format!("{client_msg:?}");
+        assert!(!debug_str.contains("super-secret-bearer-token"));
+        assert!(debug_str.contains("[redacted]"));
+
+        let json = serde_json::to_string(&client_msg).expect("serialize client msg");
+        let parsed: NodeClientMessage = serde_json::from_str(&json).expect("roundtrip client msg");
+        assert_eq!(parsed, client_msg);
+
+        let server_msg = NodeServerMessage::LeaseAssign {
+            lease: Box::new(LeaseGrant {
+                lease_id: 7,
+                job_id: "job-1".into(),
+                shard_id: "s1".into(),
+                device_id: "dev-1".into(),
+                attempt: 1,
+                ttl_secs: 30,
+                issued_at_unix_ms: 1000,
+                expires_at_unix_ms: 31_000,
+            }),
+            job: Box::new(JobSpec::default()),
+            shard: Box::new(ShardSpec::default()),
+            wrapped_key: Box::new(WrappedKeyEnvelope {
+                device_id: "dev-1".into(),
+                ephemeral_public: "ZXBo".into(),
+                ciphertext: "Y3Q".into(),
+                sender_signing_key: "c2s".into(),
+                signature: "c2ln".into(),
+            }),
+            sealed_manifest_b64: "bWFuaWZlc3Q".into(),
+        };
+        let server_json = serde_json::to_string(&server_msg).expect("serialize server msg");
+        let parsed_server: NodeServerMessage =
+            serde_json::from_str(&server_json).expect("roundtrip server msg");
+        assert_eq!(parsed_server, server_msg);
+
+        let submit = SubmitJobRequest {
+            job: JobSpec::default(),
+            wrapped_keys: vec![WrappedKeyEnvelope::default()],
+            sealed_manifest: "bWFuaWZlc3Q".into(),
+        };
+        let submit_json = serde_json::to_string(&submit).expect("serialize submit");
+        let parsed_submit: SubmitJobRequest =
+            serde_json::from_str(&submit_json).expect("roundtrip submit");
+        assert_eq!(parsed_submit, submit);
+
+        let login_req = LocalIpcRequest::Login {
+            engine_url: "https://api.orbyn.dev".into(),
+            email: "user@example.com".into(),
+            password: "correct-horse-battery-staple".into(),
+            device_name: "mac-studio".into(),
+        };
+        let login_dbg = format!("{login_req:?}");
+        assert!(!login_dbg.contains("correct-horse-battery-staple"));
+        assert!(login_dbg.contains("[redacted]"));
+        let login_json = serde_json::to_string(&login_req).expect("serialize ipc");
+        let parsed_ipc: LocalIpcRequest = serde_json::from_str(&login_json).expect("roundtrip ipc");
+        assert_eq!(parsed_ipc, login_req);
+
+        let policy_file = NodePolicyFile {
+            schema_version: POLICY_SCHEMA_VERSION,
+            role: DeviceRole::Both,
+            ceiling: NodeCeiling::default(),
+            active_budget: NodeBudget::default(),
+            sharing_enabled: true,
+            data_dir: "/var/lib/orbyn-compute".into(),
+        };
+        let policy_json = serde_json::to_string(&policy_file).expect("serialize policy");
+        let parsed_policy: NodePolicyFile =
+            serde_json::from_str(&policy_json).expect("roundtrip policy");
+        assert_eq!(parsed_policy, policy_file);
+    }
+
+    #[test]
+    fn unit2_ts_optional_fields_omit_none_instead_of_serializing_null() {
+        let proof_val = serde_json::to_value(NodeConnectProof::default()).expect("proof");
+        assert!(
+            !proof_val
+                .as_object()
+                .expect("object")
+                .contains_key("bearer_token")
+        );
+
+        let shard_view_val = serde_json::to_value(ShardStatusView::default()).expect("shard view");
+        let shard_obj = shard_view_val.as_object().expect("object");
+        for key in [
+            "lease_id",
+            "assigned_device_id",
+            "output_digest",
+            "exit_code",
+        ] {
+            assert!(
+                !shard_obj.contains_key(key),
+                "key `{key}` should be omitted"
+            );
+        }
+
+        let job_status_val =
+            serde_json::to_value(JobStatusResponse::default()).expect("job status");
+        let job_obj = job_status_val.as_object().expect("object");
+        for key in ["manifest_digest", "completed_at"] {
+            assert!(!job_obj.contains_key(key), "key `{key}` should be omitted");
+        }
+
+        let logs_val = serde_json::to_value(LogsPageResponse::default()).expect("logs");
+        assert!(
+            !logs_val
+                .as_object()
+                .expect("object")
+                .contains_key("next_cursor")
+        );
+
+        let auth_val = serde_json::to_value(AuthStatusView::default()).expect("auth");
+        let auth_obj = auth_val.as_object().expect("object");
+        for key in [
+            "account_id",
+            "device_id",
+            "device_name",
+            "engine_url",
+            "hub_url",
+        ] {
+            assert!(!auth_obj.contains_key(key), "key `{key}` should be omitted");
+        }
+
+        let completed_val = serde_json::to_value(NodeClientMessage::ShardCompleted {
+            job_id: "j".into(),
+            shard_id: "s".into(),
+            lease_id: 1,
+            output_digest: None,
+            duration_ms: 10,
+        })
+        .expect("completed");
+        assert!(
+            !completed_val
+                .as_object()
+                .expect("object")
+                .contains_key("output_digest")
+        );
+
+        let failed_val = serde_json::to_value(NodeClientMessage::ShardFailed {
+            job_id: "j".into(),
+            shard_id: "s".into(),
+            lease_id: 1,
+            failure_kind: ShardFailureKind::OomKilled,
+            exit_code: None,
+            message: None,
+        })
+        .expect("failed");
+        let failed_obj = failed_val.as_object().expect("object");
+        for key in ["exit_code", "message"] {
+            assert!(
+                !failed_obj.contains_key(key),
+                "key `{key}` should be omitted"
+            );
+        }
+
+        let prune_val = serde_json::to_value(LocalIpcRequest::PruneCache {
+            target_free_bytes: None,
+        })
+        .expect("prune");
+        assert!(
+            !prune_val
+                .as_object()
+                .expect("object")
+                .contains_key("target_free_bytes")
+        );
+
+        let ok_val = serde_json::to_value(LocalIpcResponse::Ok { message: None }).expect("ok");
+        assert!(!ok_val.as_object().expect("object").contains_key("message"));
     }
 }

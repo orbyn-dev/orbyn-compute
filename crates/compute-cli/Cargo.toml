@@ -1,0 +1,36 @@
+[package]
+name = "compute-cli"
+description = "Unified orbyn-compute CLI for node daemon, job submission, cache, and service management."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "orbyn-compute"
+path = "src/main.rs"
+
+[dependencies]
+base64.workspace = true
+clap.workspace = true
+compute-contracts.workspace = true
+compute-core.workspace = true
+compute-crypto.workspace = true
+compute-hub.workspace = true
+compute-node.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+sqlx.workspace = true
+
+[lints]
+workspace = true

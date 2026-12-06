@@ -27,7 +27,7 @@ pub use auth::{
 pub use cas::CasStore;
 pub use config::{ConfigError, HubConfig};
 pub use error::HubError;
-pub use http::{PairingRateLimiter, router};
+pub use http::{PairingRateLimiter, WakeCooldownLimiter, router};
 pub use ws::LiveNodes;
 
 /// Shared Hub application state passed to Axum handlers and background tasks.
@@ -41,6 +41,7 @@ pub struct HubState {
     pub scheduler_notify: Arc<Notify>,
     pub scoped_nonces: Arc<Mutex<ScopedNonceCache>>,
     pub pairing_rate_limiter: Arc<Mutex<PairingRateLimiter>>,
+    pub wake_cooldown_limiter: Arc<Mutex<WakeCooldownLimiter>>,
     pub hub_started_at: Instant,
     pub hub_started_wall: DateTime<Utc>,
 }
@@ -62,6 +63,7 @@ impl HubState {
             scheduler_notify: Arc::new(Notify::new()),
             scoped_nonces: Arc::new(Mutex::new(ScopedNonceCache::default())),
             pairing_rate_limiter: Arc::new(Mutex::new(PairingRateLimiter::default())),
+            wake_cooldown_limiter: Arc::new(Mutex::new(WakeCooldownLimiter::default())),
             hub_started_at: Instant::now(),
             hub_started_wall: Utc::now(),
         }

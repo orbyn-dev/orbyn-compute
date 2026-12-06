@@ -37,6 +37,7 @@ export function FleetView({
   const [notice, setNotice] = useState<string | null>(null);
   const requestSeqRef = useRef(0);
   const inFlightCountRef = useRef(0);
+  const actionBusyRef = useRef(false);
 
   const loggedIn = Boolean(daemon?.auth.logged_in);
 
@@ -96,6 +97,8 @@ export function FleetView({
   }, [loggedIn, refresh]);
 
   const handleControl = async (deviceId: string, action: NodeControlAction) => {
+    if (actionBusyRef.current) return;
+    actionBusyRef.current = true;
     setActionBusyId(deviceId);
     setError(null);
     setNotice(null);
@@ -106,6 +109,27 @@ export function FleetView({
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      actionBusyRef.current = false;
+      setActionBusyId(null);
+    }
+  };
+
+  const handleWake = async (deviceId: string) => {
+    if (actionBusyRef.current) return;
+    actionBusyRef.current = true;
+    setActionBusyId(deviceId);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await bridgeApi.wakeNode(deviceId);
+      setNotice(
+        `Wake packet relayed via ${res.relayed_via_nodes} peer${res.relayed_via_nodes === 1 ? "" : "s"} (${res.mac_address})`,
+      );
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      actionBusyRef.current = false;
       setActionBusyId(null);
     }
   };
@@ -121,7 +145,8 @@ export function FleetView({
   };
 
   const handleSaveBudget = async (deviceId: string) => {
-    if (!budgetDraft) return;
+    if (!budgetDraft || actionBusyRef.current) return;
+    actionBusyRef.current = true;
     setActionBusyId(deviceId);
     setError(null);
     setNotice(null);
@@ -134,6 +159,7 @@ export function FleetView({
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      actionBusyRef.current = false;
       setActionBusyId(null);
     }
   };
@@ -268,7 +294,7 @@ export function FleetView({
                   <tbody>
                     {nodes.map((node) => {
                       const canControl = node.role !== "client" && node.status !== "revoked";
-                      const busy = actionBusyId === node.device_id;
+                      const busy = actionBusyId !== null;
                       const tone = nodeStatusTone(node.status);
                       const isEditing = editingId === node.device_id && budgetDraft !== null;
                       const displayName = node.name.trim()
@@ -302,9 +328,14 @@ export function FleetView({
                               </div>
                             </td>
                             <td>
-                              <span className={`pillx ${tone === "neutral" ? "" : tone}`}>
-                                {statusLabel(node.status)}
-                              </span>
+                              <div className="fleet-status-cell">
+                                <span className={`pillx ${tone === "neutral" ? "" : tone}`}>
+                                  {statusLabel(node.status)}
+                                </span>
+                                {node.capabilities.in_quiet_hours && (
+                                  <span className="pillx amber">Quiet</span>
+                                )}
+                              </div>
                             </td>
                             <td className="num">
                               {cpuPct !== undefined ? (
@@ -396,6 +427,17 @@ export function FleetView({
                                           Drain
                                         </button>
                                       </>
+                                    ) : node.status === "offline" &&
+                                      node.capabilities.wol_mac_address ? (
+                                      <button
+                                        type="button"
+                                        className="btn"
+                                        disabled={busy}
+                                        aria-label={`Wake ${displayName}`}
+                                        onClick={() => void handleWake(node.device_id)}
+                                      >
+                                        Wake
+                                      </button>
                                     ) : (
                                       <button
                                         type="button"

@@ -224,6 +224,7 @@ mod tests {
             sharing_enabled: true,
             data_dir: "/var/lib/orbyn-compute".into(),
             node_name: Some("mac-studio".into()),
+            ..NodePolicyFile::default()
         };
         let policy_json = serde_json::to_string(&policy_file).expect("serialize policy");
         let parsed_policy: NodePolicyFile =
@@ -559,6 +560,58 @@ mod tests {
                 .as_object()
                 .expect("object")
                 .contains_key("max_concurrent_leases")
+        );
+    }
+
+    #[test]
+    fn unit10_quiet_hours_telemetry_and_wol_serde_compat() {
+        // Legacy JSON missing all Unit 10 fields deserializes cleanly with defaults.
+        let policy: NodePolicyFile =
+            serde_json::from_str(r#"{"role":"both","sharing_enabled":true}"#)
+                .expect("backwards-compat policy");
+        assert!(!policy.quiet_hours.enabled);
+        assert_eq!(policy.quiet_hours.start_hour, 22);
+        assert_eq!(policy.quiet_hours.end_hour, 7);
+        assert_eq!(policy.wol_mac_address, None);
+
+        let caps: NodeCapabilities =
+            serde_json::from_str(r#"{"os":"linux"}"#).expect("backwards-compat caps");
+        assert!(!caps.in_quiet_hours);
+        assert_eq!(caps.wol_mac_address, None);
+
+        let daemon: DaemonStatusView =
+            serde_json::from_str("{}").expect("backwards-compat daemon view");
+        assert!(daemon.telemetry_history.is_empty());
+
+        // Roundtrip new IPC & Hub WS variants.
+        let quiet_req = LocalIpcRequest::SetQuietHours(QuietHoursPolicy {
+            enabled: true,
+            start_hour: 23,
+            end_hour: 6,
+        });
+        let quiet_json = serde_json::to_string(&quiet_req).expect("serialize quiet req");
+        assert_eq!(
+            serde_json::from_str::<LocalIpcRequest>(&quiet_json).expect("roundtrip quiet req"),
+            quiet_req
+        );
+
+        let wol_req = LocalIpcRequest::SetWolMac {
+            mac_address: Some("AA:BB:CC:DD:EE:FF".into()),
+        };
+        let wol_json = serde_json::to_string(&wol_req).expect("serialize wol req");
+        assert_eq!(
+            serde_json::from_str::<LocalIpcRequest>(&wol_json).expect("roundtrip wol req"),
+            wol_req
+        );
+
+        let wake_msg = NodeServerMessage::WakeLanPeer {
+            target_device_id: "dev-2".into(),
+            mac_address: "AA:BB:CC:DD:EE:11".into(),
+        };
+        let wake_json = serde_json::to_string(&wake_msg).expect("serialize wake msg");
+        assert_eq!(
+            serde_json::from_str::<NodeServerMessage>(&wake_json).expect("roundtrip wake msg"),
+            wake_msg
         );
     }
 }

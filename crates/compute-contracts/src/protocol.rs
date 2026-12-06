@@ -282,6 +282,10 @@ pub enum NodeServerMessage {
     BudgetUpdate {
         budget: NodeBudget,
     },
+    WakeLanPeer {
+        target_device_id: String,
+        mac_address: String,
+    },
     Ping {
         #[ts(type = "number")]
         ts_unix_ms: u64,
@@ -558,4 +562,14 @@ pub struct RedeemPairingCodeResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub suggested_name: Option<String>,
+}
+
+/// `POST /v1/nodes/{id}/wake` response summarizing relayed Wake-on-LAN peers.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct WakeNodeResponse {
+    pub target_device_id: String,
+    pub mac_address: String,
+    pub relayed_via_nodes: u32,
 }

@@ -1648,6 +1648,113 @@ select.field.priority-select {
   min-width: 0;
 }
 
+.sparkline {
+  width: 100%;
+  height: 28px;
+  display: block;
+  color: var(--t2);
+  margin-top: var(--sp-2);
+}
+
+.sparkline-accent {
+  color: var(--t1);
+}
+
+.sparkline-amber {
+  color: var(--amber, #d97706);
+}
+
+.sparkline-empty {
+  height: 28px;
+  display: flex;
+  align-items: center;
+  font-size: var(--fs-11-5);
+  color: var(--t3);
+  margin-top: var(--sp-2);
+}
+
+.quiet-wol-grid {
+  display: grid;
+  grid-template-columns: minmax(110px, 140px) minmax(110px, 140px) minmax(180px, 1fr);
+  gap: var(--sp-12);
+}
+
+.quiet-wol-grid label {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+  font-size: var(--fs-11-5);
+  color: var(--t2);
+  min-width: 0;
+}
+
+.quiet-wol-grid .field,
+.quiet-wol-grid select.field {
+  width: 100%;
+  height: var(--sp-30);
+  border: var(--bw) solid var(--line);
+  border-radius: var(--r-8);
+  padding: 0 var(--sp-10);
+  background: var(--main);
+  color: var(--t1);
+  font-size: var(--fs-12-5);
+}
+
+.fleet-status-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-6);
+  flex-wrap: wrap;
+}
+
+.toast-stack {
+  position: fixed;
+  right: var(--sp-16);
+  bottom: var(--sp-16);
+  z-index: 90;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-8);
+  max-width: 340px;
+  pointer-events: none;
+}
+
+.toast-card {
+  pointer-events: auto;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--sp-10);
+  background: var(--raise);
+  border: var(--bw) solid var(--line2);
+  border-radius: var(--r-12);
+  padding: var(--sp-10) var(--sp-12);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+}
+
+.toast-card.warn {
+  border-color: var(--amber, #d97706);
+}
+
+.toast-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.toast-body b {
+  font-size: var(--fs-12-5);
+  font-weight: var(--fw-medium);
+  color: var(--t1);
+}
+
+.toast-body span {
+  font-size: var(--fs-12);
+  color: var(--t3);
+  overflow-wrap: anywhere;
+}
+
 @media (max-width: 960px) {
   .grid4 {
     grid-template-columns: repeat(2, minmax(0, 1fr));

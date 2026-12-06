@@ -159,6 +159,7 @@ fn node_is_currently_available(node: &RegisteredNode) -> bool {
     node.status == NodeStatus::Ready
         && node.budget.sharing_enabled
         && !node.capabilities.disk_pressure
+        && !node.capabilities.in_quiet_hours
 }
 
 /// Evaluates whether `job` can be admitted given the account's registered nodes.
@@ -761,6 +762,29 @@ mod tests {
         assert_eq!(picked.device_id, "n-spare");
 
         assert!(select_node(&job, &job.shards[0], &[busy]).is_none());
+    }
+
+    #[test]
+    fn scheduler_rejects_nodes_in_quiet_hours() {
+        let mut quiet = ready_node("n-quiet", PolitenessMode::Dedicated);
+        quiet.capabilities.in_quiet_hours = true;
+        let spare = ready_node("n-spare", PolitenessMode::Shared);
+
+        let mut job = base_job(vec!["n-quiet", "n-spare"]);
+        job.queue_timeout_secs = 0;
+
+        let picked = select_node(&job, &job.shards[0], &[quiet.clone(), spare.clone()])
+            .expect("spare selected when quiet peer unavailable");
+        assert_eq!(picked.device_id, "n-spare");
+
+        assert!(select_node(&job, &job.shards[0], std::slice::from_ref(&quiet)).is_none());
+
+        let single_quiet_job = base_job(vec!["n-quiet"]);
+        let decision = admit_job(&single_quiet_job, &[quiet]).expect("queues waiting_for_node");
+        assert_eq!(
+            decision.shard_states.get("s1"),
+            Some(&ShardState::WaitingForNode)
+        );
     }
 
     #[test]

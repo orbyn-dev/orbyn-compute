@@ -1328,6 +1328,7 @@ mod tests {
             sharing_enabled: true,
             data_dir: dir.to_string_lossy().into_owned(),
             node_name: None,
+            ..NodePolicyFile::default()
         };
         let policy = PolicyManager::from_policy(dir.join("node-policy.toml"), pol).expect("pol");
         let srv_id = StoredDeviceIdentity {

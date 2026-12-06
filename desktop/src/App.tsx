@@ -3,6 +3,12 @@ import { Icon, type IconName } from "./components/Icon";
 import { endBoot } from "./lib/bootSplash";
 import { bridge, isTauriRuntime, type ComputeBridge } from "./lib/bridge";
 import {
+  emitOsNotification,
+  readNotificationsEnabled,
+  requestBrowserNotificationPermission,
+  writeNotificationsEnabled,
+} from "./lib/notifications";
+import {
   chooseTheme,
   readDarkTheme,
   readStoredChoice,
@@ -98,12 +104,22 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
   const [paletteQuery, setPaletteQuery] = useState("");
   const [paletteIndex, setPaletteIndex] = useState(0);
   const [runJobSignal, setRunJobSignal] = useState(0);
+  const [notificationsEnabled, setNotificationsEnabled] = useState<boolean>(() =>
+    readNotificationsEnabled(),
+  );
+  const [toasts, setToasts] = useState<
+    Array<{ id: number; title: string; body: string; tone: "ok" | "warn" }>
+  >([]);
 
   const sheetRef = useRef<HTMLElement>(null);
   const paletteInputRef = useRef<HTMLInputElement>(null);
   const refreshInFlightRef = useRef(false);
   const daemonSeqRef = useRef(0);
   const dragCleanupRef = useRef<(() => void) | null>(null);
+  const toastSeqRef = useRef(0);
+  const toastTimersRef = useRef<Map<number, number>>(new Map());
+  const prevJobStatesRef = useRef<Map<string, string> | null>(null);
+  const prevNodeStatesRef = useRef<Map<string, string> | null>(null);
 
   useEffect(() => {
     if (tab !== "jobs" && runJobSignal !== 0) {
@@ -123,10 +139,48 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
   }, [tab]);
 
   useEffect(() => {
+    const timers = toastTimersRef.current;
     return () => {
       dragCleanupRef.current?.();
+      for (const id of timers.values()) {
+        window.clearTimeout(id);
+      }
+      timers.clear();
     };
   }, []);
+
+  const dismissToast = useCallback((id: number) => {
+    const timer = toastTimersRef.current.get(id);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      toastTimersRef.current.delete(id);
+    }
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const pushToast = useCallback(
+    (title: string, body: string, tone: "ok" | "warn") => {
+      const id = ++toastSeqRef.current;
+      setToasts((prev) => {
+        const next = [{ id, title, body, tone }, ...prev];
+        for (const evicted of next.slice(4)) {
+          const oldTimer = toastTimersRef.current.get(evicted.id);
+          if (oldTimer !== undefined) {
+            window.clearTimeout(oldTimer);
+            toastTimersRef.current.delete(evicted.id);
+          }
+        }
+        return next.slice(0, 4);
+      });
+      const timer = window.setTimeout(() => {
+        toastTimersRef.current.delete(id);
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      }, 6000);
+      toastTimersRef.current.set(id, timer);
+      emitOsNotification(title, body);
+    },
+    [],
+  );
 
   const refreshDaemon = useCallback(
     async (force = false) => {
@@ -326,6 +380,102 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
   );
   const loggedIn = Boolean(daemon?.auth.logged_in);
 
+  const handleNotificationsChange = useCallback((enabled: boolean) => {
+    writeNotificationsEnabled(enabled);
+    setNotificationsEnabled(enabled);
+    if (enabled) {
+      requestBrowserNotificationPermission();
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!loggedIn || !notificationsEnabled) {
+      prevJobStatesRef.current = null;
+      prevNodeStatesRef.current = null;
+      return;
+    }
+
+    let cancelled = false;
+    let inFlight = false;
+    const checkTransitions = async () => {
+      if (cancelled || inFlight || document.visibilityState !== "visible") return;
+      inFlight = true;
+      try {
+        const [jobs, fleet] = await Promise.all([
+          bridgeApi.listTrackedJobs().catch(() => null),
+          bridgeApi.listFleetNodes().catch(() => null),
+        ]);
+        if (cancelled) return;
+
+        if (jobs) {
+          const prev = prevJobStatesRef.current;
+          const nextMap = new Map<string, string>();
+          for (const job of jobs) {
+            nextMap.set(job.job_id, job.state);
+            if (prev) {
+              const oldState = prev.get(job.job_id);
+              if (
+                oldState &&
+                oldState !== job.state &&
+                (oldState === "queued" || oldState === "waiting_for_node" || oldState === "running")
+              ) {
+                if (job.state === "completed") {
+                  pushToast("Job completed", `Job ${job.job_id} finished cleanly.`, "ok");
+                } else if (
+                  job.state === "failed" ||
+                  job.state === "cancelled" ||
+                  job.state === "timed_out"
+                ) {
+                  const stateLabel = job.state === "timed_out" ? "timed out" : job.state;
+                  pushToast(
+                    `Job ${stateLabel}`,
+                    `Job ${job.job_id} ended (${job.state}).`,
+                    "warn",
+                  );
+                }
+              }
+            }
+          }
+          prevJobStatesRef.current = nextMap;
+        }
+
+        if (fleet) {
+          const prev = prevNodeStatesRef.current;
+          const nextMap = new Map<string, string>();
+          for (const node of fleet.nodes) {
+            nextMap.set(node.device_id, node.status);
+            if (prev) {
+              const oldStatus = prev.get(node.device_id);
+              if (oldStatus && oldStatus !== "offline" && node.status === "offline") {
+                const name = node.name.trim() || node.device_id;
+                pushToast("Node went offline", `${name} is no longer connected to Hub.`, "warn");
+              }
+            }
+          }
+          prevNodeStatesRef.current = nextMap;
+        }
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    void checkTransitions();
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void checkTransitions();
+      }
+    };
+    const timer = window.setInterval(() => {
+      void checkTransitions();
+    }, 5000);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [bridgeApi, loggedIn, notificationsEnabled, pushToast]);
+
   const paletteCommands = useMemo<PaletteCommand[]>(() => {
     const cmds: PaletteCommand[] = [
       {
@@ -489,7 +639,8 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
       daemon.running &&
       daemon.sharing_enabled &&
       daemon.status === "ready" &&
-      !daemon.cache.disk_pressure,
+      !daemon.cache.disk_pressure &&
+      !daemon.capabilities.in_quiet_hours,
   );
   const machineDotClass = !daemon
     ? "amber"
@@ -501,9 +652,11 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
   const machineDotLabel =
     daemon?.status === "revoked"
       ? "Node revoked"
-      : machineReady
-        ? "Node ready"
-        : "Node paused or offline";
+      : daemon?.capabilities.in_quiet_hours
+        ? "Node in quiet hours"
+        : machineReady
+          ? "Node ready"
+          : "Node paused or offline";
 
   return (
     <div
@@ -646,10 +799,33 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
             onThemeChange={handleThemeChange}
             onDarkThemeChange={handleDarkThemeChange}
             onRefreshDaemon={() => refreshDaemon(true)}
+            notificationsEnabled={notificationsEnabled}
+            onNotificationsChange={handleNotificationsChange}
             bridgeApi={bridgeApi}
           />
         )}
       </main>
+
+      {toasts.length > 0 && (
+        <div className="toast-stack" aria-label="Notifications">
+          {toasts.map((toast) => (
+            <div key={toast.id} className={`toast-card ${toast.tone}`} role="status">
+              <div className="toast-body">
+                <b>{toast.title}</b>
+                <span>{toast.body}</span>
+              </div>
+              <button
+                type="button"
+                className="ghost"
+                aria-label={`Dismiss ${toast.title}`}
+                onClick={() => dismissToast(toast.id)}
+              >
+                ×
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
 
       {paletteOpen && (
         <div

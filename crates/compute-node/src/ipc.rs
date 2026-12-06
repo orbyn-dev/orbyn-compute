@@ -2,17 +2,22 @@
 
 use std::sync::Arc;
 
+use chrono::Timelike as _;
 use compute_contracts::{
     ApiError, AuthStatusView, DaemonStatusView, LocalIpcRequest, LocalIpcResponse,
     NodeControlAction, NodeStatus,
 };
+use compute_core::policy::is_within_quiet_hours;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{RwLock, watch};
 
 use crate::cache::CasStore;
 use crate::client::KeyStore;
 use crate::error::NodeError;
-use crate::platform::{clamp_budget_to_host, probe_capabilities, set_restrictive_file_permissions};
+use crate::platform::{
+    clamp_budget_to_host, probe_capabilities, set_restrictive_file_permissions,
+    telemetry_history_snapshot,
+};
 use crate::policy::{PolicyManager, effective_node_name};
 use crate::worker::WorkerRuntime;
 
@@ -77,6 +82,10 @@ pub async fn handle_ipc_request(req: LocalIpcRequest, state: &DaemonState) -> Lo
                 None => Vec::new(),
             };
             caps.active_lease_count = Some(u32::try_from(active_leases.len()).unwrap_or(u32::MAX));
+            let local_hour = chrono::Local::now().hour() as u8;
+            caps.in_quiet_hours = is_within_quiet_hours(&policy.quiet_hours, local_hour);
+            caps.wol_mac_address = policy.wol_mac_address.clone();
+            let telemetry_history = telemetry_history_snapshot();
             let node_name = Some(effective_node_name(
                 policy.node_name.as_deref(),
                 auth.device_name.as_deref(),
@@ -94,6 +103,8 @@ pub async fn handle_ipc_request(req: LocalIpcRequest, state: &DaemonState) -> Lo
                     cache,
                     auth,
                     active_leases,
+                    quiet_hours: policy.quiet_hours,
+                    telemetry_history,
                 }),
             }
         }
@@ -180,6 +191,32 @@ pub async fn handle_ipc_request(req: LocalIpcRequest, state: &DaemonState) -> Lo
                 },
             },
         },
+        LocalIpcRequest::SetQuietHours(quiet_hours) => {
+            match state.policy.set_quiet_hours(quiet_hours).await {
+                Ok(policy) => {
+                    if let Some(w) = state.worker.as_ref() {
+                        w.trigger_heartbeat();
+                    }
+                    LocalIpcResponse::PolicyUpdated { policy }
+                }
+                Err(e) => LocalIpcResponse::Error {
+                    error: ApiError::new("policy_error", e.to_string()),
+                },
+            }
+        }
+        LocalIpcRequest::SetWolMac { mac_address } => {
+            match state.policy.set_wol_mac(mac_address.as_deref()).await {
+                Ok(policy) => {
+                    if let Some(w) = state.worker.as_ref() {
+                        w.trigger_heartbeat();
+                    }
+                    LocalIpcResponse::PolicyUpdated { policy }
+                }
+                Err(e) => LocalIpcResponse::Error {
+                    error: ApiError::new("policy_error", e.to_string()),
+                },
+            }
+        }
         LocalIpcRequest::GetCacheStatus => {
             let policy = state.policy.snapshot().await;
             match state.cache.status(

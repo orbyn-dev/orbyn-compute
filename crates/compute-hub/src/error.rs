@@ -28,6 +28,8 @@ pub enum HubError {
     Gone(&'static str),
     #[error("rate limit exceeded; retry after {retry_after_secs}s")]
     RateLimited { retry_after_secs: u64 },
+    #[error("wake cooldown active; retry after {retry_after_secs}s")]
+    WakeCooldown { retry_after_secs: u64 },
     #[error("node is currently offline")]
     NodeOffline,
     #[error("lease {got} superseded (active lease: {expected:?})")]
@@ -93,19 +95,16 @@ impl IntoResponse for HubError {
                 StatusCode::GONE,
                 ApiError::new("pairing_code_unavailable", msg),
             ),
-            Self::RateLimited { retry_after_secs } => {
-                let mut resp = api_error(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    ApiError::new(
-                        "rate_limited",
-                        format!("Too many pairing attempts; retry in {retry_after_secs}s."),
-                    ),
-                );
-                if let Ok(val) = HeaderValue::from_str(&retry_after_secs.to_string()) {
-                    resp.headers_mut().insert(header::RETRY_AFTER, val);
-                }
-                resp
-            }
+            Self::RateLimited { retry_after_secs } => too_many_requests_with_retry(
+                "rate_limited",
+                format!("Too many pairing attempts; retry in {retry_after_secs}s."),
+                retry_after_secs,
+            ),
+            Self::WakeCooldown { retry_after_secs } => too_many_requests_with_retry(
+                "wake_cooldown",
+                format!("Wake-on-LAN cooldown active; retry in {retry_after_secs}s."),
+                retry_after_secs,
+            ),
             Self::NodeOffline => api_error(
                 StatusCode::CONFLICT,
                 ApiError::new(
@@ -144,21 +143,11 @@ impl IntoResponse for HubError {
                 queued,
                 max,
                 retry_after_secs,
-            } => {
-                let mut resp = api_error(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    ApiError::new(
-                        "queue_full",
-                        format!(
-                            "queue full: {queued}/{max} queued jobs; retry after active work drains"
-                        ),
-                    ),
-                );
-                if let Ok(val) = HeaderValue::from_str(&retry_after_secs.to_string()) {
-                    resp.headers_mut().insert(header::RETRY_AFTER, val);
-                }
-                resp
-            }
+            } => too_many_requests_with_retry(
+                "queue_full",
+                format!("queue full: {queued}/{max} queued jobs; retry after active work drains"),
+                retry_after_secs,
+            ),
             Self::Database(err) => {
                 tracing::error!(error = %err, "hub database error");
                 api_error(
@@ -182,6 +171,18 @@ impl IntoResponse for HubError {
             }
         }
     }
+}
+
+fn too_many_requests_with_retry(
+    code: &'static str,
+    message: String,
+    retry_after_secs: u64,
+) -> Response {
+    let mut resp = api_error(StatusCode::TOO_MANY_REQUESTS, ApiError::new(code, message));
+    if let Ok(val) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, val);
+    }
+    resp
 }
 
 pub(crate) fn api_error(status: StatusCode, err: ApiError) -> Response {

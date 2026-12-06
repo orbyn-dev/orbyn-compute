@@ -18,6 +18,7 @@ use compute_contracts::{
     ScopedWorkerCert, ShardConstraints, ShardEdge, ShardSpec,
 };
 use compute_core::dag::DagPlan;
+use compute_core::policy::{normalize_mac_address, validate_quiet_hours};
 use compute_crypto::{DeviceKeys, DevicePublic, ManifestInputFile, sign_scoped_worker_cert};
 use compute_node::cache::CasStore;
 use compute_node::client::{
@@ -28,6 +29,7 @@ use compute_node::client::{
 use compute_node::client_ops::{
     LoginDeviceRequest, SubmitEncryptedShardsParams, collect_sync_dir, load_saved_job_key,
     login_device, logout_device, resolve_data_dir, submit_encrypted_shards_with_clients,
+    validate_scope_id,
 };
 use compute_node::ipc::{DaemonState, send_ipc_request, serve_ipc};
 use compute_node::lan::{
@@ -584,6 +586,130 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                             &updated,
                             &format!("node renamed to `{shown}` (daemon offline)"),
                         );
+                    }
+                }
+            }
+            NodeSubcommand::Wake { device_id } => {
+                let device_id = validate_scope_id("device_id", &device_id)?;
+                let hub = load_hub_client(&keystore_path)?;
+                let res = hub.wake_node(device_id).await?;
+                print_output(
+                    json_mode,
+                    &res,
+                    &format!(
+                        "Wake-on-LAN packet for {} ({}) relayed via {} peer(s)",
+                        res.target_device_id, res.mac_address, res.relayed_via_nodes
+                    ),
+                );
+            }
+            NodeSubcommand::QuietHours(qh_args) => {
+                if !qh_args.enable
+                    && !qh_args.disable
+                    && qh_args.start.is_none()
+                    && qh_args.end.is_none()
+                {
+                    return Err("specify --enable, --disable, --start, or --end".into());
+                }
+                let mgr =
+                    PolicyManager::load_or_init(policy_path.clone(), &data_dir.to_string_lossy())?;
+                let mut next = mgr.snapshot().await.quiet_hours;
+                if qh_args.enable {
+                    next.enabled = true;
+                } else if qh_args.disable {
+                    next.enabled = false;
+                }
+                if let Some(s) = qh_args.start {
+                    next.start_hour = s;
+                }
+                if let Some(e) = qh_args.end {
+                    next.end_hour = e;
+                }
+                validate_quiet_hours(&next)?;
+                let req = LocalIpcRequest::SetQuietHours(next);
+                match send_ipc_request(&ipc_endpoint, &req).await {
+                    Ok(LocalIpcResponse::PolicyUpdated { policy }) => {
+                        print_output(
+                            json_mode,
+                            &policy,
+                            &format!(
+                                "quiet hours {} ({:02}:00–{:02}:00)",
+                                if policy.quiet_hours.enabled {
+                                    "enabled"
+                                } else {
+                                    "disabled"
+                                },
+                                policy.quiet_hours.start_hour,
+                                policy.quiet_hours.end_hour
+                            ),
+                        );
+                    }
+                    Ok(LocalIpcResponse::Error { error }) => {
+                        return Err(format!(
+                            "quiet-hours failed ({}): {}",
+                            error.code, error.message
+                        )
+                        .into());
+                    }
+                    Ok(other) => {
+                        return Err(format!("unexpected IPC response: {other:?}").into());
+                    }
+                    Err(_) => {
+                        let updated = mgr.set_quiet_hours(next).await?;
+                        print_output(
+                            json_mode,
+                            &updated,
+                            &format!(
+                                "quiet hours {} ({:02}:00–{:02}:00) (daemon offline)",
+                                if updated.quiet_hours.enabled {
+                                    "enabled"
+                                } else {
+                                    "disabled"
+                                },
+                                updated.quiet_hours.start_hour,
+                                updated.quiet_hours.end_hour
+                            ),
+                        );
+                    }
+                }
+            }
+            NodeSubcommand::Wol(wol_args) => {
+                let mac_address = if wol_args.clear {
+                    None
+                } else {
+                    let raw = wol_args
+                        .mac
+                        .as_deref()
+                        .ok_or("provide --mac <MAC> or --clear")?;
+                    Some(normalize_mac_address(raw)?)
+                };
+                let req = LocalIpcRequest::SetWolMac {
+                    mac_address: mac_address.clone(),
+                };
+                match send_ipc_request(&ipc_endpoint, &req).await {
+                    Ok(LocalIpcResponse::PolicyUpdated { policy }) => {
+                        let summary = match policy.wol_mac_address.as_deref() {
+                            Some(mac) => format!("Wake-on-LAN MAC set to {mac}"),
+                            None => "Wake-on-LAN MAC cleared".to_owned(),
+                        };
+                        print_output(json_mode, &policy, &summary);
+                    }
+                    Ok(LocalIpcResponse::Error { error }) => {
+                        return Err(
+                            format!("wol failed ({}): {}", error.code, error.message).into()
+                        );
+                    }
+                    Ok(other) => {
+                        return Err(format!("unexpected IPC response: {other:?}").into());
+                    }
+                    Err(_) => {
+                        let mgr =
+                            PolicyManager::load_or_init(policy_path, &data_dir.to_string_lossy())?;
+                        let updated = mgr.set_wol_mac(mac_address.as_deref()).await?;
+                        let summary = match updated.wol_mac_address.as_deref() {
+                            Some(mac) => format!("Wake-on-LAN MAC set to {mac} (daemon offline)"),
+                            None => "Wake-on-LAN MAC cleared (daemon offline)".to_owned(),
+                        };
+                        print_output(json_mode, &updated, &summary);
                     }
                 }
             }
@@ -1650,9 +1776,65 @@ fn print_output<T: Serialize>(json_mode: bool, value: &T, human_text: &str) {
 #[cfg(test)]
 mod tests {
     use super::{format_nodes_human, resolve_cli_password};
-    use crate::cli::{Cli, CliRole, Commands};
+    use crate::cli::{Cli, CliRole, Commands, NodeSubcommand};
     use clap::Parser;
     use compute_contracts::{DeviceRole, NodeBudget, NodeCapabilities, NodeStatus, RegisteredNode};
+
+    #[test]
+    fn unit10_node_wake_quiet_hours_and_wol_cli_args_parse() {
+        let wake = Cli::try_parse_from(["orbyn-compute", "--json", "node", "wake", "dev_01"])
+            .expect("parse wake");
+        assert!(wake.json);
+        match wake.command {
+            Commands::Node(n) => match n.action {
+                NodeSubcommand::Wake { device_id } => assert_eq!(device_id, "dev_01"),
+                other => panic!("expected Wake, got {other:?}"),
+            },
+            other => panic!("expected Node, got {other:?}"),
+        }
+
+        let qh = Cli::try_parse_from([
+            "orbyn-compute",
+            "node",
+            "quiet-hours",
+            "--enable",
+            "--start",
+            "22",
+            "--end",
+            "7",
+        ])
+        .expect("parse quiet-hours");
+        match qh.command {
+            Commands::Node(n) => match n.action {
+                NodeSubcommand::QuietHours(args) => {
+                    assert!(args.enable);
+                    assert!(!args.disable);
+                    assert_eq!(args.start, Some(22));
+                    assert_eq!(args.end, Some(7));
+                }
+                other => panic!("expected QuietHours, got {other:?}"),
+            },
+            other => panic!("expected Node, got {other:?}"),
+        }
+
+        assert!(
+            Cli::try_parse_from(["orbyn-compute", "node", "quiet-hours", "--start", "24"]).is_err()
+        );
+
+        let wol =
+            Cli::try_parse_from(["orbyn-compute", "node", "wol", "--mac", "aa:bb:cc:dd:ee:11"])
+                .expect("parse wol");
+        match wol.command {
+            Commands::Node(n) => match n.action {
+                NodeSubcommand::Wol(args) => {
+                    assert_eq!(args.mac.as_deref(), Some("aa:bb:cc:dd:ee:11"));
+                    assert!(!args.clear);
+                }
+                other => panic!("expected Wol, got {other:?}"),
+            },
+            other => panic!("expected Node, got {other:?}"),
+        }
+    }
 
     #[test]
     fn pair_cli_args_parse_and_resolve_password() {

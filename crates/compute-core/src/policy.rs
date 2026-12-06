@@ -2,7 +2,7 @@
 
 use compute_contracts::{
     DeviceRole, MAX_CONCURRENT_LEASES_LIMIT, NodeBudget, NodeCeiling, POLICY_SCHEMA_VERSION,
-    PolitenessMode, SandboxKind,
+    PolitenessMode, QuietHoursPolicy, SandboxKind,
 };
 use thiserror::Error;
 
@@ -24,6 +24,10 @@ pub enum PolicyError {
     PolitenessNotAllowed(PolitenessMode),
     #[error("requested {field} exceeds local hard ceiling")]
     ExceedsCeiling { field: &'static str },
+    #[error("quiet hour must be between 0 and 23 (got {0})")]
+    InvalidQuietHour(u8),
+    #[error("invalid MAC address: {0}")]
+    InvalidMacAddress(&'static str),
 }
 
 /// Clamps a requested [`NodeBudget`] so it never exceeds local [`NodeCeiling`] or widens
@@ -235,6 +239,103 @@ pub fn validate_budget(
         });
     }
     Ok(())
+}
+
+/// Validates that a [`QuietHoursPolicy`] uses `0..=23` local wall-clock hours.
+pub fn validate_quiet_hours(policy: &QuietHoursPolicy) -> Result<(), PolicyError> {
+    if policy.start_hour > 23 {
+        return Err(PolicyError::InvalidQuietHour(policy.start_hour));
+    }
+    if policy.end_hour > 23 {
+        return Err(PolicyError::InvalidQuietHour(policy.end_hour));
+    }
+    Ok(())
+}
+
+/// Returns `true` when `policy.enabled` and `local_hour` (`0..=23`) falls inside `[start_hour, end_hour)`.
+/// Handles both same-day windows (e.g. `9..17`) and overnight wrap-around windows (e.g. `22..7`).
+pub fn is_within_quiet_hours(policy: &QuietHoursPolicy, local_hour: u8) -> bool {
+    if !policy.enabled
+        || policy.start_hour > 23
+        || policy.end_hour > 23
+        || local_hour > 23
+        || policy.start_hour == policy.end_hour
+    {
+        return false;
+    }
+    if policy.start_hour < policy.end_hour {
+        (policy.start_hour..policy.end_hour).contains(&local_hour)
+    } else {
+        local_hour >= policy.start_hour || local_hour < policy.end_hour
+    }
+}
+
+fn parse_mac_bytes(raw: &str) -> Result<[u8; 6], PolicyError> {
+    let trimmed = raw.trim();
+    if !trimmed.is_ascii() || trimmed.len() != 17 {
+        return Err(PolicyError::InvalidMacAddress(
+            "expected 6 hex octets formatted as AA:BB:CC:DD:EE:FF or AA-BB-CC-DD-EE-FF",
+        ));
+    }
+    let sep = match trimmed.as_bytes()[2] {
+        b':' => ':',
+        b'-' => '-',
+        _ => {
+            return Err(PolicyError::InvalidMacAddress(
+                "octets must be separated by ':' or '-'",
+            ));
+        }
+    };
+    let parts: Vec<&str> = trimmed.split(sep).collect();
+    if parts.len() != 6
+        || parts
+            .iter()
+            .any(|p| p.len() != 2 || !p.chars().all(|c| c.is_ascii_hexdigit()))
+    {
+        return Err(PolicyError::InvalidMacAddress(
+            "each octet must be two hexadecimal digits with consistent separators",
+        ));
+    }
+    let mut octets = [0u8; 6];
+    for (idx, part) in parts.iter().enumerate() {
+        octets[idx] = u8::from_str_radix(part, 16)
+            .map_err(|_| PolicyError::InvalidMacAddress("invalid hexadecimal octet"))?;
+    }
+    if octets == [0xFF; 6] {
+        return Err(PolicyError::InvalidMacAddress(
+            "broadcast address FF:FF:FF:FF:FF:FF is not permitted",
+        ));
+    }
+    if octets == [0x00; 6] {
+        return Err(PolicyError::InvalidMacAddress(
+            "all-zero address 00:00:00:00:00:00 is not permitted",
+        ));
+    }
+    if octets[0] & 0x01 != 0 {
+        return Err(PolicyError::InvalidMacAddress(
+            "multicast MAC address is not permitted",
+        ));
+    }
+    Ok(octets)
+}
+
+/// Validates and normalizes an Ethernet MAC address to uppercase colon-separated `AA:BB:CC:DD:EE:FF`.
+pub fn normalize_mac_address(raw: &str) -> Result<String, PolicyError> {
+    let [b0, b1, b2, b3, b4, b5] = parse_mac_bytes(raw)?;
+    Ok(format!(
+        "{b0:02X}:{b1:02X}:{b2:02X}:{b3:02X}:{b4:02X}:{b5:02X}"
+    ))
+}
+
+/// Builds a standard 102-byte Wake-on-LAN magic packet (`6 * 0xFF` + `16 * 6-byte MAC`).
+pub fn build_wol_magic_packet(mac: &str) -> Result<[u8; 102], PolicyError> {
+    let octets = parse_mac_bytes(mac)?;
+    let mut packet = [0xFFu8; 102];
+    for i in 0..16 {
+        let offset = 6 + i * 6;
+        packet[offset..offset + 6].copy_from_slice(&octets);
+    }
+    Ok(packet)
 }
 
 #[cfg(test)]
@@ -521,5 +622,109 @@ mod tests {
             );
         };
         sm_test();
+    }
+
+    #[test]
+    fn quiet_hours_validation_and_same_day_vs_overnight_windows() {
+        assert!(validate_quiet_hours(&QuietHoursPolicy::default()).is_ok());
+        assert_eq!(
+            validate_quiet_hours(&QuietHoursPolicy {
+                enabled: true,
+                start_hour: 24,
+                end_hour: 7,
+            }),
+            Err(PolicyError::InvalidQuietHour(24))
+        );
+        assert_eq!(
+            validate_quiet_hours(&QuietHoursPolicy {
+                enabled: true,
+                start_hour: 22,
+                end_hour: 25,
+            }),
+            Err(PolicyError::InvalidQuietHour(25))
+        );
+
+        let disabled = QuietHoursPolicy {
+            enabled: false,
+            start_hour: 22,
+            end_hour: 7,
+        };
+        assert!(!is_within_quiet_hours(&disabled, 23));
+
+        let same_start_end = QuietHoursPolicy {
+            enabled: true,
+            start_hour: 8,
+            end_hour: 8,
+        };
+        assert!(!is_within_quiet_hours(&same_start_end, 8));
+
+        let same_day = QuietHoursPolicy {
+            enabled: true,
+            start_hour: 9,
+            end_hour: 17,
+        };
+        assert!(!is_within_quiet_hours(&same_day, 8));
+        assert!(is_within_quiet_hours(&same_day, 9));
+        assert!(is_within_quiet_hours(&same_day, 16));
+        assert!(!is_within_quiet_hours(&same_day, 17));
+
+        let overnight = QuietHoursPolicy {
+            enabled: true,
+            start_hour: 22,
+            end_hour: 7,
+        };
+        assert!(!is_within_quiet_hours(&overnight, 21));
+        assert!(is_within_quiet_hours(&overnight, 22));
+        assert!(is_within_quiet_hours(&overnight, 0));
+        assert!(is_within_quiet_hours(&overnight, 6));
+        assert!(!is_within_quiet_hours(&overnight, 7));
+    }
+
+    #[test]
+    fn mac_normalization_and_wol_magic_packet_construction() {
+        assert_eq!(
+            normalize_mac_address("  aa-bb-cc-dd-ee-11 ").expect("dash mac"),
+            "AA:BB:CC:DD:EE:11"
+        );
+        assert_eq!(
+            normalize_mac_address("a2:b2:c3:d4:e5:f6").expect("colon mac"),
+            "A2:B2:C3:D4:E5:F6"
+        );
+
+        assert!(matches!(
+            normalize_mac_address("FF:FF:FF:FF:FF:FF"),
+            Err(PolicyError::InvalidMacAddress(_))
+        ));
+        assert!(matches!(
+            normalize_mac_address("00-00-00-00-00-00"),
+            Err(PolicyError::InvalidMacAddress(_))
+        ));
+        assert!(matches!(
+            normalize_mac_address("AA:BB-CC:DD:EE:11"),
+            Err(PolicyError::InvalidMacAddress(_))
+        ));
+        assert!(matches!(
+            normalize_mac_address("not-a-mac"),
+            Err(PolicyError::InvalidMacAddress(_))
+        ));
+        assert!(matches!(
+            normalize_mac_address("01:00:5E:00:00:01"),
+            Err(PolicyError::InvalidMacAddress(_))
+        ));
+        assert!(matches!(
+            normalize_mac_address("33:33:00:00:00:01"),
+            Err(PolicyError::InvalidMacAddress(_))
+        ));
+
+        let pkt = build_wol_magic_packet("aa:bb:cc:dd:ee:11").expect("build packet");
+        assert_eq!(pkt.len(), 102);
+        assert_eq!(&pkt[0..6], &[0xFF; 6]);
+        let expected_mac = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x11];
+        let (chunks, remainder) = pkt[6..].as_chunks::<6>();
+        assert!(remainder.is_empty());
+        assert_eq!(chunks.len(), 16);
+        for chunk in chunks {
+            assert_eq!(chunk, &expected_mac);
+        }
     }
 }

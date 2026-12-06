@@ -3,11 +3,20 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use chrono::Timelike as _;
 use compute_contracts::{
     DeviceRole, MAX_CONCURRENT_LEASES_LIMIT, NodeBudget, NodeCeiling, NodePolicyFile,
-    POLICY_SCHEMA_VERSION,
+    POLICY_SCHEMA_VERSION, QuietHoursPolicy,
 };
-use compute_core::policy::clamp_budget;
+pub use compute_core::policy::{
+    clamp_budget, is_within_quiet_hours, normalize_mac_address, validate_quiet_hours,
+};
+
+/// Returns `true` when `policy` is active for the current local wall-clock hour.
+pub fn quiet_hours_active_now(policy: &QuietHoursPolicy) -> bool {
+    let hour = u8::try_from(chrono::Local::now().hour()).unwrap_or(0);
+    is_within_quiet_hours(policy, hour)
+}
 use tokio::sync::RwLock;
 
 use crate::error::NodeError;
@@ -68,6 +77,7 @@ pub fn default_policy(data_dir: impl Into<String>) -> NodePolicyFile {
         sharing_enabled: false,
         data_dir: data_dir.into(),
         node_name: None,
+        ..NodePolicyFile::default()
     }
 }
 
@@ -105,6 +115,19 @@ pub fn load_policy(path: &Path) -> Result<NodePolicyFile, NodeError> {
             }
         }
     }
+    if let Err(err) = validate_quiet_hours(&policy.quiet_hours) {
+        tracing::warn!(error = %err, "resetting invalid quiet_hours in node-policy.toml");
+        policy.quiet_hours = QuietHoursPolicy::default();
+    }
+    if let Some(raw_mac) = policy.wol_mac_address.take() {
+        match normalize_mac_address(&raw_mac) {
+            Ok(valid) => policy.wol_mac_address = Some(valid),
+            Err(err) => {
+                tracing::warn!(error = %err, "ignoring invalid wol_mac_address in node-policy.toml");
+                policy.wol_mac_address = None;
+            }
+        }
+    }
     Ok(policy)
 }
 
@@ -120,6 +143,13 @@ pub fn save_policy(path: &Path, policy: &NodePolicyFile) -> Result<NodePolicyFil
         .clamp(1, MAX_CONCURRENT_LEASES_LIMIT);
     if let Some(name) = sanitized.node_name.take() {
         sanitized.node_name = Some(validate_node_name(&name)?);
+    }
+    validate_quiet_hours(&sanitized.quiet_hours)?;
+    if let Some(mac) = sanitized.wol_mac_address.take() {
+        let trimmed = mac.trim();
+        if !trimmed.is_empty() {
+            sanitized.wol_mac_address = Some(normalize_mac_address(trimmed)?);
+        }
     }
     let mut requested = sanitized.active_budget.clone();
     requested.sharing_enabled = sanitized.role.can_share() && sanitized.sharing_enabled;
@@ -219,6 +249,34 @@ impl PolicyManager {
         let mut guard = self.state.write().await;
         let mut next = guard.clone();
         next.node_name = Some(validated);
+        let saved = save_policy(&self.path, &next)?;
+        *guard = saved.clone();
+        Ok(saved)
+    }
+
+    /// Validates and persists the local [`QuietHoursPolicy`] schedule in `node-policy.toml`.
+    pub async fn set_quiet_hours(
+        &self,
+        policy: QuietHoursPolicy,
+    ) -> Result<NodePolicyFile, NodeError> {
+        validate_quiet_hours(&policy)?;
+        let mut guard = self.state.write().await;
+        let mut next = guard.clone();
+        next.quiet_hours = policy;
+        let saved = save_policy(&self.path, &next)?;
+        *guard = saved.clone();
+        Ok(saved)
+    }
+
+    /// Validates, normalizes, and persists (or clears) `wol_mac_address` in `node-policy.toml`.
+    pub async fn set_wol_mac(&self, mac: Option<&str>) -> Result<NodePolicyFile, NodeError> {
+        let normalized = match mac.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(normalize_mac_address(raw)?),
+            None => None,
+        };
+        let mut guard = self.state.write().await;
+        let mut next = guard.clone();
+        next.wol_mac_address = normalized;
         let saved = save_policy(&self.path, &next)?;
         *guard = saved.clone();
         Ok(saved)
@@ -341,6 +399,50 @@ mod tests {
         let legacy_loaded = load_policy(&path).expect("load legacy");
         assert_eq!(legacy_loaded.ceiling.max_concurrent_leases, 2);
         assert_eq!(legacy_loaded.active_budget.max_concurrent_leases, 2);
+
+        // Quiet hours & WoL MAC persistence + validation.
+        let qh = QuietHoursPolicy {
+            enabled: true,
+            start_hour: 23,
+            end_hour: 6,
+        };
+        let saved_qh = mgr_reloaded.set_quiet_hours(qh).await.expect("save qh");
+        assert_eq!(saved_qh.quiet_hours, qh);
+        assert!(
+            mgr_reloaded
+                .set_quiet_hours(QuietHoursPolicy {
+                    enabled: true,
+                    start_hour: 24,
+                    end_hour: 6,
+                })
+                .await
+                .is_err()
+        );
+
+        let saved_mac = mgr_reloaded
+            .set_wol_mac(Some("aa-bb-cc-dd-ee-11"))
+            .await
+            .expect("save mac");
+        assert_eq!(
+            saved_mac.wol_mac_address.as_deref(),
+            Some("AA:BB:CC:DD:EE:11")
+        );
+        assert!(
+            mgr_reloaded
+                .set_wol_mac(Some("FF:FF:FF:FF:FF:FF"))
+                .await
+                .is_err()
+        );
+
+        let reloaded_u10 = load_policy(&path).expect("reload u10");
+        assert_eq!(reloaded_u10.quiet_hours, qh);
+        assert_eq!(
+            reloaded_u10.wol_mac_address.as_deref(),
+            Some("AA:BB:CC:DD:EE:11")
+        );
+
+        let cleared_mac = mgr_reloaded.set_wol_mac(None).await.expect("clear mac");
+        assert_eq!(cleared_mac.wol_mac_address, None);
 
         if let Some(dir) = path.parent() {
             let _ = std::fs::remove_dir_all(dir);

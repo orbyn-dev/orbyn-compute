@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Icon } from "../components/Icon";
+import { Sparkline } from "../components/Sparkline";
 import { Toggle } from "../components/Toggle";
 import { bridge, type ComputeBridge } from "../lib/bridge";
 import {
@@ -90,6 +91,27 @@ function clampDraftToCeiling(budget: NodeBudget, daemon: DaemonStatusView): Node
 const clampPercent = (val: number | undefined): number | undefined =>
   val === undefined || !Number.isFinite(val) ? undefined : Math.min(100, Math.max(0, Math.round(val)));
 
+function validateWolMacInput(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const match = /^([0-9a-fA-F]{2})([-:])(?:[0-9a-fA-F]{2}\2){4}[0-9a-fA-F]{2}$/.exec(trimmed);
+  if (!match || !match[2]) {
+    return "Wake-on-LAN MAC must use 6 hex octets (AA:BB:CC:DD:EE:FF or AA-BB-CC-DD-EE-FF).";
+  }
+  const octets = trimmed.split(match[2]).map((part) => Number.parseInt(part, 16));
+  if (octets.every((byte) => byte === 0xff)) {
+    return "Broadcast MAC FF:FF:FF:FF:FF:FF is not permitted.";
+  }
+  if (octets.every((byte) => byte === 0x00)) {
+    return "All-zero MAC 00:00:00:00:00:00 is not permitted.";
+  }
+  const first = octets[0];
+  if (first !== undefined && (first & 0x01) !== 0) {
+    return "Multicast MAC address is not permitted.";
+  }
+  return null;
+}
+
 export function MachineView({
   daemon,
   onDaemonChange,
@@ -109,10 +131,19 @@ export function MachineView({
   const [serviceLoading, setServiceLoading] = useState(true);
   const [serviceError, setServiceError] = useState<string | null>(null);
   const [serviceBusy, setServiceBusy] = useState(false);
+  const [quietEnabled, setQuietEnabled] = useState<boolean>(
+    daemon?.quiet_hours.enabled ?? false,
+  );
+  const [quietStart, setQuietStart] = useState<number>(daemon?.quiet_hours.start_hour ?? 22);
+  const [quietEnd, setQuietEnd] = useState<number>(daemon?.quiet_hours.end_hour ?? 7);
+  const [wolMac, setWolMac] = useState<string>(daemon?.capabilities.wol_mac_address ?? "");
+  const [scheduleDirty, setScheduleDirty] = useState(false);
+  const [scheduleBusy, setScheduleBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const serviceSeqRef = useRef(0);
   const serviceBusyRef = useRef(false);
+  const scheduleBusyRef = useRef(false);
 
   useEffect(() => {
     let active = true;
@@ -158,6 +189,24 @@ export function MachineView({
       setNameInput(daemonNodeName);
     }
   }, [daemonNodeName, nameDirty]);
+
+  const daemonQuietKey = daemon
+    ? JSON.stringify([
+        daemon.quiet_hours.enabled,
+        daemon.quiet_hours.start_hour,
+        daemon.quiet_hours.end_hour,
+        daemon.capabilities.wol_mac_address ?? "",
+      ])
+    : "";
+
+  useEffect(() => {
+    if (!scheduleDirty && daemon) {
+      setQuietEnabled(daemon.quiet_hours.enabled);
+      setQuietStart(daemon.quiet_hours.start_hour);
+      setQuietEnd(daemon.quiet_hours.end_hour);
+      setWolMac(daemon.capabilities.wol_mac_address ?? "");
+    }
+  }, [daemon, daemonQuietKey, scheduleDirty]);
 
   if (!daemon || !draft) {
     return (
@@ -319,6 +368,62 @@ export function MachineView({
     }
   };
 
+  const handleSaveScheduleAndWol = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isRevoked || scheduleBusyRef.current) return;
+    if (quietEnabled && quietStart === quietEnd) {
+      setError("Quiet hours start and end hour cannot be the same when enabled.");
+      setNotice(null);
+      return;
+    }
+    const macError = validateWolMacInput(wolMac);
+    if (macError) {
+      setError(macError);
+      setNotice(null);
+      return;
+    }
+
+    scheduleBusyRef.current = true;
+    setScheduleBusy(true);
+    setError(null);
+    setNotice(null);
+    let mutated = false;
+    try {
+      await bridgeApi.setQuietHours({
+        enabled: quietEnabled,
+        start_hour: quietStart,
+        end_hour: quietEnd,
+      });
+      mutated = true;
+      const macVal = wolMac.trim() ? wolMac.trim() : null;
+      const updated = await bridgeApi.setWolMac(macVal);
+      setScheduleDirty(false);
+      setWolMac(updated.wol_mac_address ?? "");
+      await syncAfterAction("Quiet hours and Wake-on-LAN settings saved.");
+    } catch (err) {
+      if (mutated) {
+        try {
+          const fresh = await bridgeApi.getDaemonStatus();
+          onDaemonChange(fresh);
+          setScheduleDirty(false);
+        } catch {
+          // Preserve the primary error message if resync also fails.
+        }
+      }
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      scheduleBusyRef.current = false;
+      setScheduleBusy(false);
+    }
+  };
+
+  const telemetryHistory = daemon.telemetry_history ?? [];
+  const cpuSeries = telemetryHistory.map((s) => s.cpu_usage_percent);
+  const memSeries = telemetryHistory.map((s) => s.memory_usage_percent);
+  const gpuSeries = telemetryHistory
+    .map((s) => s.gpu_usage_percent)
+    .filter((v): v is number => v !== undefined);
+
   const tone = nodeStatusTone(daemon.status);
   const processAllowed = ceiling.max_sandbox === "process";
   const cpuPct = clampPercent(daemon.capabilities.cpu_usage_percent);
@@ -348,6 +453,9 @@ export function MachineView({
           <span className={`pillx ${tone === "neutral" ? "" : tone}`}>
             {daemon.running ? statusLabel(daemon.status) : "Daemon Offline"}
           </span>
+          {daemon.capabilities.in_quiet_hours && (
+            <span className="pillx amber">Quiet</span>
+          )}
           <button
             type="button"
             className="ghost"
@@ -496,6 +604,7 @@ export function MachineView({
               >
                 <i style={{ width: `${cpuPct ?? 0}%` }} />
               </div>
+              <Sparkline values={cpuSeries} max={100} label="CPU usage trend" tone="accent" />
               <span className="tele-sub">
                 Budget: {daemon.active_budget.free_cpu_cores}/{daemon.active_budget.max_cpu_cores}{" "}
                 free {daemon.active_budget.max_cpu_cores === 1 ? "core" : "cores"}
@@ -522,6 +631,7 @@ export function MachineView({
               >
                 <i style={{ width: `${memPct ?? 0}%` }} />
               </div>
+              <Sparkline values={memSeries} max={100} label="Memory usage trend" />
               <span className="tele-sub">
                 Budget: {formatBytes(daemon.active_budget.free_memory_bytes)} free
               </span>
@@ -554,6 +664,9 @@ export function MachineView({
                 >
                   <i style={{ width: `${gpuPct}%` }} />
                 </div>
+              )}
+              {gpuDevices.length > 0 && (
+                <Sparkline values={gpuSeries} max={100} label="GPU usage trend" tone="amber" />
               )}
               <span className="tele-sub">
                 {vramTotal > 0
@@ -895,6 +1008,100 @@ export function MachineView({
               {daemon.capabilities.has_container_runtime ? "Available" : "Unavailable"}
             </span>
           </div>
+        </div>
+
+        <div className="blk">
+          <div className="bh">
+            <b>Quiet Hours &amp; Wake-on-LAN</b>
+            <span>Pause compute overnight and advertise an Ethernet MAC for LAN wakeups</span>
+          </div>
+          <form className="card" onSubmit={(e) => void handleSaveScheduleAndWol(e)}>
+            <div className="srow" style={{ borderTop: 0, paddingTop: 0 }}>
+              <div className="lab2">
+                <b>Enable quiet hours</b>
+                <small>
+                  Automatically pause new shared shard leases during the local wall-clock window.
+                </small>
+              </div>
+              <div className="ctrl">
+                <span className="mono t3">{quietEnabled ? "On" : "Off"}</span>
+                <Toggle
+                  label="Enable quiet hours"
+                  on={quietEnabled}
+                  disabled={isRevoked || scheduleBusy}
+                  onChange={(next) => {
+                    setQuietEnabled(next);
+                    setScheduleDirty(true);
+                  }}
+                />
+              </div>
+            </div>
+
+            <div className="quiet-wol-grid">
+              <label>
+                <span>Start Hour</span>
+                <select
+                  aria-label="Quiet hours start"
+                  className="field"
+                  value={quietStart}
+                  disabled={isRevoked || scheduleBusy}
+                  onChange={(e) => {
+                    setQuietStart(Number(e.target.value));
+                    setScheduleDirty(true);
+                  }}
+                >
+                  {Array.from({ length: 24 }, (_, hr) => (
+                    <option key={hr} value={hr}>
+                      {String(hr).padStart(2, "0")}:00
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                <span>End Hour</span>
+                <select
+                  aria-label="Quiet hours end"
+                  className="field"
+                  value={quietEnd}
+                  disabled={isRevoked || scheduleBusy}
+                  onChange={(e) => {
+                    setQuietEnd(Number(e.target.value));
+                    setScheduleDirty(true);
+                  }}
+                >
+                  {Array.from({ length: 24 }, (_, hr) => (
+                    <option key={hr} value={hr}>
+                      {String(hr).padStart(2, "0")}:00
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="quiet-wol-mac">
+                <span>Wake-on-LAN MAC (optional)</span>
+                <input
+                  aria-label="Wake-on-LAN MAC"
+                  className="field mono"
+                  type="text"
+                  placeholder="AA:BB:CC:DD:EE:FF"
+                  value={wolMac}
+                  disabled={isRevoked || scheduleBusy}
+                  onChange={(e) => {
+                    setWolMac(e.target.value);
+                    setScheduleDirty(true);
+                  }}
+                />
+              </label>
+            </div>
+
+            <div className="auth-form-foot">
+              <button type="submit" className="btn" disabled={isRevoked || scheduleBusy}>
+                {scheduleBusy ? "Saving..." : "Save Schedule & WoL"}
+              </button>
+              <span className="inline-note">
+                Persisted locally in <span className="mono">node-policy.toml</span>.
+              </span>
+            </div>
+          </form>
         </div>
 
         <div className="grid2">

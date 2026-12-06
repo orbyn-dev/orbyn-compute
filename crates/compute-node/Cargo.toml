@@ -11,6 +11,7 @@ publish.workspace = true
 axum.workspace = true
 base64.workspace = true
 blake3.workspace = true
+chrono.workspace = true
 compute-contracts.workspace = true
 compute-core.workspace = true
 compute-crypto.workspace = true

@@ -18,8 +18,9 @@ use compute_contracts::{
     NodeControlAction, NodeListResponse, NodeServerMessage, NodeStatus, QueueStatusResponse,
     RedeemPairingCodeRequest, RedeemPairingCodeResponse, RegisterScopedWorkerRequest,
     RemoteBudgetUpdateRequest, RemoteNodeControlRequest, ScopedWorkerView, SubmitJobRequest,
-    UpdateJobPriorityRequest,
+    UpdateJobPriorityRequest, WakeNodeResponse,
 };
+use compute_core::policy::normalize_mac_address;
 use compute_crypto::{MAX_CHUNK_BYTES, verify_scoped_worker_cert};
 use serde::Deserialize;
 use tower_http::cors::CorsLayer;
@@ -35,6 +36,47 @@ const JSON_BODY_LIMIT: usize = 256 * 1024; // 256 KiB
 const PAIRING_REDEEM_WINDOW: Duration = Duration::from_secs(60);
 const PAIRING_REDEEM_MAX_ATTEMPTS: usize = 10;
 const PAIRING_RATE_LIMIT_MAX_KEYS: usize = 4096;
+const WAKE_COOLDOWN: Duration = Duration::from_secs(5);
+const WAKE_COOLDOWN_MAX_KEYS: usize = 4096;
+
+/// Per-`(account_id, device_id)` cooldown limiter preventing Wake-on-LAN UDP broadcast storms.
+#[derive(Debug, Default)]
+pub struct WakeCooldownLimiter {
+    last_woken: HashMap<(String, String), Instant>,
+}
+
+impl WakeCooldownLimiter {
+    /// Checks and records a wake request for `(account_id, device_id)`. Returns `Ok(())` if
+    /// allowed, or `Err(retry_after_secs)` while inside the [`WAKE_COOLDOWN`] window.
+    pub fn check_and_record(
+        &mut self,
+        account_id: &str,
+        device_id: &str,
+        now: Instant,
+    ) -> Result<(), u64> {
+        if let Some(cutoff) = now.checked_sub(WAKE_COOLDOWN) {
+            self.last_woken.retain(|_, ts| *ts > cutoff);
+        }
+
+        let key = (account_id.to_owned(), device_id.to_owned());
+        if let Some(&prev) = self.last_woken.get(&key) {
+            let elapsed = now.saturating_duration_since(prev);
+            if elapsed < WAKE_COOLDOWN {
+                let remaining = WAKE_COOLDOWN.saturating_sub(elapsed);
+                let retry_after =
+                    (remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0)).max(1);
+                return Err(retry_after);
+            }
+        }
+
+        if !self.last_woken.contains_key(&key) && self.last_woken.len() >= WAKE_COOLDOWN_MAX_KEYS {
+            return Err(WAKE_COOLDOWN.as_secs().max(1));
+        }
+
+        self.last_woken.insert(key, now);
+        Ok(())
+    }
+}
 
 /// Per-client-IP sliding-window rate limiter protecting `POST /v1/pairing/redeem`.
 #[derive(Debug, Default)]
@@ -111,6 +153,7 @@ pub fn router(state: HubState) -> Router {
         .route("/v1/nodes", get(list_nodes))
         .route("/v1/nodes/{id}/control", post(control_node))
         .route("/v1/nodes/{id}/budget", put(update_node_budget))
+        .route("/v1/nodes/{id}/wake", post(wake_node))
         .route("/v1/pairing/codes", post(create_pairing_code))
         .route("/v1/pairing/redeem", post(redeem_pairing_code))
         .route(
@@ -424,6 +467,53 @@ async fn update_node_budget(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn wake_node(
+    State(state): State<HubState>,
+    AuthUser(session): AuthUser,
+    Path(device_id): Path<String>,
+) -> Result<Json<WakeNodeResponse>, HubError> {
+    let node = db::get_account_node(&state.pool, &session.account_id, &device_id)
+        .await?
+        .ok_or(HubError::NotFound)?;
+    let raw_mac = node
+        .capabilities
+        .wol_mac_address
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            HubError::BadRequest(
+                "Target node does not have a Wake-on-LAN MAC address configured.".into(),
+            )
+        })?;
+    let mac_address =
+        normalize_mac_address(raw_mac).map_err(|err| HubError::BadRequest(err.to_string()))?;
+    {
+        let mut limiter = state
+            .wake_cooldown_limiter
+            .lock()
+            .map_err(|_| HubError::Internal("wake cooldown limiter poisoned".into()))?;
+        if let Err(retry_after_secs) =
+            limiter.check_and_record(&session.account_id, &device_id, Instant::now())
+        {
+            return Err(HubError::WakeCooldown { retry_after_secs });
+        }
+    }
+    let relayed_via_nodes = state.live_nodes.relay_to_account_peers(
+        &session.account_id,
+        &device_id,
+        NodeServerMessage::WakeLanPeer {
+            target_device_id: device_id.clone(),
+            mac_address: mac_address.clone(),
+        },
+    );
+    Ok(Json(WakeNodeResponse {
+        target_device_id: device_id,
+        mac_address,
+        relayed_via_nodes,
+    }))
+}
+
 async fn register_scoped_worker(
     State(state): State<HubState>,
     AuthUser(session): AuthUser,
@@ -631,6 +721,34 @@ mod tests {
         assert_eq!(
             extract_pairing_client_ip(&headers, &ext, Some("x-forwarded-for")),
             "10.0.0.5"
+        );
+    }
+
+    #[test]
+    fn wake_cooldown_limiter_enforces_per_account_device_5s_window() {
+        let mut limiter = WakeCooldownLimiter::default();
+        let t0 = Instant::now();
+        assert!(limiter.check_and_record("acct-1", "node-1", t0).is_ok());
+        assert_eq!(
+            limiter.check_and_record("acct-1", "node-1", t0 + Duration::from_secs(2)),
+            Err(3)
+        );
+        // Distinct target node or account is unaffected.
+        assert!(
+            limiter
+                .check_and_record("acct-1", "node-2", t0 + Duration::from_secs(2))
+                .is_ok()
+        );
+        assert!(
+            limiter
+                .check_and_record("acct-2", "node-1", t0 + Duration::from_secs(2))
+                .is_ok()
+        );
+        // Once cooldown elapses, waking is allowed again.
+        assert!(
+            limiter
+                .check_and_record("acct-1", "node-1", t0 + Duration::from_secs(5))
+                .is_ok()
         );
     }
 }

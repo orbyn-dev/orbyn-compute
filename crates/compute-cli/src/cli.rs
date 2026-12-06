@@ -222,6 +222,43 @@ pub enum NodeSubcommand {
         /// New node name.
         name: String,
     },
+    /// Send a Wake-on-LAN magic packet to an offline account node via online LAN peers.
+    Wake {
+        /// Target device ID shown in `orbyn-compute nodes`.
+        device_id: String,
+    },
+    /// Configure local wall-clock quiet hours when compute sharing pauses automatically.
+    QuietHours(QuietHoursArgs),
+    /// Configure or clear this machine's Wake-on-LAN MAC address.
+    Wol(WolArgs),
+}
+
+#[derive(Args, Debug)]
+#[command(group(clap::ArgGroup::new("toggle").args(["enable", "disable"])))]
+pub struct QuietHoursArgs {
+    /// Enable automatic quiet-hours pause window.
+    #[arg(long)]
+    pub enable: bool,
+    /// Disable automatic quiet-hours pause window.
+    #[arg(long)]
+    pub disable: bool,
+    /// Local start hour (0..=23).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=23))]
+    pub start: Option<u8>,
+    /// Local end hour (0..=23).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=23))]
+    pub end: Option<u8>,
+}
+
+#[derive(Args, Debug)]
+#[command(group(clap::ArgGroup::new("wol_action").required(true).args(["mac", "clear"])))]
+pub struct WolArgs {
+    /// Ethernet MAC address for Wake-on-LAN (`AA:BB:CC:DD:EE:FF` or `AA-BB-CC-DD-EE-FF`).
+    #[arg(long)]
+    pub mac: Option<String>,
+    /// Clear configured Wake-on-LAN MAC address.
+    #[arg(long)]
+    pub clear: bool,
 }
 
 #[derive(Args, Debug, Default)]

@@ -7,7 +7,7 @@ use ts_rs::TS;
 
 use crate::{
     ActiveLeaseRef, ApiError, DeviceRole, NodeBudget, NodeCapabilities, NodeCeiling,
-    NodeControlAction, NodeStatus, POLICY_SCHEMA_VERSION,
+    NodeControlAction, NodeStatus, POLICY_SCHEMA_VERSION, QuietHoursPolicy, TelemetrySample,
 };
 
 /// Local `node-policy.toml` representation (`schema_version = 1`).
@@ -24,6 +24,11 @@ pub struct NodePolicyFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub node_name: Option<String>,
+    #[serde(default)]
+    pub quiet_hours: QuietHoursPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub wol_mac_address: Option<String>,
 }
 
 impl Default for NodePolicyFile {
@@ -36,6 +41,8 @@ impl Default for NodePolicyFile {
             sharing_enabled: false,
             data_dir: String::new(),
             node_name: None,
+            quiet_hours: QuietHoursPolicy::default(),
+            wol_mac_address: None,
         }
     }
 }
@@ -100,6 +107,10 @@ pub struct DaemonStatusView {
     pub cache: CacheStatusView,
     pub auth: AuthStatusView,
     pub active_leases: Vec<ActiveLeaseRef>,
+    #[serde(default)]
+    pub quiet_hours: QuietHoursPolicy,
+    #[serde(default)]
+    pub telemetry_history: Vec<TelemetrySample>,
 }
 
 /// Local daemon IPC requests (Unix socket `0600` on Unix; user-ACL Named Pipe on Windows).
@@ -119,6 +130,12 @@ pub enum LocalIpcRequest {
     },
     ControlNode {
         action: NodeControlAction,
+    },
+    SetQuietHours(QuietHoursPolicy),
+    SetWolMac {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        mac_address: Option<String>,
     },
     GetCacheStatus,
     PruneCache {
@@ -156,6 +173,14 @@ impl fmt::Debug for LocalIpcRequest {
             Self::ControlNode { action } => f
                 .debug_struct("ControlNode")
                 .field("action", action)
+                .finish(),
+            Self::SetQuietHours(policy) => f
+                .debug_struct("SetQuietHours")
+                .field("policy", policy)
+                .finish(),
+            Self::SetWolMac { mac_address } => f
+                .debug_struct("SetWolMac")
+                .field("mac_address", mac_address)
                 .finish(),
             Self::GetCacheStatus => f.write_str("GetCacheStatus"),
             Self::PruneCache { target_free_bytes } => f

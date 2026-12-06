@@ -16,7 +16,7 @@ use compute_contracts::{
     NodeBudget, NodeControlAction, NodeListResponse, QueueStatusResponse, RedeemPairingCodeRequest,
     RedeemPairingCodeResponse, RegisterScopedWorkerRequest, RemoteBudgetUpdateRequest,
     RemoteNodeControlRequest, ScopedWorkerCert, ScopedWorkerView, SubmitJobRequest,
-    SubmitJobResponse, UpdateJobPriorityRequest,
+    SubmitJobResponse, UpdateJobPriorityRequest, WakeNodeResponse,
 };
 use compute_crypto::{DeviceKeys, JobKey, sign_scoped_http_auth};
 use opaque_argon2::{Algorithm, Argon2, Params, Version};
@@ -994,6 +994,11 @@ impl HubHttpClient {
         req: &CreatePairingCodeRequest,
     ) -> Result<CreatePairingCodeResponse, NodeError> {
         self.post_json("/v1/pairing/codes", req).await
+    }
+
+    pub async fn wake_node(&self, device_id: &str) -> Result<WakeNodeResponse, NodeError> {
+        self.post_empty_json(&format!("/v1/nodes/{device_id}/wake"))
+            .await
     }
 
     async fn get_json<R: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<R, NodeError> {

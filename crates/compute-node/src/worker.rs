@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use chrono::Timelike as _;
 use compute_contracts::{
     ActiveLeaseRef, CasDigest, DeviceRole, JobSpec, JobStatusResponse, LeaseGrant,
     LogsPageResponse, MerkleManifest, NodeBudget, NodeClientMessage, NodeConnectProof,
@@ -17,6 +18,7 @@ use compute_contracts::{
     WrappedKeyEnvelope,
 };
 use compute_core::dag::DagPlan;
+use compute_core::policy::{build_wol_magic_packet, is_within_quiet_hours};
 use compute_crypto::{
     CONTEXT_WRAP_V1, CasIntegrityError, DeviceKeys, DevicePublic, JobKey, MAX_CHUNK_BYTES,
     ManifestInputFile, SealedPayload, build_merkle_manifest, compute_action_key_hash,
@@ -43,6 +45,26 @@ use crate::politeness::{IdleProbe, OsIdleProbe};
 use crate::runner::{RunJobRequest, RunOutcome, SandboxRunner};
 
 const DEFAULT_HEARTBEAT_SECS: u64 = 10;
+const WOL_BROADCAST_ADDR: &str = "255.255.255.255:9";
+
+/// Builds and sends a 102-byte Wake-on-LAN UDP magic packet to `dest`.
+pub fn send_wol_packet_to(mac_address: &str, dest: &str) -> Result<usize, NodeError> {
+    let packet = build_wol_magic_packet(mac_address)?;
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|source| NodeError::Io {
+        context: "bind UDP socket for Wake-on-LAN",
+        source,
+    })?;
+    socket.set_broadcast(true).map_err(|source| NodeError::Io {
+        context: "enable broadcast on Wake-on-LAN socket",
+        source,
+    })?;
+    socket
+        .send_to(&packet, dest)
+        .map_err(|source| NodeError::Io {
+            context: "send Wake-on-LAN magic packet",
+            source,
+        })
+}
 const DEFAULT_WS_IDLE_TIMEOUT_SECS: u64 = 90;
 const DEFAULT_SELF_FENCE_MARGIN_SECS: u64 = 5;
 const DEFAULT_RECONNECT_MIN_SECS: u64 = 1;
@@ -1032,9 +1054,13 @@ impl WorkerRuntime {
         caps.user_idle = user_idle;
         caps.on_battery = on_battery;
         caps.lan_endpoint = self.config.lan_endpoint.clone();
+        let in_quiet_hours =
+            is_within_quiet_hours(&snap.quiet_hours, chrono::Local::now().hour() as u8);
+        caps.in_quiet_hours = in_quiet_hours;
+        caps.wol_mac_address = snap.wol_mac_address.clone();
 
         let mut budget = clamp_budget_to_host(&snap.active_budget, &caps);
-        if should_preempt {
+        if should_preempt || in_quiet_hours {
             budget.sharing_enabled = false;
         }
         let effective_role = if self.config.scoped_cert.is_some() {
@@ -1109,6 +1135,47 @@ impl WorkerRuntime {
                 let _ = self.policy.apply_budget_update(&budget).await;
                 self.trigger_heartbeat();
             }
+            NodeServerMessage::WakeLanPeer {
+                target_device_id,
+                mac_address,
+            } => {
+                if let Err(err) = build_wol_magic_packet(&mac_address) {
+                    tracing::warn!(
+                        target_device_id = %target_device_id,
+                        error = %err,
+                        "ignoring invalid Wake-on-LAN MAC from Hub"
+                    );
+                } else {
+                    let target = target_device_id;
+                    let mac = mac_address;
+                    let res = tokio::task::spawn_blocking(move || {
+                        send_wol_packet_to(&mac, WOL_BROADCAST_ADDR)
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok(_)) => {
+                            tracing::info!(
+                                target_device_id = %target,
+                                "relayed Wake-on-LAN magic packet"
+                            );
+                        }
+                        Ok(Err(err)) => {
+                            tracing::warn!(
+                                target_device_id = %target,
+                                error = %err,
+                                "failed sending Wake-on-LAN magic packet"
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                target_device_id = %target,
+                                error = %err,
+                                "Wake-on-LAN broadcast task panicked"
+                            );
+                        }
+                    }
+                }
+            }
             NodeServerMessage::Control { action } => match action {
                 NodeControlAction::Pause => {
                     self.cancel_all_leases();
@@ -1168,6 +1235,18 @@ impl WorkerRuntime {
                         failure_kind: ShardFailureKind::BadDigest,
                         exit_code: None,
                         message: Some("node role=client refuses compute leases".into()),
+                    });
+                    return Ok(());
+                }
+                if is_within_quiet_hours(&snap.quiet_hours, chrono::Local::now().hour() as u8) {
+                    self.trigger_heartbeat();
+                    self.outgoing.push(NodeClientMessage::ShardFailed {
+                        job_id: lease.job_id,
+                        shard_id: lease.shard_id,
+                        lease_id: lease.lease_id,
+                        failure_kind: ShardFailureKind::NodePaused,
+                        exit_code: None,
+                        message: Some("node is within quiet hours".into()),
                     });
                     return Ok(());
                 }
@@ -4937,6 +5016,96 @@ mod tests {
         .await
         .expect_err("must reject symlinked shard_root");
         assert!(err_shard.to_string().contains("symlink"), "{err_shard}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn quiet_hours_and_wol_magic_packet_work() {
+        // 1. Verify send_wol_packet_to sends exact 102-byte WoL packet over UDP.
+        let recv_sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind receiver");
+        recv_sock
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set timeout");
+        let dest = recv_sock.local_addr().expect("local addr").to_string();
+        let sent = send_wol_packet_to("aa-bb-cc-dd-ee-11", &dest).expect("send wol");
+        assert_eq!(sent, 102);
+        let mut buf = [0u8; 256];
+        let (n, _) = recv_sock.recv_from(&mut buf).expect("recv wol");
+        assert_eq!(n, 102);
+        assert_eq!(&buf[0..6], &[0xFF; 6]);
+        assert_eq!(&buf[6..12], &[0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x11]);
+
+        // 2. Active quiet hours sets caps.in_quiet_hours, disables sharing in heartbeat, and rejects LeaseAssign.
+        let dir = std::env::temp_dir().join(format!("orbyn-quiet-test-{}", Uuid::new_v4()));
+        let cache = CasStore::open(dir.join("cas")).expect("cas");
+        let mut pol = crate::policy::default_policy(dir.join("cas").to_string_lossy().into_owned());
+        pol.role = DeviceRole::Both;
+        pol.sharing_enabled = true;
+        pol.active_budget.sharing_enabled = true;
+        // Pick an hour window guaranteed to cover the current local hour.
+        let hour = chrono::Local::now().hour() as u8;
+        pol.quiet_hours = compute_contracts::QuietHoursPolicy {
+            enabled: true,
+            start_hour: hour,
+            end_hour: (hour + 1) % 24,
+        };
+        pol.wol_mac_address = Some("AA:BB:CC:DD:EE:11".into());
+        let policy = PolicyManager::from_policy(dir.join("node-policy.toml"), pol).expect("policy");
+        let worker_keys = DeviceKeys::generate().expect("worker keys");
+        let id = test_identity(&worker_keys, "https://compute.orbyn.dev");
+        let rt = WorkerRuntime::new(
+            id,
+            policy,
+            cache,
+            Arc::new(MemoryCas::default()),
+            Arc::new(StaticPeerResolver::default()),
+            Arc::new(FakeRunner::new(FakeRunPlan::default())),
+            WorkerConfig::default(),
+            dir.join("work"),
+        );
+
+        let hb = rt.build_heartbeat_message().await.expect("hb");
+        match hb {
+            NodeClientMessage::Heartbeat {
+                capabilities,
+                active_budget,
+                ..
+            } => {
+                assert!(capabilities.in_quiet_hours);
+                assert_eq!(
+                    capabilities.wol_mac_address.as_deref(),
+                    Some("AA:BB:CC:DD:EE:11")
+                );
+                assert!(!active_budget.sharing_enabled);
+            }
+            other => panic!("expected Heartbeat, got {other:?}"),
+        }
+
+        rt.handle_server_message(NodeServerMessage::LeaseAssign {
+            lease: Box::new(LeaseGrant {
+                job_id: "job-q".into(),
+                shard_id: "s-q".into(),
+                lease_id: 9,
+                ..LeaseGrant::default()
+            }),
+            job: Box::new(JobSpec::default()),
+            shard: Box::new(ShardSpec::default()),
+            wrapped_key: Box::new(WrappedKeyEnvelope::default()),
+            sealed_manifest_b64: String::new(),
+            parent_outputs: Vec::new(),
+        })
+        .await
+        .expect("handle lease assign");
+
+        let popped = rt.outgoing.pop_front();
+        assert!(matches!(
+            popped,
+            Some(NodeClientMessage::ShardFailed {
+                failure_kind: ShardFailureKind::NodePaused,
+                ..
+            })
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

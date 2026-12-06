@@ -146,6 +146,33 @@ impl LiveNodes {
         }
     }
 
+    /// Relays a [`NodeServerMessage`] to all currently connected nodes of `account_id`
+    /// excluding `exclude_device_id`, returning the count of peers notified.
+    pub fn relay_to_account_peers(
+        &self,
+        account_id: &str,
+        exclude_device_id: &str,
+        msg: NodeServerMessage,
+    ) -> u32 {
+        let senders: Vec<mpsc::Sender<NodeServerMessage>> = {
+            let Ok(guard) = self.by_device.read() else {
+                return 0;
+            };
+            guard
+                .iter()
+                .filter(|(id, entry)| entry.account_id == account_id && *id != exclude_device_id)
+                .map(|(_, entry)| entry.tx.clone())
+                .collect()
+        };
+        let mut relayed = 0u32;
+        for tx in senders {
+            if tx.try_send(msg.clone()).is_ok() {
+                relayed = relayed.saturating_add(1);
+            }
+        }
+        relayed
+    }
+
     /// Pushes `CancelShard` to every affected live node.
     pub fn send_cancellations(&self, targets: &[db::ActiveCancelTarget]) {
         for t in targets {

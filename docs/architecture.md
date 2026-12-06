@@ -229,7 +229,7 @@ stateDiagram-v2
 - `orbyn-compute login` / `pair --code <XXXX-XXXX> --hub <URL>` / `devices [approve <id> | remove <id>]` / `logout [--forget]`
 - `orbyn-compute node init --role node|both --mode dedicated|shared|idle-only --cpu <N|%> --ram <size> --storage <size> --min-free-disk <size> --sandbox container|process`
 - `orbyn-compute node limits show | set ...` (`--ceiling` required locally to raise hard caps)
-- `orbyn-compute share on|off`, `node start|pause|drain|rename <name>`, `service install|uninstall|status|logs`, `cache status|prune`
+- `orbyn-compute share on|off`, `node start|pause|drain|rename <name>|quiet-hours|wol|wake <id>`, `service install|uninstall|status|logs`, `cache status|prune`
 - `orbyn-compute nodes`, `run [--os ...] [--gpu ...] [--node ...] [--sync .] [--priority ...] -- <cmd...>`, `fanout ...`, `dag ...`, `jobs`, `status <id>`, `logs <id> [-f]`, `artifacts <id> -o <dir>`, `cancel <id>`, `queue status|pause|resume|priority <id> <priority>`
 - `orbyn-compute mcp [--stdio | --http 127.0.0.1:<port>]`, `mcp print-config`
 - `orbyn-compute hub migrate|serve`
@@ -344,7 +344,7 @@ stateDiagram-v2
 
 ### `orbyn-compute` compatibility
 
-- All Hub HTTP/WS routes are versioned under `/v1/...` (including authenticated `POST /v1/pairing/codes` and IP-rate-limited `POST /v1/pairing/redeem` backed by BLAKE3-hashed single-use rows in `migrations/0006_pairing_codes.sql`).
+- All Hub HTTP/WS routes are versioned under `/v1/...` (including authenticated `POST /v1/pairing/codes`, IP-rate-limited `POST /v1/pairing/redeem` backed by BLAKE3-hashed single-use rows in `migrations/0006_pairing_codes.sql`, and `POST /v1/nodes/{id}/wake` Wake-on-LAN relay).
 - Wire structs use `#[serde(default)]` for additive fields and ignore unknown fields on read so older nodes and newer Hubs coexist cleanly during rolling updates.
 - `node-policy.toml` carries `schema_version = 1` with explicit forward-migration errors if an older binary encounters a newer policy schema.
 - Postgres schema uses sequential forward-only SQLx migrations (`migrations/0001_...` through `0006_pairing_codes.sql`).

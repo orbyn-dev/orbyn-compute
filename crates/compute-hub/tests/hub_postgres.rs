@@ -19,7 +19,7 @@ use compute_contracts::{
     NodeStatus, PolitenessMode, QueueStatusResponse, RedeemPairingCodeRequest,
     RedeemPairingCodeResponse, RemoteBudgetUpdateRequest, RemoteNodeControlRequest, RetryPolicy,
     SandboxKind, ShardConstraints, ShardEdge, ShardSpec, ShardState, SubmitJobRequest,
-    SubmitJobResponse, UpdateJobPriorityRequest, WrappedKeyEnvelope,
+    SubmitJobResponse, UpdateJobPriorityRequest, WakeNodeResponse, WrappedKeyEnvelope,
 };
 use compute_crypto::{DeviceKeys, MAX_CHUNK_BYTES, sign_connect_proof};
 use compute_hub::{
@@ -2756,4 +2756,129 @@ async fn unit9_pairing_codes_single_use_hash_expiry_and_rate_limit() {
         }
     }
     assert!(hit_rate_limit, "expected 429 rate limit on pairing redeem");
+}
+
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn unit10_wake_on_lan_relay_and_account_isolation() {
+    let _guard = db_guard().lock().await;
+    let (url, pool) = setup_clean_db().await;
+    let hub = start_hub_with_config(test_config(url, temp_cas_dir("unit10-wol")), pool).await;
+    let client = reqwest::Client::new();
+
+    let _acct1_caller = register_device(&hub.verifier, "tok-a1-caller", "acct-1", "laptop-1");
+    let a1_peer_keys = register_device(&hub.verifier, "tok-a1-peer", "acct-1", "peer-online");
+    let a1_target_keys = register_device(&hub.verifier, "tok-a1-target", "acct-1", "target-node");
+
+    let _acct2_caller = register_device(&hub.verifier, "tok-a2-caller", "acct-2", "acct2-laptop");
+    let a2_peer_keys = register_device(&hub.verifier, "tok-a2-peer", "acct-2", "acct2-peer");
+
+    // Connect peer-online (acct-1, no WoL MAC), target-node (acct-1, with WoL MAC), and acct2-peer (acct-2).
+    let (mut ws_a1_peer, _, _) = connect_and_auth_node(
+        &hub,
+        "tok-a1-peer",
+        "acct-1",
+        "peer-online",
+        &a1_peer_keys,
+        DeviceRole::Both,
+        ready_budget(true),
+        vec![],
+    )
+    .await;
+
+    let mut target_caps = ready_caps();
+    target_caps.wol_mac_address = Some("aa-bb-cc-dd-ee-11".into());
+    let (mut ws_a1_target, _, _) = connect_and_auth_node(
+        &hub,
+        "tok-a1-target",
+        "acct-1",
+        "target-node",
+        &a1_target_keys,
+        DeviceRole::Node,
+        ready_budget(true),
+        vec![],
+    )
+    .await;
+    send_ws_msg(
+        &mut ws_a1_target,
+        &NodeClientMessage::Heartbeat {
+            capabilities: target_caps,
+            active_budget: ready_budget(true),
+            active_leases: vec![],
+            device_name: Some("target-node".into()),
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    // Disconnect target-node so it goes offline while keeping its persisted wol_mac_address.
+    let _ = ws_a1_target.close(None).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let (mut ws_a2_peer, _, _) = connect_and_auth_node(
+        &hub,
+        "tok-a2-peer",
+        "acct-2",
+        "acct2-peer",
+        &a2_peer_keys,
+        DeviceRole::Node,
+        ready_budget(true),
+        vec![],
+    )
+    .await;
+
+    // 1. Cross-account wake request must return 404 Not Found.
+    let cross_acct = client
+        .post(format!("{}/v1/nodes/target-node/wake", hub.base_url))
+        .bearer_auth("tok-a2-caller")
+        .send()
+        .await
+        .expect("cross account wake");
+    assert_eq!(cross_acct.status(), StatusCode::NOT_FOUND);
+
+    // 2. Waking a node without wol_mac_address must return 400 Bad Request.
+    let missing_mac = client
+        .post(format!("{}/v1/nodes/peer-online/wake", hub.base_url))
+        .bearer_auth("tok-a1-caller")
+        .send()
+        .await
+        .expect("missing mac wake");
+    assert_eq!(missing_mac.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Valid wake relays WakeLanPeer to online acct-1 peer(s) ONLY, normalized to uppercase colons.
+    let wake_resp = client
+        .post(format!("{}/v1/nodes/target-node/wake", hub.base_url))
+        .bearer_auth("tok-a1-caller")
+        .send()
+        .await
+        .expect("valid wake");
+    assert_eq!(wake_resp.status(), StatusCode::OK);
+    let body: WakeNodeResponse = wake_resp.json().await.expect("wake json");
+    assert_eq!(body.target_device_id, "target-node");
+    assert_eq!(body.mac_address, "AA:BB:CC:DD:EE:11");
+    assert_eq!(body.relayed_via_nodes, 1);
+
+    let relayed = tokio::time::timeout(Duration::from_secs(2), next_ws_msg(&mut ws_a1_peer))
+        .await
+        .expect("peer receives wake message");
+    match relayed {
+        NodeServerMessage::WakeLanPeer {
+            target_device_id,
+            mac_address,
+        } => {
+            assert_eq!(target_device_id, "target-node");
+            assert_eq!(mac_address, "AA:BB:CC:DD:EE:11");
+        }
+        other => panic!("expected WakeLanPeer, got {other:?}"),
+    }
+
+    // Account 2 peer must NOT receive acct-1's WakeLanPeer relay.
+    let a2_extra =
+        tokio::time::timeout(Duration::from_millis(200), next_ws_msg(&mut ws_a2_peer)).await;
+    assert!(
+        a2_extra.is_err(),
+        "acct-2 peer must not receive acct-1 wake"
+    );
+
+    let _ = ws_a1_peer.close(None).await;
+    let _ = ws_a2_peer.close(None).await;
 }

@@ -69,6 +69,7 @@ export function makeDaemonStatus(overrides: Partial<DaemonStatusView> = {}): Dae
       cpu_usage_percent: 24,
       memory_used_bytes: 16 * GIB,
       active_lease_count: 0,
+      in_quiet_hours: false,
     },
     cache: {
       data_dir: "/tmp/orbyn-compute",
@@ -88,6 +89,12 @@ export function makeDaemonStatus(overrides: Partial<DaemonStatusView> = {}): Dae
       hub_url: "https://compute.orbyn.dev",
     },
     active_leases: [],
+    quiet_hours: {
+      enabled: false,
+      start_hour: 22,
+      end_hour: 7,
+    },
+    telemetry_history: [],
   };
 
   return {
@@ -112,6 +119,8 @@ export function makeMockBridge(
     sharing_enabled: status.sharing_enabled,
     data_dir: status.cache.data_dir,
     node_name: status.node_name,
+    quiet_hours: status.quiet_hours,
+    wol_mac_address: status.capabilities.wol_mac_address,
   });
 
   return {
@@ -131,6 +140,19 @@ export function makeMockBridge(
       active_budget: budget,
     })),
     controlLocalNode: vi.fn(async () => policyFromStatus(initialStatus)),
+    setQuietHours: vi.fn(async (quietHours) => ({
+      ...policyFromStatus(initialStatus),
+      quiet_hours: quietHours,
+    })),
+    setWolMac: vi.fn(async (macAddress) => ({
+      ...policyFromStatus(initialStatus),
+      wol_mac_address: macAddress ? macAddress.toUpperCase().replace(/-/g, ":") : undefined,
+    })),
+    wakeNode: vi.fn(async (deviceId: string) => ({
+      target_device_id: deviceId,
+      mac_address: "AA:BB:CC:DD:EE:11",
+      relayed_via_nodes: 2,
+    })),
     pruneCache: vi.fn(async () => ({
       reclaimed_bytes: 512 * 1024 * 1024,
       cache: { ...initialStatus.cache, used_bytes: GIB },

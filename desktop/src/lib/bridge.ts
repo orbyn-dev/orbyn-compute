@@ -17,10 +17,13 @@ import type {
   NodePolicyFile,
   PruneCacheResult,
   QueueStatusResponse,
+  QuietHoursPolicy,
   RegisteredNode,
   RunJobRequest,
   ServiceStatusView,
   SignInAccountRequest,
+  TelemetrySample,
+  WakeNodeResponse,
 } from "./types";
 
 export const POLICY_UPDATED_EVENT = "orbyn://policy-updated";
@@ -33,6 +36,9 @@ export interface ComputeBridge {
   setNodeName: (name: string) => Promise<NodePolicyFile>;
   updateBudget: (budget: NodeBudget) => Promise<NodePolicyFile>;
   controlLocalNode: (action: NodeControlAction) => Promise<NodePolicyFile>;
+  setQuietHours: (quietHours: QuietHoursPolicy) => Promise<NodePolicyFile>;
+  setWolMac: (macAddress: string | null) => Promise<NodePolicyFile>;
+  wakeNode: (deviceId: string) => Promise<WakeNodeResponse>;
   pruneCache: (targetFreeBytes?: number) => Promise<PruneCacheResult>;
   logout: (forgetKeys: boolean) => Promise<string | null>;
   signInAccount: (request: SignInAccountRequest) => Promise<AuthSummary>;
@@ -76,6 +82,19 @@ export function isDemoPreview(
 }
 
 const PREVIEW_GIB = 1024 ** 3;
+
+function buildDemoTelemetryHistory(): TelemetrySample[] {
+  const now = Date.now();
+  const cpuPattern = [18, 22, 26, 31, 29, 34, 42, 38, 30, 27, 24, 29, 35, 44, 41, 36, 32, 28, 25, 22];
+  const memPattern = [59, 60, 61, 61, 62, 63, 65, 66, 65, 64, 63, 63, 64, 66, 67, 67, 66, 66, 67, 67];
+  const gpuPattern = [8, 12, 16, 22, 19, 25, 34, 29, 21, 16, 12, 18, 26, 32, 28, 23, 19, 16, 15, 14];
+  return cpuPattern.map((cpu, idx) => ({
+    timestamp_unix_ms: now - (cpuPattern.length - 1 - idx) * 5000,
+    cpu_usage_percent: cpu,
+    memory_usage_percent: memPattern[idx] ?? 64,
+    gpu_usage_percent: gpuPattern[idx],
+  }));
+}
 
 function buildDemoDaemonStatus(): DaemonStatusView {
   return {
@@ -136,6 +155,7 @@ function buildDemoDaemonStatus(): DaemonStatusView {
       memory_used_bytes: 16 * PREVIEW_GIB,
       gpu_usage_percent: 14,
       active_lease_count: 1,
+      in_quiet_hours: false,
     },
     cache: {
       data_dir: "~/.local/share/orbyn-compute",
@@ -155,6 +175,12 @@ function buildDemoDaemonStatus(): DaemonStatusView {
       hub_url: "http://127.0.0.1:19090",
     },
     active_leases: [{ job_id: "job_demo_01", shard_id: "crate-core", lease_id: 4 }],
+    quiet_hours: {
+      enabled: false,
+      start_hour: 22,
+      end_hour: 7,
+    },
+    telemetry_history: buildDemoTelemetryHistory(),
   };
 }
 
@@ -191,6 +217,7 @@ function buildDemoFleetNodes(local: DaemonStatusView): RegisteredNode[] {
         gpu_usage_percent: 78,
         vram_used_bytes: 10 * PREVIEW_GIB,
         active_lease_count: 0,
+        in_quiet_hours: true,
       },
       budget: {
         sharing_enabled: false,
@@ -209,6 +236,48 @@ function buildDemoFleetNodes(local: DaemonStatusView): RegisteredNode[] {
         free_memory_bytes: 48 * PREVIEW_GIB,
         free_vram_bytes: 20 * PREVIEW_GIB,
         free_storage_bytes: 80 * PREVIEW_GIB,
+        max_concurrent_leases: 4,
+      },
+    },
+    {
+      device_id: "770e8400-e29b-41d4-a716-446655440002",
+      name: "gpu-render-box",
+      role: "node",
+      status: "offline",
+      capabilities: {
+        os: "linux",
+        arch: "x86_64",
+        runtimes: ["docker", "nvidia-container-runtime"],
+        cpu_cores: 32,
+        total_memory_bytes: 128 * PREVIEW_GIB,
+        gpu_devices: ["NVIDIA RTX 4090"],
+        total_vram_bytes: 24 * PREVIEW_GIB,
+        on_battery: false,
+        user_idle: true,
+        disk_pressure: false,
+        has_container_runtime: true,
+        warm_cas_digests: [],
+        active_lease_count: 0,
+        in_quiet_hours: false,
+        wol_mac_address: "AA:BB:CC:DD:EE:11",
+      },
+      budget: {
+        sharing_enabled: false,
+        politeness_mode: "dedicated",
+        max_cpu_cores: 24,
+        max_cpu_percent: 95,
+        max_memory_bytes: 96 * PREVIEW_GIB,
+        gpu_enabled: true,
+        max_vram_bytes: 22 * PREVIEW_GIB,
+        max_storage_bytes: 100 * PREVIEW_GIB,
+        max_job_scratch_bytes: 20 * PREVIEW_GIB,
+        sandbox: "container",
+        allow_bridge_network: false,
+        max_job_timeout_secs: 3600,
+        free_cpu_cores: 24,
+        free_memory_bytes: 96 * PREVIEW_GIB,
+        free_vram_bytes: 22 * PREVIEW_GIB,
+        free_storage_bytes: 100 * PREVIEW_GIB,
         max_concurrent_leases: 4,
       },
     },
@@ -386,6 +455,8 @@ export function previewBridge(): ComputeBridge {
     sharing_enabled: daemon.sharing_enabled,
     data_dir: daemon.cache.data_dir,
     node_name: daemon.node_name,
+    quiet_hours: daemon.quiet_hours,
+    wol_mac_address: daemon.capabilities.wol_mac_address,
   });
 
   const applyActionToStatus = (action: NodeControlAction) => {
@@ -425,6 +496,61 @@ export function previewBridge(): ComputeBridge {
         sharing_enabled: nextStatus === "ready",
       };
       return toPolicy();
+    },
+    setQuietHours: async (quietHours) => {
+      const hour = new Date().getHours();
+      const inQuiet =
+        quietHours.enabled &&
+        quietHours.start_hour !== quietHours.end_hour &&
+        (quietHours.start_hour < quietHours.end_hour
+          ? hour >= quietHours.start_hour && hour < quietHours.end_hour
+          : hour >= quietHours.start_hour || hour < quietHours.end_hour);
+      daemon = {
+        ...daemon,
+        quiet_hours: { ...quietHours },
+        capabilities: { ...daemon.capabilities, in_quiet_hours: inQuiet },
+      };
+      nodes = nodes.map((n, i) =>
+        i === 0 ? { ...n, capabilities: { ...n.capabilities, in_quiet_hours: inQuiet } } : n,
+      );
+      return toPolicy();
+    },
+    setWolMac: async (macAddress) => {
+      const trimmed = macAddress?.trim() ?? "";
+      let normalized: string | undefined;
+      if (trimmed) {
+        const cleaned = trimmed.replace(/-/g, ":").toUpperCase();
+        if (
+          !/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(cleaned) ||
+          cleaned === "FF:FF:FF:FF:FF:FF" ||
+          cleaned === "00:00:00:00:00:00"
+        ) {
+          throw new Error("Invalid MAC address (expected AA:BB:CC:DD:EE:FF).");
+        }
+        normalized = cleaned;
+      }
+      daemon = {
+        ...daemon,
+        capabilities: { ...daemon.capabilities, wol_mac_address: normalized },
+      };
+      nodes = nodes.map((n, i) =>
+        i === 0 ? { ...n, capabilities: { ...n.capabilities, wol_mac_address: normalized } } : n,
+      );
+      return toPolicy();
+    },
+    wakeNode: async (deviceId) => {
+      const target = nodes.find((n) => n.device_id === deviceId);
+      if (!target || !target.capabilities.wol_mac_address) {
+        throw new Error("Target node has no Wake-on-LAN MAC address configured.");
+      }
+      const peers = nodes.filter(
+        (n) => n.device_id !== deviceId && n.status !== "offline" && n.status !== "revoked",
+      ).length;
+      return {
+        target_device_id: deviceId,
+        mac_address: target.capabilities.wol_mac_address,
+        relayed_via_nodes: peers,
+      };
     },
     pruneCache: async () => {
       const reclaimed = daemon.cache.used_bytes;
@@ -758,6 +884,7 @@ export function previewDaemonStatus(): DaemonStatusView {
       memory_used_bytes: 6 * PREVIEW_GIB,
       gpu_usage_percent: 12,
       active_lease_count: 0,
+      in_quiet_hours: false,
     },
     cache: {
       data_dir: "~/.local/share/orbyn-compute",
@@ -772,6 +899,12 @@ export function previewDaemonStatus(): DaemonStatusView {
       logged_in: false,
     },
     active_leases: [],
+    quiet_hours: {
+      enabled: false,
+      start_hour: 22,
+      end_hour: 7,
+    },
+    telemetry_history: [],
   };
 }
 
@@ -819,6 +952,33 @@ export const bridge: ComputeBridge = {
     isDemoPreview()
       ? demoBridge().controlLocalNode(action)
       : invoke<NodePolicyFile>("control_local_node", { action }),
+  setQuietHours: async (quietHours) => {
+    if (isDemoPreview()) {
+      return demoBridge().setQuietHours(quietHours);
+    }
+    if (!isTauriRuntime()) {
+      throw new Error("Launch the desktop app to configure Quiet Hours.");
+    }
+    return invoke<NodePolicyFile>("set_quiet_hours", { quietHours });
+  },
+  setWolMac: async (macAddress) => {
+    if (isDemoPreview()) {
+      return demoBridge().setWolMac(macAddress);
+    }
+    if (!isTauriRuntime()) {
+      throw new Error("Launch the desktop app to configure Wake-on-LAN.");
+    }
+    return invoke<NodePolicyFile>("set_wol_mac", { macAddress });
+  },
+  wakeNode: async (deviceId) => {
+    if (isDemoPreview()) {
+      return demoBridge().wakeNode(deviceId);
+    }
+    if (!isTauriRuntime()) {
+      throw new Error("Launch the desktop app to wake remote nodes.");
+    }
+    return invoke<WakeNodeResponse>("wake_node", { deviceId });
+  },
   pruneCache: (targetFreeBytes) =>
     isDemoPreview()
       ? demoBridge().pruneCache(targetFreeBytes)

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../components/Icon";
+import { Toggle } from "../components/Toggle";
 import { bridge, isDemoPreview, isTauriRuntime, type ComputeBridge } from "../lib/bridge";
 import { CHOICES, type DarkTheme, type ThemeChoice } from "../lib/theme";
 import type {
@@ -32,6 +33,8 @@ export function SettingsView({
   onThemeChange,
   onDarkThemeChange,
   onRefreshDaemon,
+  notificationsEnabled = true,
+  onNotificationsChange,
   initialSection = "account",
   bridgeApi = bridge,
 }: {
@@ -41,6 +44,8 @@ export function SettingsView({
   onThemeChange: (choice: ThemeChoice) => void;
   onDarkThemeChange: (dark: DarkTheme) => void;
   onRefreshDaemon: () => Promise<void>;
+  notificationsEnabled?: boolean;
+  onNotificationsChange?: (enabled: boolean) => void;
   initialSection?: SettingsSection;
   bridgeApi?: ComputeBridge;
 }) {
@@ -642,6 +647,20 @@ export function SettingsView({
                     ))}
                   </div>
                 </div>
+
+                {onNotificationsChange && (
+                  <div className="kv settings-row">
+                    <span>Job &amp; Fleet Notifications</span>
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: "var(--sp-8)" }}>
+                      <span className="mono t3">{notificationsEnabled ? "On" : "Off"}</span>
+                      <Toggle
+                        label="Job & Fleet Notifications"
+                        on={notificationsEnabled}
+                        onChange={onNotificationsChange}
+                      />
+                    </div>
+                  </div>
+                )}
               </div>
 
               <span className="inline-note">

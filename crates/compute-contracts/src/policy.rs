@@ -238,6 +238,56 @@ pub struct NodeCapabilities {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub active_lease_count: Option<u32>,
+    #[serde(default)]
+    pub in_quiet_hours: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub wol_mac_address: Option<String>,
+}
+
+fn default_quiet_start() -> u8 {
+    22
+}
+
+fn default_quiet_end() -> u8 {
+    7
+}
+
+/// Local wall-clock quiet-hours schedule (`0..=23`) during which a node pauses compute sharing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct QuietHoursPolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_quiet_start")]
+    pub start_hour: u8,
+    #[serde(default = "default_quiet_end")]
+    pub end_hour: u8,
+}
+
+impl Default for QuietHoursPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            start_hour: default_quiet_start(),
+            end_hour: default_quiet_end(),
+        }
+    }
+}
+
+/// Single sampled live host telemetry point for Desktop sparklines.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct TelemetrySample {
+    #[ts(type = "number")]
+    pub timestamp_unix_ms: i64,
+    pub cpu_usage_percent: u8,
+    pub memory_usage_percent: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub gpu_usage_percent: Option<u8>,
 }
 
 /// Lifecycle state of a worker node connection on the hub.

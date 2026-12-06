@@ -181,6 +181,7 @@ describe("MachineView role guards, ceiling clamping, and local IPC", () => {
         active_budget: current.active_budget,
         sharing_enabled: current.sharing_enabled,
         data_dir: current.cache.data_dir,
+        quiet_hours: current.quiet_hours,
       };
     });
     vi.mocked(bridgeApi.getDaemonStatus).mockImplementation(async () => current);
@@ -290,6 +291,8 @@ describe("MachineView role guards, ceiling clamping, and local IPC", () => {
         sharing_enabled: current.sharing_enabled,
         data_dir: current.cache.data_dir,
         node_name: name,
+        quiet_hours: current.quiet_hours,
+        wol_mac_address: current.capabilities.wol_mac_address,
       };
     });
     vi.mocked(bridgeApi.getDaemonStatus).mockImplementation(async () => current);

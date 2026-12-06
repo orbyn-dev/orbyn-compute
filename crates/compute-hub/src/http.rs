@@ -18,8 +18,9 @@ use compute_contracts::{
     NodeControlAction, NodeListResponse, NodeServerMessage, NodeStatus, QueueStatusResponse,
     RedeemPairingCodeRequest, RedeemPairingCodeResponse, RegisterScopedWorkerRequest,
     RemoteBudgetUpdateRequest, RemoteNodeControlRequest, ScopedWorkerView, SubmitJobRequest,
-    UpdateJobPriorityRequest,
+    UpdateJobPriorityRequest, WakeNodeResponse,
 };
+use compute_core::policy::normalize_mac_address;
 use compute_crypto::{MAX_CHUNK_BYTES, verify_scoped_worker_cert};
 use serde::Deserialize;
 use tower_http::cors::CorsLayer;
@@ -111,6 +112,7 @@ pub fn router(state: HubState) -> Router {
         .route("/v1/nodes", get(list_nodes))
         .route("/v1/nodes/{id}/control", post(control_node))
         .route("/v1/nodes/{id}/budget", put(update_node_budget))
+        .route("/v1/nodes/{id}/wake", post(wake_node))
         .route("/v1/pairing/codes", post(create_pairing_code))
         .route("/v1/pairing/redeem", post(redeem_pairing_code))
         .route(
@@ -422,6 +424,42 @@ async fn update_node_budget(
         return Err(HubError::NodeOffline);
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn wake_node(
+    State(state): State<HubState>,
+    AuthUser(session): AuthUser,
+    Path(device_id): Path<String>,
+) -> Result<Json<WakeNodeResponse>, HubError> {
+    let node = db::get_account_node(&state.pool, &session.account_id, &device_id)
+        .await?
+        .ok_or(HubError::NotFound)?;
+    let raw_mac = node
+        .capabilities
+        .wol_mac_address
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            HubError::BadRequest(
+                "Target node does not have a Wake-on-LAN MAC address configured.".into(),
+            )
+        })?;
+    let mac_address =
+        normalize_mac_address(raw_mac).map_err(|err| HubError::BadRequest(err.to_string()))?;
+    let relayed_via_nodes = state.live_nodes.relay_to_account_peers(
+        &session.account_id,
+        &device_id,
+        NodeServerMessage::WakeLanPeer {
+            target_device_id: device_id.clone(),
+            mac_address: mac_address.clone(),
+        },
+    );
+    Ok(Json(WakeNodeResponse {
+        target_device_id: device_id,
+        mac_address,
+        relayed_via_nodes,
+    }))
 }
 
 async fn register_scoped_worker(

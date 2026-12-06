@@ -7,8 +7,10 @@ import type { NodeBudget } from "./NodeBudget";
 import type { NodeCapabilities } from "./NodeCapabilities";
 import type { NodeCeiling } from "./NodeCeiling";
 import type { NodeStatus } from "./NodeStatus";
+import type { QuietHoursPolicy } from "./QuietHoursPolicy";
+import type { TelemetrySample } from "./TelemetrySample";
 
 /**
  * Snapshot of local node daemon state returned over IPC.
  */
-export type DaemonStatusView = { running: boolean, node_name?: string, role: DeviceRole, status: NodeStatus, sharing_enabled: boolean, ceiling: NodeCeiling, active_budget: NodeBudget, capabilities: NodeCapabilities, cache: CacheStatusView, auth: AuthStatusView, active_leases: Array<ActiveLeaseRef>, };
+export type DaemonStatusView = { running: boolean, node_name?: string, role: DeviceRole, status: NodeStatus, sharing_enabled: boolean, ceiling: NodeCeiling, active_budget: NodeBudget, capabilities: NodeCapabilities, cache: CacheStatusView, auth: AuthStatusView, active_leases: Array<ActiveLeaseRef>, quiet_hours: QuietHoursPolicy, telemetry_history: Array<TelemetrySample>, };

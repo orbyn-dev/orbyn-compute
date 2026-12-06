@@ -1,24 +1,28 @@
 //! Safe cross-OS hardware probing, standard paths, and permission helpers (`unsafe_code = "forbid"`).
 
+use std::collections::VecDeque;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 #[cfg(not(target_os = "macos"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use compute_contracts::{NodeBudget, NodeCapabilities};
+use compute_contracts::{NodeBudget, NodeCapabilities, TelemetrySample};
 use sysinfo::{Disks, System};
 
 use crate::error::NodeError;
 
 const SUBPROCESS_TIMEOUT: Duration = Duration::from_millis(1500);
 const TELEMETRY_CACHE_TTL: Duration = Duration::from_millis(900);
+const TELEMETRY_HISTORY_INTERVAL: Duration = Duration::from_secs(5);
+const TELEMETRY_HISTORY_MAX_POINTS: usize = 90;
 const MAX_SUBPROCESS_STDOUT_BYTES: usize = 512 * 1024;
 const MIB: u64 = 1024 * 1024;
 
 static SYSTEM_PROBE: OnceLock<Mutex<CachedTelemetryProbe>> = OnceLock::new();
+static TELEMETRY_HISTORY: OnceLock<Mutex<TelemetryHistoryBuffer>> = OnceLock::new();
 
 #[cfg(target_os = "macos")]
 static MACOS_GPU_CACHE: OnceLock<Vec<String>> = OnceLock::new();
@@ -46,6 +50,72 @@ struct OsTelemetrySnapshot {
 struct CachedTelemetryProbe {
     sys: System,
     last_sampled: Option<(Instant, OsTelemetrySnapshot)>,
+}
+
+#[derive(Default)]
+struct TelemetryHistoryBuffer {
+    samples: VecDeque<TelemetrySample>,
+    last_recorded: Option<Instant>,
+}
+
+fn telemetry_history_buffer() -> &'static Mutex<TelemetryHistoryBuffer> {
+    TELEMETRY_HISTORY.get_or_init(|| Mutex::new(TelemetryHistoryBuffer::default()))
+}
+
+fn compute_memory_usage_percent(total_bytes: u64, used_bytes: Option<u64>) -> u8 {
+    let Some(used) = used_bytes else {
+        return 0;
+    };
+    if total_bytes == 0 {
+        return 0;
+    }
+    let pct = (u128::from(used) * 100) / u128::from(total_bytes);
+    pct.min(100) as u8
+}
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+fn push_history_sample(buf: &mut TelemetryHistoryBuffer, sample: TelemetrySample, now: Instant) {
+    let should_record = match buf.last_recorded {
+        None => true,
+        Some(prev) => now.saturating_duration_since(prev) >= TELEMETRY_HISTORY_INTERVAL,
+    };
+    if !should_record {
+        return;
+    }
+    if buf.samples.len() >= TELEMETRY_HISTORY_MAX_POINTS {
+        buf.samples.pop_front();
+    }
+    buf.samples.push_back(sample);
+    buf.last_recorded = Some(now);
+}
+
+fn maybe_record_telemetry_sample(snapshot: &OsTelemetrySnapshot) {
+    let sample = TelemetrySample {
+        timestamp_unix_ms: now_unix_ms(),
+        cpu_usage_percent: snapshot.cpu_usage_percent.unwrap_or(0),
+        memory_usage_percent: compute_memory_usage_percent(
+            snapshot.total_memory_bytes,
+            snapshot.memory_used_bytes,
+        ),
+        gpu_usage_percent: snapshot.gpu.gpu_usage_percent,
+    };
+    let mut guard = telemetry_history_buffer()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    push_history_sample(&mut guard, sample, Instant::now());
+}
+
+/// Returns the bounded ring-buffer snapshot (up to 90 recent telemetry samples).
+pub fn telemetry_history_snapshot() -> Vec<TelemetrySample> {
+    let guard = telemetry_history_buffer()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.samples.iter().copied().collect()
 }
 
 fn cached_system() -> &'static Mutex<CachedTelemetryProbe> {
@@ -365,6 +435,7 @@ pub fn probe_capabilities(
             fresh
         }
     };
+    maybe_record_telemetry_sample(&snapshot);
 
     let mut runtimes = Vec::new();
     if docker_available {
@@ -391,6 +462,8 @@ pub fn probe_capabilities(
         gpu_usage_percent: snapshot.gpu.gpu_usage_percent,
         vram_used_bytes: snapshot.gpu.vram_used_bytes,
         active_lease_count: None,
+        in_quiet_hours: false,
+        wol_mac_address: None,
     }
 }
 
@@ -479,5 +552,37 @@ mod tests {
         .expect("spawn ok")
         .expect("output present");
         assert_eq!(out.len(), 96 * 1024);
+    }
+
+    #[test]
+    fn telemetry_history_ring_buffer_caps_at_90_points_and_throttles_5s() {
+        let mut buf = TelemetryHistoryBuffer::default();
+        let base = Instant::now();
+        for i in 0..100u64 {
+            let sample = TelemetrySample {
+                timestamp_unix_ms: i64::try_from(i).unwrap_or(0),
+                cpu_usage_percent: u8::try_from(i % 100).unwrap_or(0),
+                memory_usage_percent: compute_memory_usage_percent(100, Some(50)),
+                gpu_usage_percent: Some(25),
+            };
+            push_history_sample(&mut buf, sample, base + Duration::from_secs(i * 6));
+        }
+        assert_eq!(buf.samples.len(), TELEMETRY_HISTORY_MAX_POINTS);
+        assert_eq!(buf.samples.front().expect("front").timestamp_unix_ms, 10);
+        assert_eq!(buf.samples.back().expect("back").timestamp_unix_ms, 99);
+
+        push_history_sample(
+            &mut buf,
+            TelemetrySample::default(),
+            base + Duration::from_secs(99 * 6 + 2),
+        );
+        assert_eq!(buf.samples.len(), TELEMETRY_HISTORY_MAX_POINTS);
+        assert_eq!(
+            buf.samples
+                .back()
+                .expect("back unchanged")
+                .timestamp_unix_ms,
+            99
+        );
     }
 }

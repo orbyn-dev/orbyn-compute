@@ -860,7 +860,7 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
       expect(status.auth.hub_url).toBe("http://127.0.0.1:19090");
 
       const fleet = await bridge.listFleetNodes();
-      expect(fleet.nodes).toHaveLength(2);
+      expect(fleet.nodes).toHaveLength(3);
       expect(fleet.nodes[0]).toMatchObject({
         name: "mac-local",
         status: "ready",
@@ -870,6 +870,14 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
         name: "workstation-gpu",
         status: "paused",
         capabilities: expect.objectContaining({ gpu_devices: ["NVIDIA RTX 4090"] }),
+      });
+      expect(fleet.nodes[2]).toMatchObject({
+        name: "gpu-render-box",
+        status: "offline",
+        capabilities: expect.objectContaining({
+          gpu_devices: ["NVIDIA RTX 4090"],
+          wol_mac_address: "AA:BB:CC:DD:EE:11",
+        }),
       });
     } finally {
       window.history.replaceState(null, "", prevHref || "/");
@@ -1506,5 +1514,170 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     render(<MachineView daemon={online} onDaemonChange={vi.fn()} bridgeApi={bridgeErr} />);
     expect(await screen.findByText(/Service status unavailable \(service probe failed\)/i)).toBeInTheDocument();
     expect(screen.getByRole("switch", { name: "Start daemon on login" })).toBeDisabled();
+  });
+
+  it("renders telemetry Sparklines, configures Quiet Hours & WoL MAC, and triggers Fleet Wake & Quiet pills", async () => {
+    const withHistory = makeDaemonStatus({
+      telemetry_history: [
+        { timestamp_unix_ms: 1000, cpu_usage_percent: 20, memory_usage_percent: 45, gpu_usage_percent: 10 },
+        { timestamp_unix_ms: 6000, cpu_usage_percent: 42, memory_usage_percent: 50, gpu_usage_percent: 30 },
+        { timestamp_unix_ms: 11000, cpu_usage_percent: 35, memory_usage_percent: 52, gpu_usage_percent: 25 },
+      ],
+      capabilities: {
+        ...makeDaemonStatus().capabilities,
+        gpu_devices: ["Apple M6"],
+        in_quiet_hours: true,
+        wol_mac_address: "AA:BB:CC:DD:EE:11",
+      },
+      quiet_hours: {
+        enabled: true,
+        start_hour: 22,
+        end_hour: 7,
+      },
+    });
+    const bridgeApi = makeMockBridge(withHistory);
+
+    const { unmount } = render(
+      <MachineView daemon={withHistory} onDaemonChange={vi.fn()} bridgeApi={bridgeApi} />,
+    );
+
+    const cpuTrend = screen.getByRole("img", { name: "CPU usage trend" });
+    expect(cpuTrend.tagName.toLowerCase()).toBe("svg");
+    expect(screen.getByRole("img", { name: "Memory usage trend" }).tagName.toLowerCase()).toBe("svg");
+    expect(screen.getByRole("img", { name: "GPU usage trend" }).tagName.toLowerCase()).toBe("svg");
+    expect(screen.getByText("Quiet")).toBeInTheDocument();
+
+    const startSelect = screen.getByLabelText("Quiet hours start");
+    const endSelect = screen.getByLabelText("Quiet hours end");
+    const macInput = screen.getByLabelText("Wake-on-LAN MAC");
+    await userEvent.selectOptions(startSelect, "23");
+    await userEvent.selectOptions(endSelect, "6");
+    await userEvent.clear(macInput);
+    await userEvent.type(macInput, "aa-bb-cc-dd-ee-22");
+    await userEvent.click(screen.getByRole("button", { name: /Save Schedule & WoL/i }));
+
+    expect(bridgeApi.setQuietHours).toHaveBeenCalledWith({
+      enabled: true,
+      start_hour: 23,
+      end_hour: 6,
+    });
+    expect(bridgeApi.setWolMac).toHaveBeenCalledWith("aa-bb-cc-dd-ee-22");
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      /Quiet hours and Wake-on-LAN settings saved/i,
+    );
+    unmount();
+
+    // FleetView renders Quiet pill + Wake button on offline node with wol_mac_address.
+    const fleetBridge = makeMockBridge(withHistory);
+    vi.mocked(fleetBridge.listFleetNodes).mockResolvedValue({
+      nodes: [
+        {
+          device_id: "node_quiet",
+          name: "quiet-mac",
+          role: "node",
+          status: "paused",
+          capabilities: {
+            ...withHistory.capabilities,
+            in_quiet_hours: true,
+          },
+          budget: withHistory.active_budget,
+        },
+        {
+          device_id: "node_sleep",
+          name: "gpu-render-box",
+          role: "node",
+          status: "offline",
+          capabilities: {
+            ...withHistory.capabilities,
+            in_quiet_hours: false,
+            wol_mac_address: "AA:BB:CC:DD:EE:11",
+          },
+          budget: withHistory.active_budget,
+        },
+      ],
+    });
+
+    render(<FleetView daemon={withHistory} bridgeApi={fleetBridge} />);
+    expect(await screen.findByText("Quiet")).toBeInTheDocument();
+    const wakeBtn = screen.getByRole("button", { name: "Wake gpu-render-box" });
+    expect(wakeBtn).toHaveClass("btn");
+    await userEvent.click(wakeBtn);
+    expect(fleetBridge.wakeNode).toHaveBeenCalledWith("node_sleep");
+    expect(await screen.findByRole("status")).toHaveTextContent(/Wake packet relayed via 2 peers/i);
+  });
+
+  it("emits toast notifications on job completion and node offline transitions and persists Appearance toggle", async () => {
+    vi.useFakeTimers();
+    try {
+      const online = makeDaemonStatus();
+      const bridgeApi = makeMockBridge(online);
+      let pollCount = 0;
+      vi.mocked(bridgeApi.listTrackedJobs).mockImplementation(async () => {
+        pollCount += 1;
+        return [
+          {
+            job_id: "job_notify_1",
+            submitter_device_id: "dev_local_01",
+            state: pollCount === 1 ? "running" : "completed",
+            kind: "single",
+            priority: "interactive",
+            retry_policy: "idempotent",
+            failure_policy: "fail_fast",
+            sealed_manifest: "",
+            wrapped_keys: [],
+            shards: [],
+            created_at: "2026-12-06T00:00:00Z",
+          },
+        ];
+      });
+      let nodePoll = 0;
+      vi.mocked(bridgeApi.listFleetNodes).mockImplementation(async () => {
+        nodePoll += 1;
+        return {
+          nodes: [
+            {
+              device_id: "node_watch_1",
+              name: "render-rig",
+              role: "node",
+              status: nodePoll === 1 ? "ready" : "offline",
+              capabilities: online.capabilities,
+              budget: online.active_budget,
+            },
+          ],
+        };
+      });
+
+      const app = render(<App bridgeApi={bridgeApi} />);
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      // First 5s poll seeds baseline; second 5s poll detects transitions and shows toasts.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000);
+      });
+
+      const toastRegion = screen.getByLabelText("Notifications");
+      expect(within(toastRegion).getByText("Job completed")).toBeInTheDocument();
+      expect(within(toastRegion).getByText("Node went offline")).toBeInTheDocument();
+
+      // Dismiss notification toast cleanly.
+      fireEvent.click(within(toastRegion).getByRole("button", { name: "Dismiss Job completed" }));
+      expect(within(toastRegion).queryByText("Job completed")).not.toBeInTheDocument();
+
+      // Toggle Notifications off in Settings -> Appearance.
+      fireEvent.click(screen.getByRole("button", { name: /^Settings$/i }));
+      fireEvent.click(screen.getByRole("button", { name: "Appearance" }));
+      const notifSwitch = screen.getByRole("switch", { name: "Job & Fleet Notifications" });
+      expect(notifSwitch).toHaveAttribute("aria-checked", "true");
+      fireEvent.click(notifSwitch);
+      expect(notifSwitch).toHaveAttribute("aria-checked", "false");
+      app.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

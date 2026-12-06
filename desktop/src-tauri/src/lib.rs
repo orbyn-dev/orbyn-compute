@@ -9,7 +9,7 @@ use compute_contracts::{
     AuthStatusView, CacheStatusView, CreatePairingCodeRequest, CreatePairingCodeResponse,
     DaemonStatusView, DeviceRole, JobPriority, JobStatusResponse, LocalIpcRequest,
     LocalIpcResponse, NodeBudget, NodeControlAction, NodeListResponse, NodePolicyFile, NodeStatus,
-    QueueStatusResponse,
+    QueueStatusResponse, QuietHoursPolicy, WakeNodeResponse,
 };
 use compute_crypto::JobKey;
 use compute_node::cache::CasStore;
@@ -29,9 +29,12 @@ use compute_node::mcp_setup::{
 };
 use compute_node::platform::{
     clamp_budget_to_host, default_config_dir, default_data_dir, default_ipc_endpoint,
-    probe_capabilities,
+    probe_capabilities, telemetry_history_snapshot,
 };
-use compute_node::policy::{default_policy, effective_node_name, load_policy, validate_node_name};
+use compute_node::policy::{
+    PolicyManager, default_policy, effective_node_name, load_policy, normalize_mac_address,
+    quiet_hours_active_now, validate_node_name, validate_quiet_hours,
+};
 use compute_node::service::{
     ServiceStatusView, install_service, resolve_daemon_executable, service_status_report,
     uninstall_service,
@@ -272,6 +275,9 @@ fn build_offline_status(config_dir: &Path, fallback_data_dir: &Path) -> DaemonSt
         .unwrap_or_else(|| empty_cache_status(&policy));
     let mut capabilities = probe_capabilities(false, Vec::new(), cache.disk_pressure);
     capabilities.active_lease_count = Some(0);
+    capabilities.in_quiet_hours = quiet_hours_active_now(&policy.quiet_hours);
+    capabilities.wol_mac_address = policy.wol_mac_address.clone();
+    let telemetry_history = telemetry_history_snapshot();
     let active_budget = clamp_budget_to_host(&policy.active_budget, &capabilities);
     policy.sharing_enabled = false;
     let identity = load_identity_optional(config_dir).ok().flatten();
@@ -293,6 +299,8 @@ fn build_offline_status(config_dir: &Path, fallback_data_dir: &Path) -> DaemonSt
         cache,
         auth,
         active_leases: Vec::new(),
+        quiet_hours: policy.quiet_hours,
+        telemetry_history,
     }
 }
 
@@ -562,6 +570,116 @@ async fn control_local_node(
     let policy = res?;
     let _ = app.emit(POLICY_EVENT, &policy);
     Ok(policy)
+}
+
+async fn apply_quiet_hours_with_dirs(
+    endpoint: &str,
+    config_dir: PathBuf,
+    fallback_data_dir: PathBuf,
+    quiet_hours: QuietHoursPolicy,
+) -> Result<NodePolicyFile, String> {
+    validate_quiet_hours(&quiet_hours).map_err(|e| e.to_string())?;
+    match send_ipc_request(endpoint, &LocalIpcRequest::SetQuietHours(quiet_hours)).await {
+        Ok(LocalIpcResponse::PolicyUpdated { policy }) => Ok(policy),
+        Ok(LocalIpcResponse::Error { error }) => Err(error.message),
+        Ok(other) => Err(format!("unexpected IPC response: {other:?}")),
+        Err(_) => {
+            let policy_file = policy_path(&config_dir);
+            let mgr = tokio::task::spawn_blocking(move || {
+                PolicyManager::load_or_init(policy_file, &fallback_data_dir.to_string_lossy())
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+            mgr.set_quiet_hours(quiet_hours)
+                .await
+                .map_err(|e| e.to_string())
+        }
+    }
+}
+
+async fn apply_wol_mac_with_dirs(
+    endpoint: &str,
+    config_dir: PathBuf,
+    fallback_data_dir: PathBuf,
+    mac_address: Option<String>,
+) -> Result<NodePolicyFile, String> {
+    let normalized = match mac_address
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(normalize_mac_address(raw).map_err(|e| e.to_string())?),
+        None => None,
+    };
+    match send_ipc_request(
+        endpoint,
+        &LocalIpcRequest::SetWolMac {
+            mac_address: normalized.clone(),
+        },
+    )
+    .await
+    {
+        Ok(LocalIpcResponse::PolicyUpdated { policy }) => Ok(policy),
+        Ok(LocalIpcResponse::Error { error }) => Err(error.message),
+        Ok(other) => Err(format!("unexpected IPC response: {other:?}")),
+        Err(_) => {
+            let policy_file = policy_path(&config_dir);
+            let mgr = tokio::task::spawn_blocking(move || {
+                PolicyManager::load_or_init(policy_file, &fallback_data_dir.to_string_lossy())
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+            mgr.set_wol_mac(normalized.as_deref())
+                .await
+                .map_err(|e| e.to_string())
+        }
+    }
+}
+
+#[tauri::command]
+async fn set_quiet_hours(
+    app: AppHandle,
+    quiet_hours: QuietHoursPolicy,
+) -> Result<NodePolicyFile, String> {
+    let policy = apply_quiet_hours_with_dirs(
+        &default_ipc_endpoint(),
+        default_config_dir(),
+        default_data_dir(),
+        quiet_hours,
+    )
+    .await?;
+    refresh_tray_status(&app).await;
+    let _ = app.emit(POLICY_EVENT, &policy);
+    Ok(policy)
+}
+
+#[tauri::command]
+async fn set_wol_mac(
+    app: AppHandle,
+    mac_address: Option<String>,
+) -> Result<NodePolicyFile, String> {
+    let policy = apply_wol_mac_with_dirs(
+        &default_ipc_endpoint(),
+        default_config_dir(),
+        default_data_dir(),
+        mac_address,
+    )
+    .await?;
+    refresh_tray_status(&app).await;
+    let _ = app.emit(POLICY_EVENT, &policy);
+    Ok(policy)
+}
+
+#[tauri::command]
+async fn wake_node(device_id: String) -> Result<WakeNodeResponse, String> {
+    let device_id = validate_id("device_id", &device_id)?.to_owned();
+    let cfg = default_config_dir();
+    let hub = tokio::task::spawn_blocking(move || load_hub_client(&cfg))
+        .await
+        .map_err(|e| e.to_string())??;
+    hub.wake_node(&device_id).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1077,6 +1195,9 @@ pub fn run() {
             set_node_name,
             update_budget,
             control_local_node,
+            set_quiet_hours,
+            set_wol_mac,
+            wake_node,
             prune_cache,
             logout,
             sign_in_account,
@@ -1355,6 +1476,7 @@ mod tests {
             sharing_enabled: false,
             data_dir: dir.to_string_lossy().into_owned(),
             node_name: None,
+            ..NodePolicyFile::default()
         };
         let policy_mgr =
             PolicyManager::from_policy(dir.join("node-policy.toml"), policy_file).expect("policy");
@@ -1748,5 +1870,74 @@ mod tests {
             .await
             .expect_err("unknown client remove must fail");
         assert!(bad_rm.contains("unsupported MCP client"), "{bad_rm}");
+    }
+
+    #[tokio::test]
+    async fn unit10_quiet_hours_wol_and_wake_validation() {
+        let dir = std::env::temp_dir().join(format!("orbyn-u10-tauri-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let missing_ipc = dir.join("missing.sock").to_string_lossy().into_owned();
+
+        // Reject out-of-range quiet hours (> 23).
+        let bad_qh = apply_quiet_hours_with_dirs(
+            &missing_ipc,
+            dir.clone(),
+            dir.join("data"),
+            QuietHoursPolicy {
+                enabled: true,
+                start_hour: 24,
+                end_hour: 7,
+            },
+        )
+        .await
+        .expect_err("hour 24 must fail");
+        assert!(bad_qh.contains("0 and 23"), "{bad_qh}");
+
+        let ok_qh = apply_quiet_hours_with_dirs(
+            &missing_ipc,
+            dir.clone(),
+            dir.join("data"),
+            QuietHoursPolicy {
+                enabled: true,
+                start_hour: 22,
+                end_hour: 7,
+            },
+        )
+        .await
+        .expect("valid quiet hours persisted");
+        assert!(ok_qh.quiet_hours.enabled);
+        assert_eq!(ok_qh.quiet_hours.start_hour, 22);
+        assert_eq!(ok_qh.quiet_hours.end_hour, 7);
+
+        // Reject invalid / broadcast MACs; normalize valid dash-separated MAC.
+        assert!(
+            apply_wol_mac_with_dirs(
+                &missing_ipc,
+                dir.clone(),
+                dir.join("data"),
+                Some("FF:FF:FF:FF:FF:FF".into()),
+            )
+            .await
+            .is_err()
+        );
+        let ok_mac = apply_wol_mac_with_dirs(
+            &missing_ipc,
+            dir.clone(),
+            dir.join("data"),
+            Some("aa-bb-cc-dd-ee-11".into()),
+        )
+        .await
+        .expect("valid mac saved");
+        assert_eq!(ok_mac.wol_mac_address.as_deref(), Some("AA:BB:CC:DD:EE:11"));
+
+        // wake_node rejects invalid/traversal device_id before touching keystore.
+        for bad_id in ["", "../escape", "dev/1", "dev?x=1"] {
+            let err = wake_node(bad_id.to_string())
+                .await
+                .expect_err("bad device_id must fail");
+            assert!(err.contains("invalid device_id"), "{err}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

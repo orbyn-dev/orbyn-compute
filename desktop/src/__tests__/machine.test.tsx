@@ -123,4 +123,140 @@ describe("MachineView role guards, ceiling clamping, and local IPC", () => {
     expect(screen.getByRole("button", { name: "Apply Budget" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Prune Cache" })).toBeDisabled();
   });
+
+  it("disables Apply Budget and sharing controls when node is revoked", () => {
+    const revoked = makeDaemonStatus({
+      running: true,
+      role: "both",
+      status: "revoked",
+      sharing_enabled: false,
+    });
+    const bridgeApi = makeMockBridge(revoked);
+
+    render(
+      <MachineView daemon={revoked} onDaemonChange={vi.fn()} bridgeApi={bridgeApi} />,
+    );
+
+    expect(screen.getByRole("switch", { name: "Share local compute" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Pause" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Drain" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Resume" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Apply Budget" })).toBeDisabled();
+    expect(screen.getByRole("slider", { name: "CPU cores" })).toBeDisabled();
+  });
+
+  it("syncs free_* headroom when lowering then raising local budget", async () => {
+    let current = makeDaemonStatus({
+      ceiling: {
+        ...makeDaemonStatus().ceiling,
+        max_cpu_cores: 8,
+        max_memory_bytes: 16 * GIB,
+        max_storage_bytes: 40 * GIB,
+      },
+      active_budget: {
+        ...makeDaemonStatus().active_budget,
+        max_cpu_cores: 8,
+        free_cpu_cores: 8,
+        max_memory_bytes: 16 * GIB,
+        free_memory_bytes: 16 * GIB,
+        max_storage_bytes: 40 * GIB,
+        free_storage_bytes: 40 * GIB,
+      },
+    });
+    const bridgeApi = makeMockBridge(current);
+    vi.mocked(bridgeApi.updateBudget).mockImplementation(async (budget) => {
+      current = {
+        ...current,
+        active_budget: {
+          ...budget,
+          free_cpu_cores: Math.min(budget.free_cpu_cores, budget.max_cpu_cores),
+          free_memory_bytes: Math.min(budget.free_memory_bytes, budget.max_memory_bytes),
+          free_storage_bytes: Math.min(budget.free_storage_bytes, budget.max_storage_bytes),
+        },
+      };
+      return {
+        schema_version: 1,
+        role: current.role,
+        ceiling: current.ceiling,
+        active_budget: current.active_budget,
+        sharing_enabled: current.sharing_enabled,
+        data_dir: current.cache.data_dir,
+      };
+    });
+    vi.mocked(bridgeApi.getDaemonStatus).mockImplementation(async () => current);
+
+    const onDaemonChange = vi.fn();
+    const { rerender } = render(
+      <MachineView daemon={current} onDaemonChange={onDaemonChange} bridgeApi={bridgeApi} />,
+    );
+
+    // Lower budget first.
+    fireEvent.change(screen.getByRole("slider", { name: "CPU cores" }), { target: { value: "2" } });
+    fireEvent.change(screen.getByRole("slider", { name: "Memory GiB" }), { target: { value: "4" } });
+    fireEvent.change(screen.getByRole("slider", { name: "Storage GiB" }), {
+      target: { value: "10" },
+    });
+    await userEvent.click(screen.getByRole("button", { name: "Apply Budget" }));
+
+    const lowered = vi.mocked(bridgeApi.updateBudget).mock.calls[0]![0];
+    expect(lowered.max_cpu_cores).toBe(2);
+    expect(lowered.free_cpu_cores).toBe(2);
+    expect(lowered.max_memory_bytes).toBe(4 * GIB);
+    expect(lowered.free_memory_bytes).toBe(4 * GIB);
+    expect(lowered.max_storage_bytes).toBe(10 * GIB);
+    expect(lowered.free_storage_bytes).toBe(10 * GIB);
+
+    rerender(<MachineView daemon={current} onDaemonChange={onDaemonChange} bridgeApi={bridgeApi} />);
+
+    // Raise budget back up and verify free_* headroom rises too.
+    fireEvent.change(screen.getByRole("slider", { name: "CPU cores" }), { target: { value: "6" } });
+    fireEvent.change(screen.getByRole("slider", { name: "Memory GiB" }), {
+      target: { value: "12" },
+    });
+    fireEvent.change(screen.getByRole("slider", { name: "Storage GiB" }), {
+      target: { value: "30" },
+    });
+    await userEvent.click(screen.getByRole("button", { name: "Apply Budget" }));
+
+    const raised = vi.mocked(bridgeApi.updateBudget).mock.calls[1]![0];
+    expect(raised.max_cpu_cores).toBe(6);
+    expect(raised.free_cpu_cores).toBe(6);
+    expect(raised.max_memory_bytes).toBe(12 * GIB);
+    expect(raised.free_memory_bytes).toBe(12 * GIB);
+    expect(raised.max_storage_bytes).toBe(30 * GIB);
+    expect(raised.free_storage_bytes).toBe(30 * GIB);
+  });
+
+  it("uses conservative politeness fallback order and accessible cache progressbar", async () => {
+    const status = makeDaemonStatus({
+      ceiling: {
+        ...makeDaemonStatus().ceiling,
+        allowed_politeness_modes: ["shared", "idle_only"],
+      },
+      active_budget: {
+        ...makeDaemonStatus().active_budget,
+        politeness_mode: "dedicated",
+      },
+      cache: {
+        ...makeDaemonStatus().cache,
+        used_bytes: 5 * GIB,
+        max_storage_bytes: 20 * GIB,
+      },
+    });
+    const bridgeApi = makeMockBridge(status);
+
+    render(<MachineView daemon={status} onDaemonChange={vi.fn()} bridgeApi={bridgeApi} />);
+
+    // Conservative fallback prefers idle_only over shared when dedicated is disallowed.
+    const politenessGroup = screen.getByRole("group", { name: "Politeness mode" });
+    expect(within(politenessGroup).getByRole("button", { name: "Idle-only" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+
+    const meter = screen.getByRole("progressbar", { name: "Cache usage" });
+    expect(meter).toHaveAttribute("aria-valuenow", "25");
+    expect(meter).toHaveAttribute("aria-valuemin", "0");
+    expect(meter).toHaveAttribute("aria-valuemax", "100");
+  });
 });

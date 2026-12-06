@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use compute_contracts::{
@@ -29,6 +32,7 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::webview::{NewWindowResponse, WebviewWindowBuilder};
 use tauri::{AppHandle, Emitter, Manager, Runtime, WebviewUrl, WindowEvent};
+use tauri_plugin_window_state::StateFlags;
 use url::Url;
 
 const TITLE: &str = "Orbyn Compute";
@@ -38,11 +42,15 @@ const MIN_WIDTH: f64 = 900.0;
 const MIN_HEIGHT: f64 = 600.0;
 const DEV_URL: &str = "http://localhost:5174";
 const POLICY_EVENT: &str = "orbyn://policy-updated";
+const MAX_ID_LEN: usize = 128;
+const MAX_TRACKED_JOBS: usize = 50;
 
 #[cfg(target_os = "macos")]
 const TRAFFIC_LIGHT_X: f64 = 16.0;
 #[cfg(target_os = "macos")]
 const TRAFFIC_LIGHT_Y: f64 = 24.0;
+
+struct WindowShownFlag(Arc<AtomicBool>);
 
 #[derive(Clone)]
 struct TrayHandles {
@@ -76,12 +84,34 @@ pub struct McpConfigSnippet {
     pub json: String,
 }
 
+/// Validates a `device_id` or `job_id` at the Tauri IPC boundary before interpolating
+/// into authenticated Hub URLs or filesystem paths.
+pub fn is_valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_ID_LEN
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn validate_id<'a>(kind: &str, id: &'a str) -> Result<&'a str, String> {
+    if is_valid_id(id) {
+        Ok(id)
+    } else {
+        Err(format!(
+            "invalid {kind}: must be 1..={MAX_ID_LEN} ASCII alphanumeric, '-', or '_' characters"
+        ))
+    }
+}
+
 /// Whether the window may navigate to `url`: only app bundle origins and the debug dev server.
 pub fn may_show(url: &Url, debug: bool) -> bool {
     let no_creds = url.username().is_empty() && url.password().is_none();
     match url.scheme() {
         "tauri" => url.host_str() == Some("localhost") && url.port().is_none() && no_creds,
-        "http" | "https" if url.host_str() == Some("tauri.localhost") => no_creds,
+        "http" | "https" if url.host_str() == Some("tauri.localhost") => {
+            url.port().is_none() && no_creds
+        }
         "http" if debug => {
             url.host_str() == Some("localhost") && url.port() == Some(5174) && no_creds
         }
@@ -300,12 +330,7 @@ fn scan_saved_job_ids(data_dir: &Path) -> Vec<String> {
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            let valid = !stem.is_empty()
-                && stem.len() <= 128
-                && stem
-                    .bytes()
-                    .all(|b| matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_'));
-            if !valid || !seen.insert(stem.to_string()) {
+            if !is_valid_id(stem) || !seen.insert(stem.to_string()) {
                 continue;
             }
             let modified = item
@@ -352,6 +377,10 @@ fn tray_status_label(
     }
 }
 
+fn can_control_local_node(status: &DaemonStatusView) -> bool {
+    status.running && status.role.can_share() && status.status != NodeStatus::Revoked
+}
+
 fn apply_tray_status(
     app: &AppHandle,
     running: bool,
@@ -376,17 +405,65 @@ fn apply_tray_status(
     }
 }
 
-fn apply_tray_from_policy(app: &AppHandle, policy: &NodePolicyFile) {
-    let status = if policy.sharing_enabled {
-        NodeStatus::Ready
+async fn refresh_tray_status(app: &AppHandle) -> DaemonStatusView {
+    let status = fetch_daemon_status(
+        &default_ipc_endpoint(),
+        &default_config_dir(),
+        &default_data_dir(),
+    )
+    .await;
+    apply_tray_status(
+        app,
+        status.running,
+        status.role,
+        status.status,
+        status.sharing_enabled,
+    );
+    status
+}
+
+async fn handle_tray_toggle_share(app_handle: AppHandle) {
+    let endpoint = default_ipc_endpoint();
+    let status = fetch_daemon_status(&endpoint, &default_config_dir(), &default_data_dir()).await;
+    if can_control_local_node(&status) {
+        if let Ok(policy) = send_set_sharing(&endpoint, !status.sharing_enabled).await {
+            let _ = app_handle.emit(POLICY_EVENT, &policy);
+        }
+        refresh_tray_status(&app_handle).await;
     } else {
-        NodeStatus::Paused
-    };
-    apply_tray_status(app, true, policy.role, status, policy.sharing_enabled);
-    let _ = app.emit(POLICY_EVENT, policy);
+        apply_tray_status(
+            &app_handle,
+            status.running,
+            status.role,
+            status.status,
+            status.sharing_enabled,
+        );
+    }
+}
+
+async fn handle_tray_control(app_handle: AppHandle, action: NodeControlAction) {
+    let endpoint = default_ipc_endpoint();
+    let status = fetch_daemon_status(&endpoint, &default_config_dir(), &default_data_dir()).await;
+    if can_control_local_node(&status) {
+        if let Ok(policy) = send_control_local_node(&endpoint, action).await {
+            let _ = app_handle.emit(POLICY_EVENT, &policy);
+        }
+        refresh_tray_status(&app_handle).await;
+    } else {
+        apply_tray_status(
+            &app_handle,
+            status.running,
+            status.role,
+            status.status,
+            status.sharing_enabled,
+        );
+    }
 }
 
 fn show_main_window(app: &AppHandle) {
+    if let Some(flag) = app.try_state::<WindowShownFlag>() {
+        flag.0.store(true, Ordering::Release);
+    }
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
@@ -395,7 +472,14 @@ fn show_main_window(app: &AppHandle) {
 }
 
 #[tauri::command]
-fn show_window(window: tauri::WebviewWindow, background: Option<String>) -> Result<(), String> {
+fn show_window(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    background: Option<String>,
+) -> Result<(), String> {
+    if let Some(flag) = app.try_state::<WindowShownFlag>() {
+        flag.0.store(true, Ordering::Release);
+    }
     if let Some(color) = background.as_deref().and_then(css_color) {
         let _ = window.set_background_color(Some(color));
     }
@@ -417,31 +501,24 @@ fn open_link(url: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn get_daemon_status(app: AppHandle) -> Result<DaemonStatusView, String> {
-    let endpoint = default_ipc_endpoint();
-    let cfg = default_config_dir();
-    let data = default_data_dir();
-    let status = fetch_daemon_status(&endpoint, &cfg, &data).await;
-    apply_tray_status(
-        &app,
-        status.running,
-        status.role,
-        status.status,
-        status.sharing_enabled,
-    );
-    Ok(status)
+    Ok(refresh_tray_status(&app).await)
 }
 
 #[tauri::command]
 async fn set_sharing(app: AppHandle, enabled: bool) -> Result<NodePolicyFile, String> {
-    let policy = send_set_sharing(&default_ipc_endpoint(), enabled).await?;
-    apply_tray_from_policy(&app, &policy);
+    let res = send_set_sharing(&default_ipc_endpoint(), enabled).await;
+    refresh_tray_status(&app).await;
+    let policy = res?;
+    let _ = app.emit(POLICY_EVENT, &policy);
     Ok(policy)
 }
 
 #[tauri::command]
 async fn update_budget(app: AppHandle, budget: NodeBudget) -> Result<NodePolicyFile, String> {
-    let policy = send_update_budget(&default_ipc_endpoint(), budget).await?;
-    apply_tray_from_policy(&app, &policy);
+    let res = send_update_budget(&default_ipc_endpoint(), budget).await;
+    refresh_tray_status(&app).await;
+    let policy = res?;
+    let _ = app.emit(POLICY_EVENT, &policy);
     Ok(policy)
 }
 
@@ -450,8 +527,10 @@ async fn control_local_node(
     app: AppHandle,
     action: NodeControlAction,
 ) -> Result<NodePolicyFile, String> {
-    let policy = send_control_local_node(&default_ipc_endpoint(), action).await?;
-    apply_tray_from_policy(&app, &policy);
+    let res = send_control_local_node(&default_ipc_endpoint(), action).await;
+    refresh_tray_status(&app).await;
+    let policy = res?;
+    let _ = app.emit(POLICY_EVENT, &policy);
     Ok(policy)
 }
 
@@ -477,9 +556,9 @@ async fn prune_cache(target_free_bytes: Option<u64>) -> Result<PruneCacheResult,
 }
 
 #[tauri::command]
-async fn logout(forget_keys: bool) -> Result<Option<String>, String> {
+async fn logout(app: AppHandle, forget_keys: bool) -> Result<Option<String>, String> {
     let endpoint = default_ipc_endpoint();
-    match send_ipc_request(&endpoint, &LocalIpcRequest::Logout { forget_keys }).await {
+    let result = match send_ipc_request(&endpoint, &LocalIpcRequest::Logout { forget_keys }).await {
         Ok(LocalIpcResponse::Ok { message }) => Ok(message),
         Ok(LocalIpcResponse::Error { error }) => Err(error.message),
         Ok(other) => Err(format!("unexpected IPC response: {other:?}")),
@@ -493,7 +572,9 @@ async fn logout(forget_keys: bool) -> Result<Option<String>, String> {
                 Err(err.to_string())
             }
         }
-    }
+    };
+    refresh_tray_status(&app).await;
+    result
 }
 
 #[tauri::command]
@@ -506,18 +587,49 @@ async fn list_fleet_nodes() -> Result<NodeListResponse, String> {
 
 #[tauri::command]
 async fn remote_control_node(device_id: String, action: NodeControlAction) -> Result<(), String> {
+    let device_id = validate_id("device_id", &device_id)?;
     let hub = load_hub_client(&default_config_dir())?;
-    hub.control_node(&device_id, action)
+    hub.control_node(device_id, action)
         .await
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 async fn remote_update_budget(device_id: String, budget: NodeBudget) -> Result<(), String> {
+    let device_id = validate_id("device_id", &device_id)?;
     let hub = load_hub_client(&default_config_dir())?;
-    hub.update_node_budget(&device_id, budget)
+    hub.update_node_budget(device_id, budget)
         .await
         .map_err(|e| e.to_string())
+}
+
+async fn collect_tracked_jobs<F, Fut>(
+    job_ids: Vec<String>,
+    mut fetch: F,
+) -> Result<Vec<JobStatusResponse>, String>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<JobStatusResponse, compute_node::NodeError>>,
+{
+    let mut jobs = Vec::new();
+    let mut first_err: Option<String> = None;
+    for job_id in job_ids.into_iter().take(MAX_TRACKED_JOBS) {
+        match fetch(job_id).await {
+            Ok(status) => jobs.push(status),
+            Err(compute_node::NodeError::Server { status: 404, .. }) => continue,
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err.to_string());
+                }
+            }
+        }
+    }
+    if jobs.is_empty()
+        && let Some(err) = first_err
+    {
+        return Err(err);
+    }
+    Ok(jobs)
 }
 
 #[tauri::command]
@@ -531,35 +643,33 @@ async fn list_tracked_jobs() -> Result<Vec<JobStatusResponse>, String> {
     if job_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let mut jobs = Vec::new();
-    for job_id in job_ids {
-        match hub.get_job(&job_id).await {
-            Ok(status) => jobs.push(status),
-            Err(compute_node::NodeError::Server { status: 404, .. }) => continue,
-            Err(err) => return Err(err.to_string()),
-        }
-    }
-    Ok(jobs)
+    collect_tracked_jobs(job_ids, |job_id| {
+        let hub_ref = &hub;
+        async move { hub_ref.get_job(&job_id).await }
+    })
+    .await
 }
 
 #[tauri::command]
 async fn get_job_status(job_id: String) -> Result<JobStatusResponse, String> {
+    let job_id = validate_id("job_id", &job_id)?;
     let hub = load_hub_client(&default_config_dir())?;
-    hub.get_job(&job_id).await.map_err(|e| e.to_string())
+    hub.get_job(job_id).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 async fn get_job_logs(job_id: String, after: Option<u64>) -> Result<DecryptedLogsPage, String> {
+    let job_id = validate_id("job_id", &job_id)?;
     let cfg = default_config_dir();
     let hub = load_hub_client(&cfg)?;
     let policy = load_local_policy(&cfg, &default_data_dir());
-    let job_key = load_saved_job_key(Path::new(&policy.data_dir), &job_id)?
+    let job_key = load_saved_job_key(Path::new(&policy.data_dir), job_id)?
         .ok_or_else(|| format!("no saved decryption key found locally for job `{job_id}`"))?;
     let page = hub
-        .get_logs(&job_id, after)
+        .get_logs(job_id, after)
         .await
         .map_err(|e| e.to_string())?;
-    let entries = decrypt_log_page(&job_id, &job_key, &page).map_err(|e| e.to_string())?;
+    let entries = decrypt_log_page(job_id, &job_key, &page).map_err(|e| e.to_string())?;
     Ok(DecryptedLogsPage {
         job_id: page.job_id,
         entries,
@@ -570,8 +680,9 @@ async fn get_job_logs(job_id: String, after: Option<u64>) -> Result<DecryptedLog
 
 #[tauri::command]
 async fn cancel_job(job_id: String) -> Result<(), String> {
+    let job_id = validate_id("job_id", &job_id)?;
     let hub = load_hub_client(&default_config_dir())?;
-    hub.cancel_job(&job_id).await.map_err(|e| e.to_string())
+    hub.cancel_job(job_id).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -705,42 +816,19 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open" => show_main_window(app),
             "toggle_share" => {
-                let app_handle = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    let endpoint = default_ipc_endpoint();
-                    let status =
-                        fetch_daemon_status(&endpoint, &default_config_dir(), &default_data_dir())
-                            .await;
-                    if status.running
-                        && status.role.can_share()
-                        && let Ok(policy) =
-                            send_set_sharing(&endpoint, !status.sharing_enabled).await
-                    {
-                        apply_tray_from_policy(&app_handle, &policy);
-                    }
-                });
+                tauri::async_runtime::spawn(handle_tray_toggle_share(app.clone()));
             }
             "pause" => {
-                let app_handle = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    if let Ok(policy) =
-                        send_control_local_node(&default_ipc_endpoint(), NodeControlAction::Pause)
-                            .await
-                    {
-                        apply_tray_from_policy(&app_handle, &policy);
-                    }
-                });
+                tauri::async_runtime::spawn(handle_tray_control(
+                    app.clone(),
+                    NodeControlAction::Pause,
+                ));
             }
             "drain" => {
-                let app_handle = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    if let Ok(policy) =
-                        send_control_local_node(&default_ipc_endpoint(), NodeControlAction::Drain)
-                            .await
-                    {
-                        apply_tray_from_policy(&app_handle, &policy);
-                    }
-                });
+                tauri::async_runtime::spawn(handle_tray_control(
+                    app.clone(),
+                    NodeControlAction::Drain,
+                ));
             }
             "quit" => app.exit(0),
             _ => {}
@@ -756,19 +844,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 show_main_window(app);
                 let app_handle = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    let status = fetch_daemon_status(
-                        &default_ipc_endpoint(),
-                        &default_config_dir(),
-                        &default_data_dir(),
-                    )
-                    .await;
-                    apply_tray_status(
-                        &app_handle,
-                        status.running,
-                        status.role,
-                        status.status,
-                        status.sharing_enabled,
-                    );
+                    refresh_tray_status(&app_handle).await;
                 });
             }
         });
@@ -781,19 +857,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     // Populate initial tray state cleanly from local IPC / policy.
     let init_app = app.handle().clone();
     tauri::async_runtime::spawn(async move {
-        let status = fetch_daemon_status(
-            &default_ipc_endpoint(),
-            &default_config_dir(),
-            &default_data_dir(),
-        )
-        .await;
-        apply_tray_status(
-            &init_app,
-            status.running,
-            status.role,
-            status.status,
-            status.sharing_enabled,
-        );
+        refresh_tray_status(&init_app).await;
     });
 
     Ok(())
@@ -802,7 +866,11 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
 pub fn run() {
     let debug = cfg!(debug_assertions);
     let builder = tauri::Builder::default()
-        .plugin(tauri_plugin_window_state::Builder::default().build())
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                .with_state_flags(StateFlags::all() & !StateFlags::VISIBLE)
+                .build(),
+        )
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             show_window,
@@ -846,10 +914,15 @@ pub fn run() {
                     TRAFFIC_LIGHT_Y,
                 ));
 
+            let boot_settled = Arc::new(AtomicBool::new(false));
+            app.manage(WindowShownFlag(Arc::clone(&boot_settled)));
+
             let main_win = window.build()?;
             let win_clone = main_win.clone();
+            let settled_on_close = Arc::clone(&boot_settled);
             main_win.on_window_event(move |event| {
                 if let WindowEvent::CloseRequested { api, .. } = event {
+                    settled_on_close.store(true, Ordering::Release);
                     api.prevent_close();
                     let _ = win_clone.hide();
                 }
@@ -858,9 +931,12 @@ pub fn run() {
             setup_tray(app)?;
 
             let handle = app.handle().clone();
+            let settled_fallback = Arc::clone(&boot_settled);
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_secs(3));
-                if let Some(window) = handle.get_webview_window("main") {
+                if !settled_fallback.swap(true, Ordering::AcqRel)
+                    && let Some(window) = handle.get_webview_window("main")
+                {
                     let _ = window.show();
                 }
             });
@@ -937,6 +1013,8 @@ mod tests {
             "tauri://evil.example/",
             "tauri://user:pass@localhost/",
             "tauri://localhost:9000/",
+            "http://tauri.localhost:9000/",
+            "https://tauri.localhost:8443/",
             "http://tauri.localhost.evil.example/",
             "https://user:pass@tauri.localhost/",
             "http://user:pass@localhost:5174/",
@@ -1084,9 +1162,9 @@ mod tests {
         let srv_task = tokio::spawn(async move { serve_ipc(&ep_srv, state, shutdown_rx).await });
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-        // 1. Offline status check against non-existent socket must gracefully return running=false.
-        let offline =
-            fetch_daemon_status("/tmp/orbyn-nonexistent-desktop-ipc.sock", &dir, &dir).await;
+        // 1. Offline status check against non-existent IPC endpoint must gracefully return running=false.
+        let (missing_endpoint, _) = test_endpoint();
+        let offline = fetch_daemon_status(&missing_endpoint, &dir, &dir).await;
         assert!(!offline.running);
         assert_eq!(offline.status, NodeStatus::Offline);
 
@@ -1174,5 +1252,161 @@ mod tests {
             let _ = std::fs::remove_file(p);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ipc_id_validation_rejects_traversal_query_fragment_empty_and_overlong() {
+        assert!(is_valid_id("job_0194-alpha"));
+        assert!(is_valid_id("dev_01"));
+        assert!(is_valid_id(&"a".repeat(MAX_ID_LEN)));
+
+        let overlong = "a".repeat(MAX_ID_LEN + 1);
+        for bad in [
+            "",
+            "..",
+            "../admin",
+            "job/123",
+            "job?foo=1",
+            "job#frag",
+            "job 123",
+            "job%2f123",
+            "job\\123",
+            overlong.as_str(),
+        ] {
+            assert!(!is_valid_id(bad), "expected invalid id: {bad:?}");
+            let err_ctrl = remote_control_node(bad.to_string(), NodeControlAction::Pause)
+                .await
+                .expect_err("remote_control_node must reject invalid device_id");
+            assert!(err_ctrl.contains("invalid device_id"), "{err_ctrl}");
+
+            let err_budget = remote_update_budget(bad.to_string(), NodeBudget::default())
+                .await
+                .expect_err("remote_update_budget must reject invalid device_id");
+            assert!(err_budget.contains("invalid device_id"), "{err_budget}");
+
+            let err_status = get_job_status(bad.to_string())
+                .await
+                .expect_err("get_job_status must reject invalid job_id");
+            assert!(err_status.contains("invalid job_id"), "{err_status}");
+
+            let err_logs = get_job_logs(bad.to_string(), None)
+                .await
+                .expect_err("get_job_logs must reject invalid job_id");
+            assert!(err_logs.contains("invalid job_id"), "{err_logs}");
+
+            let err_cancel = cancel_job(bad.to_string())
+                .await
+                .expect_err("cancel_job must reject invalid job_id");
+            assert!(err_cancel.contains("invalid job_id"), "{err_cancel}");
+        }
+    }
+
+    #[test]
+    fn tray_status_and_control_guards_preserve_revoked_draining_and_offline() {
+        let dir = std::env::temp_dir().join(format!("orbyn-desk-tray-{}", Uuid::new_v4()));
+        let mut status = build_offline_status(&dir, &dir);
+        assert!(!can_control_local_node(&status));
+        assert_eq!(
+            tray_status_label(
+                status.running,
+                status.role,
+                status.status,
+                status.sharing_enabled
+            ),
+            "Daemon offline (local-only)"
+        );
+
+        status.running = true;
+        status.role = DeviceRole::Both;
+        status.status = NodeStatus::Revoked;
+        status.sharing_enabled = false;
+        assert!(!can_control_local_node(&status));
+        assert_eq!(
+            tray_status_label(true, DeviceRole::Both, NodeStatus::Revoked, false),
+            "Node: Revoked"
+        );
+
+        status.role = DeviceRole::Client;
+        status.status = NodeStatus::Paused;
+        assert!(!can_control_local_node(&status));
+        assert_eq!(
+            tray_status_label(true, DeviceRole::Client, NodeStatus::Paused, false),
+            "Role: Client (sharing disabled)"
+        );
+
+        status.role = DeviceRole::Both;
+        status.status = NodeStatus::Draining;
+        assert!(can_control_local_node(&status));
+        assert_eq!(
+            tray_status_label(true, DeviceRole::Both, NodeStatus::Draining, false),
+            "Node: Draining"
+        );
+    }
+
+    #[tokio::test]
+    async fn collect_tracked_jobs_caps_to_50_and_tolerates_individual_errors() {
+        use compute_contracts::{FailurePolicy, JobKind, JobPriority, JobState, RetryPolicy};
+
+        let sample_job = |job_id: String| JobStatusResponse {
+            job_id,
+            submitter_device_id: "dev_local".to_string(),
+            state: JobState::Completed,
+            kind: JobKind::Single,
+            priority: JobPriority::Interactive,
+            retry_policy: RetryPolicy::Idempotent,
+            failure_policy: FailurePolicy::FailFast,
+            manifest_digest: None,
+            sealed_manifest: String::new(),
+            wrapped_keys: Vec::new(),
+            shards: Vec::new(),
+            created_at: "2026-12-06T00:00:00Z".to_string(),
+            completed_at: None,
+        };
+
+        // 65 saved keys -> capped to MAX_TRACKED_JOBS (50), skipping 404 and per-job 500 errors.
+        let ids: Vec<String> = (0..65).map(|i| format!("job_{i:03}")).collect();
+        let mut seen = Vec::new();
+        let result = collect_tracked_jobs(ids, |id| {
+            seen.push(id.clone());
+            async move {
+                if id == "job_001" {
+                    Err(compute_node::NodeError::Server {
+                        status: 404,
+                        code: "not_found".to_string(),
+                        message: "not found".to_string(),
+                    })
+                } else if id == "job_002" {
+                    Err(compute_node::NodeError::Server {
+                        status: 500,
+                        code: "internal_error".to_string(),
+                        message: "transient error".to_string(),
+                    })
+                } else {
+                    Ok(sample_job(id))
+                }
+            }
+        })
+        .await
+        .expect("partial errors must not fail the whole list");
+
+        assert_eq!(seen.len(), MAX_TRACKED_JOBS);
+        assert_eq!(result.len(), MAX_TRACKED_JOBS - 2);
+        assert!(
+            result
+                .iter()
+                .all(|j| j.job_id != "job_001" && j.job_id != "job_002")
+        );
+
+        // If every non-404 fetch fails, propagate the error.
+        let all_fail =
+            collect_tracked_jobs(vec!["job_a".to_string(), "job_b".to_string()], |_| async {
+                Err(compute_node::NodeError::Server {
+                    status: 503,
+                    code: "service_unavailable".to_string(),
+                    message: "hub unavailable".to_string(),
+                })
+            })
+            .await;
+        assert!(all_fail.is_err());
     }
 }

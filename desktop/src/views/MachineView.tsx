@@ -21,13 +21,27 @@ import type {
 
 const GIB = 1024 ** 3;
 const MIB = 1024 ** 2;
+const CONSERVATIVE_POLITENESS_ORDER: readonly PolitenessMode[] = [
+  "idle_only",
+  "shared",
+  "dedicated",
+];
+
+function fallbackPolitenessMode(allowedModes: readonly PolitenessMode[]): PolitenessMode {
+  for (const mode of CONSERVATIVE_POLITENESS_ORDER) {
+    if (allowedModes.includes(mode)) {
+      return mode;
+    }
+  }
+  return "idle_only";
+}
 
 function clampDraftToCeiling(budget: NodeBudget, daemon: DaemonStatusView): NodeBudget {
   const { ceiling } = daemon;
   const allowedModes = ceiling.allowed_politeness_modes;
   const mode = allowedModes.includes(budget.politeness_mode)
     ? budget.politeness_mode
-    : (allowedModes[0] ?? "shared");
+    : fallbackPolitenessMode(allowedModes);
   const sandbox =
     ceiling.max_sandbox === "container" && budget.sandbox === "process"
       ? "container"
@@ -35,24 +49,33 @@ function clampDraftToCeiling(budget: NodeBudget, daemon: DaemonStatusView): Node
 
   const memFloor = Math.min(MIB, ceiling.max_memory_bytes);
   const storageFloor = Math.min(MIB, ceiling.max_storage_bytes);
+  const nextMaxCpu = Math.min(
+    Math.max(1, budget.max_cpu_cores),
+    Math.max(1, ceiling.max_cpu_cores),
+  );
+  const nextMaxMem = Math.min(
+    Math.max(memFloor, budget.max_memory_bytes),
+    ceiling.max_memory_bytes,
+  );
+  const nextMaxStorage = Math.min(
+    Math.max(storageFloor, budget.max_storage_bytes),
+    ceiling.max_storage_bytes,
+  );
 
   return {
     ...budget,
     sharing_enabled: daemon.role !== "client" && budget.sharing_enabled,
     politeness_mode: mode,
-    max_cpu_cores: Math.min(Math.max(1, budget.max_cpu_cores), Math.max(1, ceiling.max_cpu_cores)),
+    max_cpu_cores: nextMaxCpu,
     max_cpu_percent: Math.min(
       Math.max(10, budget.max_cpu_percent),
       Math.max(10, ceiling.max_cpu_percent),
     ),
-    max_memory_bytes: Math.min(
-      Math.max(memFloor, budget.max_memory_bytes),
-      ceiling.max_memory_bytes,
-    ),
-    max_storage_bytes: Math.min(
-      Math.max(storageFloor, budget.max_storage_bytes),
-      ceiling.max_storage_bytes,
-    ),
+    max_memory_bytes: nextMaxMem,
+    max_storage_bytes: nextMaxStorage,
+    free_cpu_cores: Math.min(budget.free_cpu_cores, nextMaxCpu),
+    free_memory_bytes: Math.min(budget.free_memory_bytes, nextMaxMem),
+    free_storage_bytes: Math.min(budget.free_storage_bytes, nextMaxStorage),
     sandbox,
     gpu_enabled: ceiling.gpu_enabled && budget.gpu_enabled,
     allow_bridge_network: ceiling.allow_bridge_network && budget.allow_bridge_network,
@@ -91,7 +114,9 @@ export function MachineView({
   }
 
   const isClient = daemon.role === "client";
-  const canShare = daemon.running && !isClient && daemon.status !== "revoked";
+  const isRevoked = daemon.status === "revoked";
+  const canShare = daemon.running && !isClient && !isRevoked;
+  const canEditBudget = daemon.running && !isRevoked;
   const ceiling = daemon.ceiling;
 
   const ceilingCpuMax = Math.max(1, ceiling.max_cpu_cores);
@@ -150,7 +175,7 @@ export function MachineView({
   };
 
   const handleApplyBudget = async () => {
-    if (!daemon.running) return;
+    if (!canEditBudget) return;
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -334,13 +359,15 @@ export function MachineView({
                 min={1}
                 max={ceilingCpuMax}
                 value={Math.min(draft.max_cpu_cores, ceilingCpuMax)}
-                disabled={!daemon.running || busy}
-                onChange={(e) =>
+                disabled={!canEditBudget || busy}
+                onChange={(e) => {
+                  const nextMaxCpu = Math.min(ceilingCpuMax, Math.max(1, Number(e.target.value)));
                   setDraft({
                     ...draft,
-                    max_cpu_cores: Math.min(ceilingCpuMax, Math.max(1, Number(e.target.value))),
-                  })
-                }
+                    max_cpu_cores: nextMaxCpu,
+                    free_cpu_cores: nextMaxCpu,
+                  });
+                }}
               />
               <span className="mono" style={{ minWidth: "56px", textAlign: "right" }}>
                 {Math.min(draft.max_cpu_cores, ceilingCpuMax)} / {ceilingCpuMax}
@@ -362,7 +389,7 @@ export function MachineView({
                 max={ceilingCpuPctMax}
                 step={5}
                 value={Math.min(draft.max_cpu_percent, ceilingCpuPctMax)}
-                disabled={!daemon.running || busy}
+                disabled={!canEditBudget || busy}
                 onChange={(e) =>
                   setDraft({
                     ...draft,
@@ -392,16 +419,18 @@ export function MachineView({
                 min={1}
                 max={ceilingMemGib}
                 value={draftMemGib}
-                disabled={!daemon.running || busy}
-                onChange={(e) =>
+                disabled={!canEditBudget || busy}
+                onChange={(e) => {
+                  const nextMaxMem = Math.min(
+                    ceiling.max_memory_bytes,
+                    Math.max(1, Number(e.target.value)) * GIB,
+                  );
                   setDraft({
                     ...draft,
-                    max_memory_bytes: Math.min(
-                      ceiling.max_memory_bytes,
-                      Math.max(1, Number(e.target.value)) * GIB,
-                    ),
-                  })
-                }
+                    max_memory_bytes: nextMaxMem,
+                    free_memory_bytes: nextMaxMem,
+                  });
+                }}
               />
               <span className="mono" style={{ minWidth: "74px", textAlign: "right" }}>
                 {draftMemGib} / {ceilingMemGib} GiB
@@ -422,16 +451,18 @@ export function MachineView({
                 min={1}
                 max={ceilingStorageGib}
                 value={draftStorageGib}
-                disabled={!daemon.running || busy}
-                onChange={(e) =>
+                disabled={!canEditBudget || busy}
+                onChange={(e) => {
+                  const nextMaxStorage = Math.min(
+                    ceiling.max_storage_bytes,
+                    Math.max(1, Number(e.target.value)) * GIB,
+                  );
                   setDraft({
                     ...draft,
-                    max_storage_bytes: Math.min(
-                      ceiling.max_storage_bytes,
-                      Math.max(1, Number(e.target.value)) * GIB,
-                    ),
-                  })
-                }
+                    max_storage_bytes: nextMaxStorage,
+                    free_storage_bytes: nextMaxStorage,
+                  });
+                }}
               />
               <span className="mono" style={{ minWidth: "74px", textAlign: "right" }}>
                 {draftStorageGib} / {ceilingStorageGib} GiB
@@ -453,7 +484,7 @@ export function MachineView({
                       key={mode}
                       type="button"
                       aria-pressed={draft.politeness_mode === mode}
-                      disabled={!daemon.running || !allowed || busy}
+                      disabled={!canEditBudget || !allowed || busy}
                       onClick={() => setDraft({ ...draft, politeness_mode: mode })}
                     >
                       {politenessLabel(mode)}
@@ -482,7 +513,7 @@ export function MachineView({
                       key={kind}
                       type="button"
                       aria-pressed={draft.sandbox === kind}
-                      disabled={!daemon.running || !allowed || busy}
+                      disabled={!canEditBudget || !allowed || busy}
                       onClick={() => setDraft({ ...draft, sandbox: kind })}
                     >
                       {sandboxLabel(kind)}
@@ -497,7 +528,7 @@ export function MachineView({
             <button
               type="button"
               className="btn"
-              disabled={!daemon.running || busy}
+              disabled={!canEditBudget || busy}
               onClick={() => void handleApplyBudget()}
             >
               Apply Budget
@@ -505,7 +536,7 @@ export function MachineView({
             <button
               type="button"
               className="ghost"
-              disabled={!daemon.running || busy}
+              disabled={!canEditBudget || busy}
               onClick={() => setDraft(clampDraftToCeiling(daemon.active_budget, daemon))}
             >
               Reset
@@ -531,7 +562,14 @@ export function MachineView({
                 Prune Cache
               </button>
             </div>
-            <div className="meter" aria-label="Cache usage">
+            <div
+              className="meter"
+              role="progressbar"
+              aria-label="Cache usage"
+              aria-valuenow={cachePct}
+              aria-valuemin={0}
+              aria-valuemax={100}
+            >
               <i style={{ width: `${cachePct}%` }} />
             </div>
             <div className="kv">

@@ -317,12 +317,14 @@ export function FleetView({
                               min={1}
                               max={Math.max(1, node.capabilities.cpu_cores || 64)}
                               value={budgetDraft.max_cpu_cores}
-                              onChange={(e) =>
+                              onChange={(e) => {
+                                const nextMaxCpu = Math.max(1, Number(e.target.value) || 1);
                                 setBudgetDraft({
                                   ...budgetDraft,
-                                  max_cpu_cores: Math.max(1, Number(e.target.value) || 1),
-                                })
-                              }
+                                  max_cpu_cores: nextMaxCpu,
+                                  free_cpu_cores: nextMaxCpu,
+                                });
+                              }}
                             />
                           </label>
                           <label>
@@ -352,12 +354,14 @@ export function FleetView({
                               min={1}
                               max={1024}
                               value={Math.max(1, Math.round(budgetDraft.max_memory_bytes / GIB))}
-                              onChange={(e) =>
+                              onChange={(e) => {
+                                const nextMaxMem = Math.max(1, Number(e.target.value) || 1) * GIB;
                                 setBudgetDraft({
                                   ...budgetDraft,
-                                  max_memory_bytes: Math.max(1, Number(e.target.value) || 1) * GIB,
-                                })
-                              }
+                                  max_memory_bytes: nextMaxMem,
+                                  free_memory_bytes: nextMaxMem,
+                                });
+                              }}
                             />
                           </label>
                           <label>

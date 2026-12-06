@@ -6,11 +6,10 @@ import { createRoot } from "react-dom/client";
 import "./styles/tokens.css";
 import "./styles/app.css";
 import App from "./App";
-import { applyChoice, readStoredChoice, watchSystemTheme } from "./lib/theme";
+import { applyChoice, readStoredChoice } from "./lib/theme";
 import { applyTitlebar } from "./lib/titlebar";
 
 applyChoice(readStoredChoice());
-watchSystemTheme();
 applyTitlebar();
 
 createRoot(document.getElementById("root")!).render(

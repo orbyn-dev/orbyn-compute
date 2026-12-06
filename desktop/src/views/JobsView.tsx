@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../components/Icon";
 import { bridge, type ComputeBridge } from "../lib/bridge";
 import { jobStateTone, shardStateTone, shortId, statusLabel } from "../lib/format";
@@ -61,32 +61,51 @@ export function JobsView({
 
   const selectedJob = jobs.find((j) => j.job_id === selectedId) ?? null;
 
+  const logRequestIdRef = useRef(0);
+  const activeJobIdRef = useRef<string | null>(null);
+  activeJobIdRef.current = selectedId;
+
   const loadLogs = useCallback(
     async (jobId: string, append: boolean, afterCursor?: number) => {
+      const requestId = ++logRequestIdRef.current;
       setLogsLoading(true);
       setLogsError(null);
       try {
         const page = await bridgeApi.getJobLogs(jobId, append ? afterCursor : undefined);
+        if (logRequestIdRef.current !== requestId || activeJobIdRef.current !== jobId) {
+          return;
+        }
         setLogs((prev) => (append ? [...prev, ...page.entries] : page.entries));
         setLogCursor(page.next_cursor ?? undefined);
         setLogsHasMore(page.has_more);
       } catch (err) {
+        if (logRequestIdRef.current !== requestId || activeJobIdRef.current !== jobId) {
+          return;
+        }
         setLogsError(err instanceof Error ? err.message : String(err));
       } finally {
-        setLogsLoading(false);
+        if (logRequestIdRef.current === requestId && activeJobIdRef.current === jobId) {
+          setLogsLoading(false);
+        }
       }
     },
     [bridgeApi],
   );
 
   useEffect(() => {
+    activeJobIdRef.current = selectedId;
+    logRequestIdRef.current += 1;
     setLogs([]);
     setLogCursor(undefined);
     setLogsHasMore(false);
     setLogsError(null);
+    setLogsLoading(false);
     if (selectedId && loggedIn) {
       void loadLogs(selectedId, false);
     }
+    return () => {
+      logRequestIdRef.current += 1;
+    };
   }, [selectedId, loggedIn, loadLogs]);
 
   const handleInspectLookup = async (e: React.FormEvent) => {

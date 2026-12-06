@@ -23,8 +23,9 @@ use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::client::{
-    CasTransport, EngineAuthClient, FileJobKeyStore, FileKeyStore, FilePeerCache, HttpEngineClient,
-    HubHttpClient, KeyStore, StoredDeviceIdentity, validate_base_url,
+    CasTransport, EngineAuthClient, FileJobKeyStore, FileKeyStore, FilePeerCache,
+    FilePendingSignupStore, HttpEngineClient, HubHttpClient, KeyStore, PendingSignupIdentity,
+    StoredDeviceIdentity, validate_base_url,
 };
 use crate::error::NodeError;
 use crate::ipc::send_ipc_request;
@@ -905,6 +906,33 @@ impl fmt::Debug for LoginDeviceRequest {
     }
 }
 
+/// Credentials and endpoints needed to create a new Orbyn account and register this machine.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct SignUpDeviceRequest {
+    pub email: String,
+    pub password: String,
+    pub engine_url: String,
+    pub hub_url: String,
+    pub device_name: Option<String>,
+    pub invite_code: Option<String>,
+}
+
+impl fmt::Debug for SignUpDeviceRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SignUpDeviceRequest")
+            .field("email", &self.email)
+            .field("password", &"[REDACTED]")
+            .field("engine_url", &self.engine_url)
+            .field("hub_url", &self.hub_url)
+            .field("device_name", &self.device_name)
+            .field(
+                "invite_code",
+                &self.invite_code.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
 /// Non-secret authenticated session summary returned to CLI/Desktop callers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthSummary {
@@ -914,12 +942,18 @@ pub struct AuthSummary {
     pub email: String,
     pub engine_url: String,
     pub hub_url: String,
+    #[serde(default)]
+    pub email_verified: bool,
 }
 
-fn normalize_and_validate_login_inputs(
-    req: &LoginDeviceRequest,
+fn validate_auth_inputs(
+    email_raw: &str,
+    password: &str,
+    engine_url_raw: &str,
+    hub_url_raw: &str,
+    device_name_raw: Option<&str>,
 ) -> Result<(String, String, String, String), NodeError> {
-    let email = req.email.trim().to_ascii_lowercase();
+    let email = email_raw.trim().to_ascii_lowercase();
     if email.is_empty()
         || email.len() > 320
         || !email.contains('@')
@@ -929,28 +963,202 @@ fn normalize_and_validate_login_inputs(
             "account email must be a valid email address".into(),
         ));
     }
-    if req.password.is_empty() {
+    if password.is_empty() {
         return Err(NodeError::InvalidInput("password must not be empty".into()));
     }
-    let engine_url = validate_base_url(req.engine_url.trim())?
+    let engine_url = validate_base_url(engine_url_raw.trim())?
         .as_str()
         .trim_end_matches('/')
         .to_owned();
-    let hub_url = validate_base_url(req.hub_url.trim())?
+    let hub_url = validate_base_url(hub_url_raw.trim())?
         .as_str()
         .trim_end_matches('/')
         .to_owned();
     let default_name = format!("orbyn-{}", std::env::consts::OS);
-    let device_name = match req
-        .device_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    let device_name = match device_name_raw.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => validate_node_name(raw)?,
         None => validate_node_name(&default_name)?,
     };
     Ok((email, engine_url, hub_url, device_name))
+}
+
+fn normalize_invite_code(raw: Option<&str>) -> Result<Option<String>, NodeError> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.len() > 128 || trimmed.chars().any(char::is_control) {
+        return Err(NodeError::InvalidInput(
+            "invite code must be at most 128 printable characters".into(),
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn normalize_verification_code(raw: &str) -> Result<String, NodeError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 32 || trimmed.chars().any(char::is_control) {
+        return Err(NodeError::InvalidInput(
+            "verification code must be 1..=32 characters".into(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Returns the pending sign-up email saved on disk if a sign-up is awaiting email verification.
+pub fn load_pending_signup_email(config_dir: &Path) -> Option<String> {
+    FilePendingSignupStore::new(config_dir.join("pending-signup.json"))
+        .load()
+        .ok()
+        .flatten()
+        .map(|pending| pending.email.clone())
+}
+
+/// Creates a pending Orbyn account via OPAQUE + `orbyn/device-register/v2` (`app = "compute"`),
+/// saving `pending-signup.json` (`0600` on Unix) until [`verify_account_email`] completes.
+pub async fn signup_device(
+    config_dir: &Path,
+    req: SignUpDeviceRequest,
+) -> Result<AuthSummary, NodeError> {
+    let engine_url_raw = req.engine_url.trim().trim_end_matches('/').to_owned();
+    validate_base_url(&engine_url_raw)?;
+    let engine = HttpEngineClient::new(&engine_url_raw)?;
+    signup_device_with_client(config_dir, &engine, req).await
+}
+
+/// Testable core of [`signup_device`] accepting an injected [`EngineAuthClient`].
+pub async fn signup_device_with_client(
+    config_dir: &Path,
+    engine: &dyn EngineAuthClient,
+    req: SignUpDeviceRequest,
+) -> Result<AuthSummary, NodeError> {
+    let (email, _engine_url, hub_url, device_name) = validate_auth_inputs(
+        &req.email,
+        &req.password,
+        &req.engine_url,
+        &req.hub_url,
+        req.device_name.as_deref(),
+    )?;
+    let invite_code = normalize_invite_code(req.invite_code.as_deref())?;
+    let pending = engine
+        .signup(
+            &email,
+            &req.password,
+            &device_name,
+            &hub_url,
+            invite_code.as_deref(),
+        )
+        .await?;
+
+    let summary = AuthSummary {
+        account_id: String::new(),
+        device_id: String::new(),
+        device_name: pending.device_name.clone(),
+        email: pending.email.clone(),
+        engine_url: pending.engine_url.clone(),
+        hub_url: pending.hub_url.clone(),
+        email_verified: false,
+    };
+
+    let pending_path = config_dir.join("pending-signup.json");
+    run_blocking_io("save pending signup", move || {
+        FilePendingSignupStore::new(pending_path).save(&pending)
+    })
+    .await?;
+
+    Ok(summary)
+}
+
+/// Verifies the pending sign-up's email code with `orbyn-engine`, promotes the session to
+/// `identity.json` (`0600` on Unix), and removes `pending-signup.json`.
+pub async fn verify_account_email(config_dir: &Path, code: &str) -> Result<AuthSummary, NodeError> {
+    let clean_code = normalize_verification_code(code)?;
+    let pending_path = config_dir.join("pending-signup.json");
+    let pending = run_blocking_io("load pending signup", move || {
+        FilePendingSignupStore::new(pending_path).load()
+    })
+    .await?
+    .ok_or_else(|| {
+        NodeError::Auth("no pending account sign-up found; create an account first".into())
+    })?;
+    let engine = HttpEngineClient::new(&pending.engine_url)?;
+    verify_account_email_with_loaded_pending(config_dir, &engine, pending, &clean_code).await
+}
+
+/// Testable core of [`verify_account_email`] accepting an injected [`EngineAuthClient`].
+pub async fn verify_account_email_with_client(
+    config_dir: &Path,
+    engine: &dyn EngineAuthClient,
+    code: &str,
+) -> Result<AuthSummary, NodeError> {
+    let clean_code = normalize_verification_code(code)?;
+    let pending_path = config_dir.join("pending-signup.json");
+    let pending = run_blocking_io("load pending signup", move || {
+        FilePendingSignupStore::new(pending_path).load()
+    })
+    .await?
+    .ok_or_else(|| {
+        NodeError::Auth("no pending account sign-up found; create an account first".into())
+    })?;
+    verify_account_email_with_loaded_pending(config_dir, engine, pending, &clean_code).await
+}
+
+async fn verify_account_email_with_loaded_pending(
+    config_dir: &Path,
+    engine: &dyn EngineAuthClient,
+    pending: PendingSignupIdentity,
+    clean_code: &str,
+) -> Result<AuthSummary, NodeError> {
+    let identity = engine.verify_email(&pending, clean_code).await?;
+    let summary = AuthSummary {
+        account_id: identity.account_id.clone(),
+        device_id: identity.device_id.clone(),
+        device_name: identity.device_name.clone(),
+        email: identity.email.clone(),
+        engine_url: identity.engine_url.clone(),
+        hub_url: identity.hub_url.clone(),
+        email_verified: true,
+    };
+
+    let keystore_path = config_dir.join("identity.json");
+    let pending_path = config_dir.join("pending-signup.json");
+    run_blocking_io("commit verified identity", move || {
+        FileKeyStore::new(keystore_path).save(&identity)?;
+        let _ = FilePendingSignupStore::new(pending_path).clear();
+        Ok(())
+    })
+    .await?;
+
+    Ok(summary)
+}
+
+/// Requests a fresh email verification code for the pending sign-up stored in `config_dir`.
+pub async fn resend_account_verification(config_dir: &Path) -> Result<(), NodeError> {
+    let pending_path = config_dir.join("pending-signup.json");
+    let pending = run_blocking_io("load pending signup", move || {
+        FilePendingSignupStore::new(pending_path).load()
+    })
+    .await?
+    .ok_or_else(|| {
+        NodeError::Auth("no pending account sign-up found; create an account first".into())
+    })?;
+    let engine = HttpEngineClient::new(&pending.engine_url)?;
+    engine.resend_verification_code(&pending.signup_id).await
+}
+
+/// Testable core of [`resend_account_verification`] accepting an injected [`EngineAuthClient`].
+pub async fn resend_account_verification_with_client(
+    config_dir: &Path,
+    engine: &dyn EngineAuthClient,
+) -> Result<(), NodeError> {
+    let pending_path = config_dir.join("pending-signup.json");
+    let pending = run_blocking_io("load pending signup", move || {
+        FilePendingSignupStore::new(pending_path).load()
+    })
+    .await?
+    .ok_or_else(|| {
+        NodeError::Auth("no pending account sign-up found; create an account first".into())
+    })?;
+    engine.resend_verification_code(&pending.signup_id).await
 }
 
 /// Authenticates via OPAQUE + Ed25519/X25519 registration and saves `identity.json` (`0600`)
@@ -971,7 +1179,13 @@ pub async fn login_device_with_client(
     engine: &dyn EngineAuthClient,
     req: LoginDeviceRequest,
 ) -> Result<AuthSummary, NodeError> {
-    let (email, _engine_url, hub_url, device_name) = normalize_and_validate_login_inputs(&req)?;
+    let (email, _engine_url, hub_url, device_name) = validate_auth_inputs(
+        &req.email,
+        &req.password,
+        &req.engine_url,
+        &req.hub_url,
+        req.device_name.as_deref(),
+    )?;
     let identity = engine
         .login(&email, &req.password, &device_name, &hub_url)
         .await?;
@@ -983,11 +1197,15 @@ pub async fn login_device_with_client(
         email: identity.email.clone(),
         engine_url: identity.engine_url.clone(),
         hub_url: identity.hub_url.clone(),
+        email_verified: true,
     };
 
     let keystore_path = config_dir.join("identity.json");
+    let pending_path = config_dir.join("pending-signup.json");
     run_blocking_io("save device identity", move || {
-        FileKeyStore::new(keystore_path).save(&identity)
+        FileKeyStore::new(keystore_path).save(&identity)?;
+        let _ = FilePendingSignupStore::new(pending_path).clear();
+        Ok(())
     })
     .await?;
 
@@ -995,7 +1213,7 @@ pub async fn login_device_with_client(
 }
 
 /// Signs out the current session, notifies the running local daemon IPC if reachable, and
-/// clears `identity.json` on disk via a blocking worker thread when `forget_keys` is true.
+/// clears `identity.json` and `pending-signup.json` on disk via a blocking worker thread when `forget_keys` is true.
 pub async fn logout_device(
     config_dir: &Path,
     ipc_endpoint: &str,
@@ -1006,8 +1224,10 @@ pub async fn logout_device(
         Ok(LocalIpcResponse::Ok { message }) => {
             if forget_keys {
                 let keystore_path = config_dir.join("identity.json");
+                let pending_path = config_dir.join("pending-signup.json");
                 run_blocking_io("clear device identity", move || {
-                    FileKeyStore::new(keystore_path).clear()
+                    FileKeyStore::new(keystore_path).clear()?;
+                    FilePendingSignupStore::new(pending_path).clear()
                 })
                 .await?;
             }
@@ -1020,8 +1240,10 @@ pub async fn logout_device(
         Err(_ipc_err) => {
             if forget_keys {
                 let keystore_path = config_dir.join("identity.json");
+                let pending_path = config_dir.join("pending-signup.json");
                 run_blocking_io("clear device identity", move || {
-                    FileKeyStore::new(keystore_path).clear()
+                    FileKeyStore::new(keystore_path).clear()?;
+                    FilePendingSignupStore::new(pending_path).clear()
                 })
                 .await?;
             }
@@ -1735,6 +1957,61 @@ mod tests {
             })
         }
 
+        fn signup<'a>(
+            &'a self,
+            email: &'a str,
+            _password: &'a str,
+            device_name: &'a str,
+            hub_url: &'a str,
+            invite_code: Option<&'a str>,
+        ) -> crate::client::BoxFuture<'a, Result<PendingSignupIdentity, NodeError>> {
+            let expected = self.expected_email.clone();
+            let invite_owned = invite_code.map(str::to_owned);
+            Box::pin(async move {
+                assert_eq!(email, expected);
+                assert_eq!(invite_owned.as_deref(), Some("STAGING-INVITE"));
+                Ok(PendingSignupIdentity {
+                    signup_id: "signup-stub-1".into(),
+                    email: email.to_owned(),
+                    device_name: device_name.to_owned(),
+                    engine_url: "https://orbyn.dev".into(),
+                    hub_url: hub_url.to_owned(),
+                    device_keys_b64: "c2lnYWdy".into(),
+                })
+            })
+        }
+
+        fn verify_email<'a>(
+            &'a self,
+            pending: &'a PendingSignupIdentity,
+            code: &'a str,
+        ) -> crate::client::BoxFuture<'a, Result<StoredDeviceIdentity, NodeError>> {
+            Box::pin(async move {
+                assert_eq!(pending.signup_id, "signup-stub-1");
+                assert_eq!(code, "K7QM-R4TW");
+                Ok(StoredDeviceIdentity {
+                    account_id: "acct-verified".into(),
+                    device_id: "dev-verified".into(),
+                    device_name: pending.device_name.clone(),
+                    email: pending.email.clone(),
+                    engine_url: pending.engine_url.clone(),
+                    hub_url: pending.hub_url.clone(),
+                    session_token: "tok-verified".into(),
+                    device_keys_b64: pending.device_keys_b64.clone(),
+                })
+            })
+        }
+
+        fn resend_verification_code<'a>(
+            &'a self,
+            signup_id: &'a str,
+        ) -> crate::client::BoxFuture<'a, Result<(), NodeError>> {
+            Box::pin(async move {
+                assert_eq!(signup_id, "signup-stub-1");
+                Ok(())
+            })
+        }
+
         fn list_devices<'a>(
             &'a self,
             _bearer_token: &'a str,
@@ -1742,6 +2019,73 @@ mod tests {
         {
             Box::pin(async { Ok(Vec::new()) })
         }
+    }
+
+    #[tokio::test]
+    async fn unit14_signup_redacts_secrets_validates_inputs_and_verifies_email() {
+        let dir = std::env::temp_dir().join(format!("orbyn-signup-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let req = SignUpDeviceRequest {
+            email: "  NewUser@Orbyn.DEV  ".into(),
+            password: "super-secret-signup-pw".into(),
+            engine_url: "https://orbyn.dev/".into(),
+            hub_url: "http://127.0.0.1:8080/".into(),
+            device_name: Some("  dev-box  ".into()),
+            invite_code: Some("  STAGING-INVITE  ".into()),
+        };
+        let dbg = format!("{req:?}");
+        assert!(!dbg.contains("super-secret-signup-pw"));
+        assert!(!dbg.contains("STAGING-INVITE"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        // Invalid email or empty password or non-loopback http fails before Engine call.
+        let mut bad = req.clone();
+        bad.email = "not-an-email".into();
+        let stub = StubAuthClient {
+            expected_email: "newuser@orbyn.dev".into(),
+        };
+        assert!(matches!(
+            signup_device_with_client(&dir, &stub, bad).await,
+            Err(NodeError::InvalidInput(_))
+        ));
+
+        let summary = signup_device_with_client(&dir, &stub, req)
+            .await
+            .expect("signup");
+        assert!(!summary.email_verified);
+        assert_eq!(summary.email, "newuser@orbyn.dev");
+        assert_eq!(summary.device_name, "dev-box");
+        assert_eq!(
+            load_pending_signup_email(&dir).as_deref(),
+            Some("newuser@orbyn.dev")
+        );
+        assert!(
+            FileKeyStore::new(dir.join("identity.json"))
+                .load()
+                .expect("load id")
+                .is_none(),
+            "identity.json must not be written before email verification"
+        );
+
+        resend_account_verification_with_client(&dir, &stub)
+            .await
+            .expect("resend");
+
+        let verified = verify_account_email_with_client(&dir, &stub, "  K7QM-R4TW ")
+            .await
+            .expect("verify");
+        assert!(verified.email_verified);
+        assert_eq!(verified.account_id, "acct-verified");
+        assert_eq!(verified.device_id, "dev-verified");
+        assert!(load_pending_signup_email(&dir).is_none());
+        let saved = FileKeyStore::new(dir.join("identity.json"))
+            .load()
+            .expect("load id")
+            .expect("identity present");
+        assert_eq!(saved.session_token, "tok-verified");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

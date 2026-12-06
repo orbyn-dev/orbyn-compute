@@ -7,6 +7,7 @@ import type {
   NodePolicyFile,
   RunJobRequest,
   SignInAccountRequest,
+  SignUpAccountRequest,
 } from "../lib/types";
 
 export const GIB = 1024 ** 3;
@@ -160,6 +161,25 @@ export function makeMockBridge(
       cache: { ...initialStatus.cache, used_bytes: GIB },
     })),
     logout: vi.fn(async () => "signed out"),
+    signUpAccount: vi.fn(async (req: SignUpAccountRequest) => ({
+      account_id: "",
+      device_id: "",
+      device_name: req.device_name || "mac-studio",
+      email: req.email,
+      engine_url: req.engine_url,
+      hub_url: req.hub_url,
+      email_verified: false,
+    })),
+    verifyAccountEmail: vi.fn(async (_code: string) => ({
+      account_id: "acct_01",
+      device_id: "dev_local_01",
+      device_name: "mac-studio",
+      email: "user@orbyn.dev",
+      engine_url: "https://api.orbyn.dev",
+      hub_url: "https://compute.orbyn.dev",
+      email_verified: true,
+    })),
+    resendVerificationEmail: vi.fn(async () => undefined),
     signInAccount: vi.fn(async (req: SignInAccountRequest) => ({
       account_id: "acct_01",
       device_id: "dev_local_01",
@@ -167,6 +187,7 @@ export function makeMockBridge(
       email: req.email,
       engine_url: req.engine_url,
       hub_url: req.hub_url,
+      email_verified: true,
     })),
     signOutAccount: vi.fn(async () => "signed out"),
     createPairingCode: vi.fn(async (_suggestedName?: string) => ({

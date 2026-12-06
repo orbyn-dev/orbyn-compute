@@ -93,6 +93,15 @@ export interface SignInAccountRequest {
   device_name?: string;
 }
 
+export interface SignUpAccountRequest {
+  email: string;
+  password: string;
+  engine_url: string;
+  hub_url: string;
+  device_name?: string;
+  invite_code?: string;
+}
+
 export interface AuthSummary {
   account_id: string;
   device_id: string;
@@ -100,6 +109,7 @@ export interface AuthSummary {
   email: string;
   engine_url: string;
   hub_url: string;
+  email_verified?: boolean;
 }
 
 export interface ShellSessionInfo {

@@ -87,6 +87,9 @@ pub struct AuthStatusView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub hub_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub pending_signup_email: Option<String>,
 }
 
 /// Snapshot of local node daemon state returned over IPC.

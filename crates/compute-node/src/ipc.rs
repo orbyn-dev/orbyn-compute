@@ -287,6 +287,7 @@ fn load_auth_view(keystore: &dyn KeyStore) -> AuthStatusView {
             device_name: Some(id.device_name.clone()),
             engine_url: Some(id.engine_url.clone()),
             hub_url: Some(id.hub_url.clone()),
+            pending_signup_email: None,
         },
         _ => AuthStatusView::default(),
     }

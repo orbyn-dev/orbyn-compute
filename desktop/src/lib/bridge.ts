@@ -27,6 +27,7 @@ import type {
   ShellOutputEvent,
   ShellSessionInfo,
   SignInAccountRequest,
+  SignUpAccountRequest,
   TelemetrySample,
   WakeNodeResponse,
 } from "./types";
@@ -49,6 +50,9 @@ export interface ComputeBridge {
   wakeNode: (deviceId: string) => Promise<WakeNodeResponse>;
   pruneCache: (targetFreeBytes?: number) => Promise<PruneCacheResult>;
   logout: (forgetKeys: boolean) => Promise<string | null>;
+  signUpAccount: (request: SignUpAccountRequest) => Promise<AuthSummary>;
+  verifyAccountEmail: (code: string) => Promise<AuthSummary>;
+  resendVerificationEmail: () => Promise<void>;
   signInAccount: (request: SignInAccountRequest) => Promise<AuthSummary>;
   signOutAccount: (forgetKeys?: boolean) => Promise<string | null>;
   createPairingCode: (suggestedName?: string, accountEmail?: string) => Promise<CreatePairingCodeResponse>;
@@ -596,6 +600,74 @@ export function previewBridge(): ComputeBridge {
       }
       return "Signed out of demo preview.";
     },
+    signUpAccount: async (request) => {
+      const email = request.email.trim().toLowerCase();
+      if (!email.includes("@") || !request.password) {
+        throw new Error("Enter a valid email and password.");
+      }
+      const engineUrl = request.engine_url.trim().replace(/\/+$/, "");
+      const hubUrl = request.hub_url.trim().replace(/\/+$/, "");
+      const deviceName = request.device_name?.trim() || daemon.node_name || "mac-local";
+      daemon = {
+        ...daemon,
+        node_name: deviceName,
+        auth: {
+          logged_in: false,
+          engine_url: engineUrl,
+          hub_url: hubUrl,
+          pending_signup_email: email,
+        },
+      };
+      return {
+        account_id: "",
+        device_id: "",
+        device_name: deviceName,
+        email,
+        engine_url: engineUrl,
+        hub_url: hubUrl,
+        email_verified: false,
+      };
+    },
+    verifyAccountEmail: async (code) => {
+      const email = daemon.auth.pending_signup_email;
+      if (!email) {
+        throw new Error("No pending account sign-up found.");
+      }
+      const normalizedCode = code.trim().replace(/[-\s]/g, "");
+      if (normalizedCode.length < 6) {
+        throw new Error("Enter the 8-character verification code from your inbox.");
+      }
+      const engineUrl = daemon.auth.engine_url ?? "https://api.orbyn.dev";
+      const hubUrl = daemon.auth.hub_url ?? "https://compute.orbyn.dev";
+      const deviceName = daemon.node_name ?? "mac-local";
+      const deviceId = "0cbda9ba-0176-4a3f-9d12-111122223333";
+      const accountId = "acct_demo_01";
+      daemon = {
+        ...daemon,
+        auth: {
+          logged_in: true,
+          account_id: accountId,
+          device_id: deviceId,
+          device_name: deviceName,
+          engine_url: engineUrl,
+          hub_url: hubUrl,
+        },
+      };
+      return {
+        account_id: accountId,
+        device_id: deviceId,
+        device_name: deviceName,
+        email,
+        engine_url: engineUrl,
+        hub_url: hubUrl,
+        email_verified: true,
+      };
+    },
+    resendVerificationEmail: async () => {
+      if (!daemon.auth.pending_signup_email) {
+        throw new Error("No pending account sign-up found.");
+      }
+    },
     signInAccount: async (request) => {
       const email = request.email.trim().toLowerCase();
       if (!email.includes("@") || !request.password) {
@@ -625,6 +697,7 @@ export function previewBridge(): ComputeBridge {
         email,
         engine_url: engineUrl,
         hub_url: hubUrl,
+        email_verified: true,
       };
     },
     signOutAccount: async (forgetKeys = true) => {
@@ -1117,6 +1190,25 @@ export const bridge: ComputeBridge = {
     isTauriRuntime()
       ? invoke<string | null>("logout", { forgetKeys })
       : activeNonTauriBridge().logout(forgetKeys),
+  signUpAccount: async (request) =>
+    isTauriRuntime()
+      ? invoke<AuthSummary>("sign_up_account", {
+          email: request.email,
+          password: request.password,
+          engineUrl: request.engine_url,
+          hubUrl: request.hub_url,
+          deviceName: request.device_name,
+          inviteCode: request.invite_code,
+        })
+      : activeNonTauriBridge().signUpAccount(request),
+  verifyAccountEmail: async (code) =>
+    isTauriRuntime()
+      ? invoke<AuthSummary>("verify_account_email", { code })
+      : activeNonTauriBridge().verifyAccountEmail(code),
+  resendVerificationEmail: async () =>
+    isTauriRuntime()
+      ? invoke<void>("resend_verification_email")
+      : activeNonTauriBridge().resendVerificationEmail(),
   signInAccount: async (request) =>
     isTauriRuntime()
       ? invoke<AuthSummary>("sign_in_account", {

@@ -2459,4 +2459,137 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
       resetWebHubSessionForTests();
     }
   });
+
+  it("Unit 14 switches Sign In / Create Account, submits invite signup, resends code, and verifies email", async () => {
+    resetWebHubSessionForTests();
+    const signedOutDaemon = makeDaemonStatus({
+      auth: { logged_in: false },
+    });
+    const verifiedDaemon = makeDaemonStatus({
+      node_name: "staging-box",
+      auth: {
+        logged_in: true,
+        account_id: "acct_new_1",
+        device_id: "dev_new_1",
+        device_name: "staging-box",
+        engine_url: "http://127.0.0.1:8080",
+        hub_url: "http://127.0.0.1:19090",
+      },
+    });
+
+    const bridgeSignup = makeMockBridge(signedOutDaemon);
+    let currentDaemon = signedOutDaemon;
+    bridgeSignup.getDaemonStatus = vi.fn(async () => currentDaemon);
+    bridgeSignup.signUpAccount = vi.fn(async (req) => ({
+      account_id: "",
+      device_id: "",
+      device_name: req.device_name || "staging-box",
+      email: req.email,
+      engine_url: req.engine_url,
+      hub_url: req.hub_url,
+      email_verified: false,
+    }));
+    bridgeSignup.verifyAccountEmail = vi.fn(async (_code) => {
+      currentDaemon = verifiedDaemon;
+      return {
+        account_id: "acct_new_1",
+        device_id: "dev_new_1",
+        device_name: "staging-box",
+        email: "newuser@orbyn.dev",
+        engine_url: "http://127.0.0.1:8080",
+        hub_url: "http://127.0.0.1:19090",
+        email_verified: true,
+      };
+    });
+
+    // Web bridge must reject native OPAQUE signup / verify-email cleanly.
+    const wb = createWebBridge({
+      standardMcpConfig: () => ({ command: "orbyn-compute", args: ["mcp"], json: "{}" }),
+      defaultMcpClients: () => [],
+      offlineSnapshot: () => signedOutDaemon,
+    });
+    await expect(
+      wb.signUpAccount({
+        email: "newuser@orbyn.dev",
+        password: "pw",
+        engine_url: "https://api.orbyn.dev",
+        hub_url: "https://compute.orbyn.dev",
+      }),
+    ).rejects.toThrow(/Desktop app required/i);
+    await expect(wb.verifyAccountEmail("K7QM-R4TW")).rejects.toThrow(/Desktop app required/i);
+    await expect(wb.resendVerificationEmail()).rejects.toThrow(/Desktop app required/i);
+
+    const onRefresh = vi.fn(async () => undefined);
+    const { rerender } = render(
+      <SettingsView
+        daemon={currentDaemon}
+        themeChoice="light"
+        darkTheme="dark"
+        onThemeChange={() => {}}
+        onDarkThemeChange={() => {}}
+        onRefreshDaemon={onRefresh}
+        initialSection="account"
+        bridgeApi={bridgeSignup}
+      />,
+    );
+
+    // Defaults to Sign In tab, switches to Create Account and back cleanly.
+    const signInTab = screen.getByRole("tab", { name: "Sign In" });
+    const createTab = screen.getByRole("tab", { name: "Create Account" });
+    expect(signInTab).toHaveAttribute("aria-selected", "true");
+    await userEvent.click(createTab);
+    expect(createTab).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByText("Create Orbyn Account")).toBeInTheDocument();
+
+    await userEvent.click(signInTab);
+    expect(screen.getByText("Sign In to Orbyn")).toBeInTheDocument();
+    await userEvent.click(createTab);
+
+    await userEvent.type(screen.getByLabelText("Email"), "newuser@orbyn.dev");
+    await userEvent.type(screen.getByLabelText("Password"), "unit14-secret-pw");
+    await userEvent.type(screen.getByLabelText("Invite Code (optional)"), "STAGING-42");
+    await userEvent.type(screen.getByLabelText("Device Name (optional)"), "staging-box");
+    await userEvent.clear(screen.getByLabelText("Engine URL"));
+    await userEvent.type(screen.getByLabelText("Engine URL"), "http://127.0.0.1:8080");
+    await userEvent.clear(screen.getByLabelText("Hub URL"));
+    await userEvent.type(screen.getByLabelText("Hub URL"), "http://127.0.0.1:19090");
+    await userEvent.click(screen.getByRole("button", { name: "Create Account" }));
+
+    expect(bridgeSignup.signUpAccount).toHaveBeenCalledWith({
+      email: "newuser@orbyn.dev",
+      password: "unit14-secret-pw",
+      engine_url: "http://127.0.0.1:8080",
+      hub_url: "http://127.0.0.1:19090",
+      device_name: "staging-box",
+      invite_code: "STAGING-42",
+    });
+
+    // Transitions to Verify Email step; Resend Code and Verify Email work cleanly.
+    expect(
+      await screen.findByText(/Enter the 8-character verification code sent to newuser@orbyn\.dev/i),
+    ).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "Resend Code" }));
+    expect(bridgeSignup.resendVerificationEmail).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText(/Sent a fresh 8-character verification code/i)).toBeInTheDocument();
+
+    await userEvent.type(screen.getByLabelText("Verification Code"), "K7QM-R4TW");
+    await userEvent.click(screen.getByRole("button", { name: "Verify Email" }));
+    expect(bridgeSignup.verifyAccountEmail).toHaveBeenCalledWith("K7QM-R4TW");
+
+    rerender(
+      <SettingsView
+        daemon={currentDaemon}
+        themeChoice="light"
+        darkTheme="dark"
+        onThemeChange={() => {}}
+        onDarkThemeChange={() => {}}
+        onRefreshDaemon={onRefresh}
+        initialSection="account"
+        bridgeApi={bridgeSignup}
+      />,
+    );
+    expect(await screen.findByText(/Email verified!/i)).toBeInTheDocument();
+    expect(screen.getByText("staging-box")).toBeInTheDocument();
+  });
 });

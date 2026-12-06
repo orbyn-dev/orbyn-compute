@@ -28,10 +28,10 @@ use compute_node::client::{
     StoredDeviceIdentity, redeem_pairing_code,
 };
 use compute_node::client_ops::{
-    LoginDeviceRequest, SubmitEncryptedShardsParams, collect_sync_dir,
+    LoginDeviceRequest, SignUpDeviceRequest, SubmitEncryptedShardsParams, collect_sync_dir,
     compute_workspace_fingerprint, load_saved_job_key, login_device, logout_device,
-    resolve_data_dir, scan_and_plan_test_run, submit_encrypted_shards_with_clients,
-    validate_scope_id,
+    resend_account_verification, resolve_data_dir, scan_and_plan_test_run, signup_device,
+    submit_encrypted_shards_with_clients, validate_scope_id, verify_account_email,
 };
 use compute_node::ipc::{DaemonState, send_ipc_request, serve_ipc};
 use compute_node::lan::{
@@ -90,6 +90,66 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     let json_mode = cli.json;
 
     match cli.command {
+        Commands::Signup(args) => {
+            let password = resolve_cli_password(args.password, &args.password_env, true)?;
+            let summary = signup_device(
+                &config_dir,
+                SignUpDeviceRequest {
+                    email: args.email,
+                    password: password.to_string(),
+                    engine_url: args.engine,
+                    hub_url: args.hub,
+                    device_name: args.device_name,
+                    invite_code: args.invite,
+                },
+            )
+            .await?;
+            print_output(
+                json_mode,
+                &serde_json::json!({
+                    "logged_in": summary.email_verified,
+                    "email_verified": summary.email_verified,
+                    "device_name": summary.device_name,
+                    "email": summary.email,
+                    "engine_url": summary.engine_url,
+                    "hub_url": summary.hub_url,
+                }),
+                &format!(
+                    "created pending account for {} — check your inbox and run `orbyn-compute verify-email --code <CODE>`",
+                    summary.email
+                ),
+            );
+        }
+        Commands::VerifyEmail(args) => {
+            if args.resend {
+                resend_account_verification(&config_dir).await?;
+                print_output(
+                    json_mode,
+                    &serde_json::json!({ "resent": true }),
+                    "sent a fresh verification code to your pending sign-up address",
+                );
+            } else {
+                let code = args.code.ok_or("provide --code <CODE> or --resend")?;
+                let summary = verify_account_email(&config_dir, &code).await?;
+                print_output(
+                    json_mode,
+                    &serde_json::json!({
+                        "logged_in": true,
+                        "email_verified": summary.email_verified,
+                        "account_id": summary.account_id,
+                        "device_id": summary.device_id,
+                        "device_name": summary.device_name,
+                        "email": summary.email,
+                        "engine_url": summary.engine_url,
+                        "hub_url": summary.hub_url,
+                    }),
+                    &format!(
+                        "verified email and signed in as {} (device {} on {})",
+                        summary.email, summary.device_id, summary.hub_url
+                    ),
+                );
+            }
+        }
         Commands::Login(args) => {
             let password = resolve_cli_password(args.password, &args.password_env, true)?;
             let summary = login_device(
@@ -2417,5 +2477,66 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unit14_signup_and_verify_email_cli_args_parse() {
+        let signup = Cli::try_parse_from([
+            "orbyn-compute",
+            "signup",
+            "--email",
+            "dev@orbyn.dev",
+            "--engine",
+            "http://127.0.0.1:8080",
+            "--hub",
+            "http://127.0.0.1:19090",
+            "--invite",
+            "INVITE-123",
+            "--device-name",
+            "workstation",
+        ])
+        .expect("parse signup");
+        match signup.command {
+            Commands::Signup(args) => {
+                assert_eq!(args.email, "dev@orbyn.dev");
+                assert_eq!(args.engine, "http://127.0.0.1:8080");
+                assert_eq!(args.hub, "http://127.0.0.1:19090");
+                assert_eq!(args.invite.as_deref(), Some("INVITE-123"));
+                assert_eq!(args.device_name.as_deref(), Some("workstation"));
+            }
+            other => panic!("expected Signup, got {other:?}"),
+        }
+
+        let verify = Cli::try_parse_from(["orbyn-compute", "verify-email", "--code", "K7QM-R4TW"])
+            .expect("parse verify-email --code");
+        match verify.command {
+            Commands::VerifyEmail(args) => {
+                assert_eq!(args.code.as_deref(), Some("K7QM-R4TW"));
+                assert!(!args.resend);
+            }
+            other => panic!("expected VerifyEmail, got {other:?}"),
+        }
+
+        let resend = Cli::try_parse_from(["orbyn-compute", "verify-email", "--resend"])
+            .expect("parse verify-email --resend");
+        match resend.command {
+            Commands::VerifyEmail(args) => {
+                assert!(args.code.is_none());
+                assert!(args.resend);
+            }
+            other => panic!("expected VerifyEmail, got {other:?}"),
+        }
+
+        assert!(Cli::try_parse_from(["orbyn-compute", "verify-email"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "orbyn-compute",
+                "verify-email",
+                "--code",
+                "ABCD-1234",
+                "--resend",
+            ])
+            .is_err()
+        );
     }
 }

@@ -17,11 +17,12 @@ use compute_node::cache::CasStore;
 use compute_node::client::{FileKeyStore, HubHttpClient, KeyStore, StoredDeviceIdentity};
 use compute_node::client_ops::{
     AuthSummary, DownloadArtifactsResult, JobArtifactEntry, LoginDeviceRequest,
-    SubmitEncryptedJobRequest, download_job_artifacts as save_job_artifacts, is_valid_scope_id,
-    list_job_artifacts as fetch_job_artifacts, load_saved_job_key as load_job_key_from_data_dir,
-    login_device, logout_device, resolve_artifact_output_dir,
-    scan_saved_job_ids as scan_job_ids_in_data_dir, submit_encrypted_job, validate_scope_id,
-    validate_single_job_request,
+    SignUpDeviceRequest, SubmitEncryptedJobRequest, download_job_artifacts as save_job_artifacts,
+    is_valid_scope_id, list_job_artifacts as fetch_job_artifacts, load_pending_signup_email,
+    load_saved_job_key as load_job_key_from_data_dir, login_device, logout_device,
+    resend_account_verification, resolve_artifact_output_dir,
+    scan_saved_job_ids as scan_job_ids_in_data_dir, signup_device, submit_encrypted_job,
+    validate_scope_id, validate_single_job_request, verify_account_email as verify_signup_email,
 };
 use compute_node::ipc::send_ipc_request;
 use compute_node::mcp_setup::{
@@ -341,7 +342,10 @@ fn empty_cache_status(policy: &NodePolicyFile) -> CacheStatusView {
     }
 }
 
-fn auth_view_from_identity(identity: Option<&StoredDeviceIdentity>) -> AuthStatusView {
+fn auth_view_from_identity(
+    identity: Option<&StoredDeviceIdentity>,
+    pending_signup_email: Option<String>,
+) -> AuthStatusView {
     match identity {
         Some(id) => AuthStatusView {
             logged_in: true,
@@ -350,9 +354,11 @@ fn auth_view_from_identity(identity: Option<&StoredDeviceIdentity>) -> AuthStatu
             device_name: Some(id.device_name.clone()),
             engine_url: Some(id.engine_url.clone()),
             hub_url: Some(id.hub_url.clone()),
+            pending_signup_email: None,
         },
         None => AuthStatusView {
             logged_in: false,
+            pending_signup_email,
             ..AuthStatusView::default()
         },
     }
@@ -380,7 +386,12 @@ fn build_offline_status(config_dir: &Path, fallback_data_dir: &Path) -> DaemonSt
     let active_budget = clamp_budget_to_host(&policy.active_budget, &capabilities);
     policy.sharing_enabled = false;
     let identity = load_identity_optional(config_dir).ok().flatten();
-    let auth = auth_view_from_identity(identity.as_ref());
+    let pending_email = if identity.is_none() {
+        load_pending_signup_email(config_dir)
+    } else {
+        None
+    };
+    let auth = auth_view_from_identity(identity.as_ref(), pending_email);
     let node_name = Some(effective_node_name(
         policy.node_name.as_deref(),
         auth.device_name.as_deref(),
@@ -410,7 +421,17 @@ pub async fn fetch_daemon_status(
     fallback_data_dir: &Path,
 ) -> DaemonStatusView {
     match send_ipc_request(endpoint, &LocalIpcRequest::GetDaemonStatus).await {
-        Ok(LocalIpcResponse::DaemonStatus { status }) => *status,
+        Ok(LocalIpcResponse::DaemonStatus { mut status }) => {
+            if !status.auth.logged_in && status.auth.pending_signup_email.is_none() {
+                let cfg = config_dir.to_path_buf();
+                status.auth.pending_signup_email =
+                    tokio::task::spawn_blocking(move || load_pending_signup_email(&cfg))
+                        .await
+                        .ok()
+                        .flatten();
+            }
+            *status
+        }
         _ => {
             let cfg = config_dir.to_path_buf();
             let data = fallback_data_dir.to_path_buf();
@@ -932,6 +953,49 @@ async fn logout(app: AppHandle, forget_keys: bool) -> Result<Option<String>, Str
 }
 
 #[tauri::command]
+async fn sign_up_account(
+    app: AppHandle,
+    email: String,
+    password: String,
+    engine_url: String,
+    hub_url: String,
+    device_name: Option<String>,
+    invite_code: Option<String>,
+) -> Result<AuthSummary, String> {
+    let summary = signup_device(
+        &default_config_dir(),
+        SignUpDeviceRequest {
+            email,
+            password,
+            engine_url,
+            hub_url,
+            device_name,
+            invite_code,
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    refresh_tray_status(&app).await;
+    Ok(summary)
+}
+
+#[tauri::command]
+async fn verify_account_email(app: AppHandle, code: String) -> Result<AuthSummary, String> {
+    let summary = verify_signup_email(&default_config_dir(), &code)
+        .await
+        .map_err(|e| e.to_string())?;
+    refresh_tray_status(&app).await;
+    Ok(summary)
+}
+
+#[tauri::command]
+async fn resend_verification_email() -> Result<(), String> {
+    resend_account_verification(&default_config_dir())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn sign_in_account(
     app: AppHandle,
     email: String,
@@ -1422,6 +1486,9 @@ pub fn run() {
             close_shell_session,
             prune_cache,
             logout,
+            sign_up_account,
+            verify_account_email,
+            resend_verification_email,
             sign_in_account,
             sign_out_account,
             create_pairing_code,

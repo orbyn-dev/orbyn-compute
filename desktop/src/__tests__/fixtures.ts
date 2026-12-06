@@ -3,8 +3,10 @@ import type { ComputeBridge } from "../lib/bridge";
 import type {
   DaemonStatusView,
   JobStatusResponse,
+  McpClientStatus,
   NodePolicyFile,
   RunJobRequest,
+  SignInAccountRequest,
 } from "../lib/types";
 
 export const GIB = 1024 ** 3;
@@ -134,6 +136,20 @@ export function makeMockBridge(
       cache: { ...initialStatus.cache, used_bytes: GIB },
     })),
     logout: vi.fn(async () => "signed out"),
+    signInAccount: vi.fn(async (req: SignInAccountRequest) => ({
+      account_id: "acct_01",
+      device_id: "dev_local_01",
+      device_name: req.device_name || "mac-studio",
+      email: req.email,
+      engine_url: req.engine_url,
+      hub_url: req.hub_url,
+    })),
+    signOutAccount: vi.fn(async () => "signed out"),
+    createPairingCode: vi.fn(async (_suggestedName?: string) => ({
+      code: "ABCD-2345",
+      expires_at_unix_ms: Date.now() + 60_000,
+      cli_command: "orbyn-compute pair --code ABCD-2345 --hub https://compute.orbyn.dev",
+    })),
     listFleetNodes: vi.fn(async () => ({ nodes: [] })),
     remoteControlNode: vi.fn(async () => undefined),
     remoteUpdateBudget: vi.fn(async () => undefined),
@@ -256,6 +272,56 @@ export function makeMockBridge(
         null,
         2,
       ),
+    })),
+    listMcpClients: vi.fn(async (): Promise<McpClientStatus[]> => [
+      {
+        id: "claude_desktop",
+        name: "Claude Desktop",
+        config_path: "~/Library/Application Support/Claude/claude_desktop_config.json",
+        detected: true,
+        configured: false,
+        detail: "Detected",
+      },
+      {
+        id: "cursor",
+        name: "Cursor",
+        config_path: "~/.cursor/mcp.json",
+        detected: true,
+        configured: true,
+        detail: "Configured",
+      },
+      {
+        id: "windsurf",
+        name: "Windsurf",
+        config_path: "~/.codeium/windsurf/mcp_config.json",
+        detected: false,
+        configured: false,
+        detail: "Not detected",
+      },
+      {
+        id: "antigravity",
+        name: "Antigravity",
+        config_path: "~/.gemini/antigravity/mcp_config.json",
+        detected: true,
+        configured: false,
+        detail: "Detected",
+      },
+    ]),
+    configureMcpClient: vi.fn(async (clientId: string): Promise<McpClientStatus> => ({
+      id: clientId,
+      name: clientId === "claude_desktop" ? "Claude Desktop" : clientId,
+      config_path: "~/.cursor/mcp.json",
+      detected: true,
+      configured: true,
+      detail: "Configured",
+    })),
+    removeMcpClient: vi.fn(async (clientId: string): Promise<McpClientStatus> => ({
+      id: clientId,
+      name: clientId === "cursor" ? "Cursor" : clientId,
+      config_path: "~/.cursor/mcp.json",
+      detected: true,
+      configured: false,
+      detail: "Detected",
     })),
     onPolicyUpdated: vi.fn(async () => () => undefined),
   };

@@ -1,8 +1,13 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../components/Icon";
-import { bridge, type ComputeBridge } from "../lib/bridge";
+import { bridge, isDemoPreview, isTauriRuntime, type ComputeBridge } from "../lib/bridge";
 import { CHOICES, type DarkTheme, type ThemeChoice } from "../lib/theme";
-import type { DaemonStatusView, McpConfigSnippet } from "../lib/types";
+import type {
+  CreatePairingCodeResponse,
+  DaemonStatusView,
+  McpClientStatus,
+  McpConfigSnippet,
+} from "../lib/types";
 
 export type SettingsSection = "account" | "appearance" | "mcp" | "about";
 
@@ -42,26 +47,106 @@ export function SettingsView({
   const [section, setSection] = useState<SettingsSection>(initialSection);
   const [find, setFind] = useState("");
   const [mcpConfig, setMcpConfig] = useState<McpConfigSnippet | null>(null);
+  const [mcpClients, setMcpClients] = useState<McpClientStatus[] | null>(null);
+  const [mcpLoading, setMcpLoading] = useState(false);
+  const [mcpError, setMcpError] = useState<string | null>(null);
+  const [mcpBusyId, setMcpBusyId] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [copiedPairCmd, setCopiedPairCmd] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [engineUrl, setEngineUrl] = useState("https://api.orbyn.dev");
+  const [hubUrl, setHubUrl] = useState("https://compute.orbyn.dev");
+  const [deviceName, setDeviceName] = useState("");
+
+  const [pairingSuggestedName, setPairingSuggestedName] = useState("");
+  const [pairingBusy, setPairingBusy] = useState(false);
+  const [pairing, setPairing] = useState<CreatePairingCodeResponse | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const authLockRef = useRef(false);
+  const pairingLockRef = useRef(false);
+  const pairingSeqRef = useRef(0);
+  const mcpWriteLockRef = useRef(false);
+  const mcpLoadSeqRef = useRef(0);
+  const copyMcpTimerRef = useRef<number | null>(null);
+  const copyPairTimerRef = useRef<number | null>(null);
+
+  const canWriteLocal = bridgeApi !== bridge || isTauriRuntime() || isDemoPreview();
+
+  const loadMcpClients = useCallback(async () => {
+    const seq = ++mcpLoadSeqRef.current;
+    setMcpLoading(true);
+    setMcpError(null);
+    try {
+      const clients = await bridgeApi.listMcpClients();
+      if (mcpLoadSeqRef.current === seq) {
+        setMcpClients(clients);
+      }
+    } catch (err) {
+      if (mcpLoadSeqRef.current === seq) {
+        setMcpError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (mcpLoadSeqRef.current === seq) {
+        setMcpLoading(false);
+      }
+    }
+  }, [bridgeApi]);
+
   useEffect(() => {
-    if (section !== "mcp" || mcpConfig) return;
+    if (section !== "mcp") return;
     let active = true;
-    void bridgeApi
-      .getMcpConfig()
-      .then((snippet) => {
-        if (active) setMcpConfig(snippet);
-      })
-      .catch((err) => {
-        if (active) setError(err instanceof Error ? err.message : String(err));
-      });
+    if (!mcpConfig) {
+      void bridgeApi
+        .getMcpConfig()
+        .then((snippet) => {
+          if (active) setMcpConfig(snippet);
+        })
+        .catch((err) => {
+          if (active) setError(err instanceof Error ? err.message : String(err));
+        });
+    }
+    if (mcpClients === null && !mcpLoading && !mcpError) {
+      void loadMcpClients();
+    }
     return () => {
       active = false;
     };
-  }, [bridgeApi, mcpConfig, section]);
+  }, [bridgeApi, loadMcpClients, mcpClients, mcpConfig, mcpError, mcpLoading, section]);
+
+  useEffect(() => {
+    if (!pairing) return;
+    setNowMs(Date.now());
+    if (Date.now() >= pairing.expires_at_unix_ms) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      const nextNow = Date.now();
+      setNowMs(nextNow);
+      if (nextNow >= pairing.expires_at_unix_ms) {
+        window.clearInterval(timer);
+      }
+    }, 1000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [pairing]);
+
+  useEffect(() => {
+    return () => {
+      if (copyMcpTimerRef.current !== null) {
+        window.clearTimeout(copyMcpTimerRef.current);
+      }
+      if (copyPairTimerRef.current !== null) {
+        window.clearTimeout(copyPairTimerRef.current);
+      }
+    };
+  }, []);
 
   const selectSection = (next: SettingsSection) => {
     setSection(next);
@@ -74,26 +159,150 @@ export function SettingsView({
     try {
       await navigator.clipboard.writeText(mcpConfig.json);
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1800);
+      if (copyMcpTimerRef.current !== null) {
+        window.clearTimeout(copyMcpTimerRef.current);
+      }
+      copyMcpTimerRef.current = window.setTimeout(() => {
+        setCopied(false);
+        copyMcpTimerRef.current = null;
+      }, 1800);
     } catch {
       setError("Clipboard permission unavailable in this environment.");
     }
   };
 
-  const handleLogout = async () => {
+  const handleCopyPairingCommand = async () => {
+    if (!pairing) return;
+    try {
+      await navigator.clipboard.writeText(pairing.cli_command);
+      setCopiedPairCmd(true);
+      if (copyPairTimerRef.current !== null) {
+        window.clearTimeout(copyPairTimerRef.current);
+      }
+      copyPairTimerRef.current = window.setTimeout(() => {
+        setCopiedPairCmd(false);
+        copyPairTimerRef.current = null;
+      }, 1800);
+    } catch {
+      setError("Clipboard permission unavailable in this environment.");
+    }
+  };
+
+  const handleSignIn = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (authLockRef.current) return;
+    authLockRef.current = true;
     setBusy(true);
     setError(null);
     setNotice(null);
     try {
-      const msg = await bridgeApi.logout(true);
+      const summary = await bridgeApi.signInAccount({
+        email: email.trim(),
+        password,
+        engine_url: engineUrl.trim(),
+        hub_url: hubUrl.trim(),
+        device_name: deviceName.trim() || undefined,
+      });
+      setPassword("");
+      await onRefreshDaemon();
+      setNotice(`Signed in as ${summary.email} (${summary.device_name}).`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      authLockRef.current = false;
+      setBusy(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    if (authLockRef.current) return;
+    authLockRef.current = true;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const msg = await bridgeApi.signOutAccount(true);
+      pairingSeqRef.current += 1;
+      setPairing(null);
       await onRefreshDaemon();
       setNotice(msg ?? "Signed out and cleared local device keys.");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      authLockRef.current = false;
       setBusy(false);
     }
   };
+
+  const handleCreatePairingCode = async () => {
+    if (pairingLockRef.current) return;
+    pairingLockRef.current = true;
+    const seq = ++pairingSeqRef.current;
+    setPairingBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const next = await bridgeApi.createPairingCode(pairingSuggestedName.trim() || undefined);
+      if (pairingSeqRef.current === seq) {
+        setPairing(next);
+        setCopiedPairCmd(false);
+        setNowMs(Date.now());
+      }
+    } catch (err) {
+      if (pairingSeqRef.current === seq) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      pairingLockRef.current = false;
+      setPairingBusy(false);
+    }
+  };
+
+  const handleConfigureMcpClient = async (clientId: string) => {
+    if (mcpWriteLockRef.current) return;
+    mcpWriteLockRef.current = true;
+    setMcpBusyId(clientId);
+    setError(null);
+    setNotice(null);
+    try {
+      const updated = await bridgeApi.configureMcpClient(clientId);
+      setMcpClients((prev) =>
+        prev ? prev.map((c) => (c.id === updated.id ? updated : c)) : [updated],
+      );
+      setNotice(`Configured Orbyn Compute MCP for ${updated.name}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      mcpWriteLockRef.current = false;
+      setMcpBusyId(null);
+    }
+  };
+
+  const handleRemoveMcpClient = async (clientId: string) => {
+    if (mcpWriteLockRef.current) return;
+    mcpWriteLockRef.current = true;
+    setMcpBusyId(clientId);
+    setError(null);
+    setNotice(null);
+    try {
+      const updated = await bridgeApi.removeMcpClient(clientId);
+      setMcpClients((prev) =>
+        prev ? prev.map((c) => (c.id === updated.id ? updated : c)) : [updated],
+      );
+      setNotice(`Removed Orbyn Compute MCP from ${updated.name}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      mcpWriteLockRef.current = false;
+      setMcpBusyId(null);
+    }
+  };
+
+  const mcpBusy = mcpBusyId !== null;
+
+  const pairingRemainingSecs = pairing
+    ? Math.max(0, Math.ceil((pairing.expires_at_unix_ms - nowMs) / 1000))
+    : 0;
 
   const auth = daemon?.auth;
   const query = find.trim().toLowerCase();
@@ -213,13 +422,71 @@ export function SettingsView({
                 ) : (
                   <div className="kv settings-row">
                     <span>Engine Connection</span>
-                    <b>Disconnected (sign in locally via CLI)</b>
+                    <b>Not connected</b>
                   </div>
                 )}
               </div>
 
               {auth?.logged_in ? (
                 <>
+                  <div className="bh">
+                    <b>Pair Another Machine</b>
+                    <span>Single-use 60-second bootstrap code (hashed with BLAKE3)</span>
+                  </div>
+                  <div className="card">
+                    <div className="pair-controls">
+                      <label className="pair-name-field">
+                        <span>Suggested Device Name (optional)</span>
+                        <input
+                          className="field"
+                          type="text"
+                          placeholder="e.g. linux-gpu-box"
+                          value={pairingSuggestedName}
+                          onChange={(e) => setPairingSuggestedName(e.target.value)}
+                          disabled={pairingBusy || !canWriteLocal}
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={pairingBusy || !canWriteLocal}
+                        onClick={() => void handleCreatePairingCode()}
+                      >
+                        <Icon name="key" small />
+                        {pairingBusy ? "Generating..." : "Generate 60s Pairing Code"}
+                      </button>
+                    </div>
+
+                    {pairing && (
+                      <div className="pair-result">
+                        <div className="pair-code-head">
+                          <code className="mono pair-code-value" aria-label="Pairing code">
+                            {pairing.code}
+                          </code>
+                          <span
+                            className={`pillx ${pairingRemainingSecs > 0 ? "on" : "amber"}`}
+                            aria-label="Pairing code countdown"
+                          >
+                            {pairingRemainingSecs > 0
+                              ? `Expires in ${pairingRemainingSecs}s`
+                              : "Expired"}
+                          </span>
+                          <button
+                            type="button"
+                            className="ghost"
+                            onClick={() => void handleCopyPairingCommand()}
+                          >
+                            <Icon name={copiedPairCmd ? "check2" : "copy"} small />
+                            {copiedPairCmd ? "Copied" : "Copy CLI Command"}
+                          </button>
+                        </div>
+                        <pre className="term" aria-label="Pairing CLI command">
+                          {pairing.cli_command}
+                        </pre>
+                      </div>
+                    )}
+                  </div>
+
                   <div className="bh">
                     <b>Device Session</b>
                     <span></span>
@@ -230,7 +497,7 @@ export function SettingsView({
                       <button
                         type="button"
                         className="danger"
-                        disabled={busy}
+                        disabled={busy || !canWriteLocal}
                         onClick={() => void handleLogout()}
                       >
                         <Icon name="key" small />
@@ -240,16 +507,98 @@ export function SettingsView({
                   </div>
                 </>
               ) : (
-                <div className="card">
-                  <p className="t2" style={{ fontSize: "var(--fs-12-5)" }}>
-                    Sign in via the CLI so OPAQUE authentication and Ed25519/X25519 device keys
-                    never pass through the WebView:
-                  </p>
-                  <pre className="term">
-                    orbyn-compute login --email you@example.com --engine https://api.orbyn.dev --hub
-                    https://compute.orbyn.dev
-                  </pre>
-                </div>
+                <>
+                  <div className="bh">
+                    <b>Sign In to Orbyn</b>
+                    <span>Runs OPAQUE login natively inside Rust; credentials are never stored in browser storage</span>
+                  </div>
+                  <form className="card auth-form" onSubmit={(e) => void handleSignIn(e)}>
+                    <div className="auth-form-grid">
+                      <label>
+                        <span>Email</span>
+                        <input
+                          className="field"
+                          type="email"
+                          required
+                          placeholder="you@example.com"
+                          value={email}
+                          onChange={(e) => setEmail(e.target.value)}
+                          disabled={busy || !canWriteLocal}
+                        />
+                      </label>
+                      <label>
+                        <span>Password</span>
+                        <input
+                          className="field"
+                          type="password"
+                          required
+                          placeholder="Account password"
+                          value={password}
+                          onChange={(e) => setPassword(e.target.value)}
+                          disabled={busy || !canWriteLocal}
+                        />
+                      </label>
+                      <label>
+                        <span>Engine URL</span>
+                        <input
+                          className="field mono"
+                          type="url"
+                          required
+                          value={engineUrl}
+                          onChange={(e) => setEngineUrl(e.target.value)}
+                          disabled={busy || !canWriteLocal}
+                        />
+                      </label>
+                      <label>
+                        <span>Hub URL</span>
+                        <input
+                          className="field mono"
+                          type="url"
+                          required
+                          value={hubUrl}
+                          onChange={(e) => setHubUrl(e.target.value)}
+                          disabled={busy || !canWriteLocal}
+                        />
+                      </label>
+                      <label className="auth-form-span">
+                        <span>Device Name (optional)</span>
+                        <input
+                          className="field"
+                          type="text"
+                          placeholder="e.g. mac-studio"
+                          value={deviceName}
+                          onChange={(e) => setDeviceName(e.target.value)}
+                          disabled={busy || !canWriteLocal}
+                        />
+                      </label>
+                    </div>
+                    <div className="auth-form-foot">
+                      <button
+                        type="submit"
+                        className="btn"
+                        disabled={busy || !canWriteLocal || !email.trim() || !password}
+                      >
+                        <Icon name="key" small />
+                        {busy ? "Signing in..." : "Sign In"}
+                      </button>
+                      {!canWriteLocal && (
+                        <span className="inline-note">
+                          Launch the desktop app to sign in.
+                        </span>
+                      )}
+                    </div>
+                  </form>
+
+                  <div className="card">
+                    <p className="t2" style={{ fontSize: "var(--fs-12-5)" }}>
+                      Or authenticate from a terminal using the CLI:
+                    </p>
+                    <pre className="term">
+                      orbyn-compute login --email you@example.com --engine https://api.orbyn.dev --hub
+                      https://compute.orbyn.dev
+                    </pre>
+                  </div>
+                </>
               )}
             </>
           )}
@@ -304,6 +653,85 @@ export function SettingsView({
 
           {section === "mcp" && (
             <>
+              <div className="bh">
+                <b>One-Click Agent Setup</b>
+                <span>Install Orbyn Compute MCP safely without touching existing servers</span>
+              </div>
+
+              <div className="card settings-card">
+                {mcpError ? (
+                  <div className="kv settings-row">
+                    <span>Could not inspect installed AI agents: {mcpError}</span>
+                    <button
+                      type="button"
+                      className="ghost"
+                      disabled={mcpLoading}
+                      onClick={() => void loadMcpClients()}
+                    >
+                      {mcpLoading ? "Retrying..." : "Retry"}
+                    </button>
+                  </div>
+                ) : mcpClients === null ? (
+                  <div className="kv settings-row">
+                    <span>Inspecting installed AI agents...</span>
+                  </div>
+                ) : (
+                  mcpClients.map((client) => {
+                    const rowBusy = mcpBusyId === client.id;
+                    const badgeClass = client.configured
+                      ? "pillx on"
+                      : client.detected
+                        ? "pillx amber"
+                        : "pillx";
+                    const badgeLabel = client.configured
+                      ? "Configured"
+                      : client.detected
+                        ? "Ready"
+                        : "Not detected";
+                    return (
+                      <div className="srow" key={client.id}>
+                        <div className="lab2">
+                          <div className="mcp-client-head">
+                            <b>{client.name}</b>
+                            <span className={badgeClass}>{badgeLabel}</span>
+                          </div>
+                          <small className="mono mcp-client-path">{client.config_path}</small>
+                        </div>
+                        <div className="ctrl">
+                          {client.configured ? (
+                            <button
+                              type="button"
+                              className="ghost"
+                              disabled={mcpBusy || !canWriteLocal}
+                              aria-label={`Remove ${client.name}`}
+                              onClick={() => void handleRemoveMcpClient(client.id)}
+                            >
+                              {rowBusy ? "Removing..." : "Remove"}
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn"
+                              disabled={mcpBusy || !canWriteLocal}
+                              aria-label={`Configure ${client.name}`}
+                              onClick={() => void handleConfigureMcpClient(client.id)}
+                            >
+                              {rowBusy ? "Configuring..." : "Configure"}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+
+              {!canWriteLocal && (
+                <span className="inline-note">
+                  Launch the desktop app to configure local agent MCP files.
+                </span>
+              )}
+
               <div className="bh">
                 <b>MCP Server Configuration</b>
                 <span>Connect AI coding agents via stdio or loopback HTTP</span>

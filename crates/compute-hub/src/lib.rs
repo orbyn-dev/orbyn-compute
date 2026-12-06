@@ -27,7 +27,7 @@ pub use auth::{
 pub use cas::CasStore;
 pub use config::{ConfigError, HubConfig};
 pub use error::HubError;
-pub use http::router;
+pub use http::{PairingRateLimiter, router};
 pub use ws::LiveNodes;
 
 /// Shared Hub application state passed to Axum handlers and background tasks.
@@ -40,6 +40,7 @@ pub struct HubState {
     pub live_nodes: Arc<LiveNodes>,
     pub scheduler_notify: Arc<Notify>,
     pub scoped_nonces: Arc<Mutex<ScopedNonceCache>>,
+    pub pairing_rate_limiter: Arc<Mutex<PairingRateLimiter>>,
     pub hub_started_at: Instant,
     pub hub_started_wall: DateTime<Utc>,
 }
@@ -60,6 +61,7 @@ impl HubState {
             live_nodes: Arc::new(LiveNodes::new()),
             scheduler_notify: Arc::new(Notify::new()),
             scoped_nonces: Arc::new(Mutex::new(ScopedNonceCache::default())),
+            pairing_rate_limiter: Arc::new(Mutex::new(PairingRateLimiter::default())),
             hub_started_at: Instant::now(),
             hub_started_wall: Utc::now(),
         }
@@ -108,7 +110,11 @@ pub async fn serve(config: HubConfig) -> Result<(), String> {
 
     let mut server_rx = shutdown_tx.subscribe();
     let server = std::future::IntoFuture::into_future(
-        axum::serve(listener, app).with_graceful_shutdown(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
             let _ = server_rx.wait_for(|done| *done).await;
         }),
     );

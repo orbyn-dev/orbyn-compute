@@ -11,9 +11,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use compute_contracts::{
-    ApiError, CasMissingRequest, CasMissingResponse, JobListResponse, JobPriority,
-    JobStatusResponse, LogsPageResponse, NodeBudget, NodeControlAction, NodeListResponse,
-    QueueStatusResponse, RegisterScopedWorkerRequest, RemoteBudgetUpdateRequest,
+    ApiError, CasMissingRequest, CasMissingResponse, CreatePairingCodeRequest,
+    CreatePairingCodeResponse, JobListResponse, JobPriority, JobStatusResponse, LogsPageResponse,
+    NodeBudget, NodeControlAction, NodeListResponse, QueueStatusResponse, RedeemPairingCodeRequest,
+    RedeemPairingCodeResponse, RegisterScopedWorkerRequest, RemoteBudgetUpdateRequest,
     RemoteNodeControlRequest, ScopedWorkerCert, ScopedWorkerView, SubmitJobRequest,
     SubmitJobResponse, UpdateJobPriorityRequest,
 };
@@ -988,6 +989,13 @@ impl HubHttpClient {
         Ok(())
     }
 
+    pub async fn create_pairing_code(
+        &self,
+        req: &CreatePairingCodeRequest,
+    ) -> Result<CreatePairingCodeResponse, NodeError> {
+        self.post_json("/v1/pairing/codes", req).await
+    }
+
     async fn get_json<R: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<R, NodeError> {
         let resp = self
             .client
@@ -1042,6 +1050,7 @@ impl HubHttpClient {
         }
         Ok(serde_json::from_slice(&body)?)
     }
+
     fn cas_path(path: &str, scope: Option<&str>) -> Result<String, NodeError> {
         let Some(scope_id) = scope.filter(|s| !s.is_empty()) else {
             return Ok(path.to_owned());
@@ -1094,6 +1103,35 @@ impl HubHttpClient {
         }
         Ok(body)
     }
+}
+
+/// Unauthenticated bootstrap helper redeeming a single-use 60-second pairing code from a Hub.
+pub async fn redeem_pairing_code(
+    hub_url: &str,
+    code: &str,
+) -> Result<RedeemPairingCodeResponse, NodeError> {
+    let trimmed_code = code.trim();
+    if trimmed_code.is_empty() {
+        return Err(NodeError::InvalidInput(
+            "pairing code must not be empty".into(),
+        ));
+    }
+    let (client, base) = build_http_client(hub_url.trim().trim_end_matches('/'))?;
+    let payload = serde_json::to_vec(&RedeemPairingCodeRequest {
+        code: trimmed_code.to_owned(),
+    })?;
+    let resp = client
+        .post(format!("{base}/v1/pairing/redeem"))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(payload)
+        .send()
+        .await
+        .map_err(|e| NodeError::Transport(e.to_string()))?;
+    let (status, body) = read_bounded_response(resp).await?;
+    if !(200..300).contains(&status) {
+        return Err(map_server_error(status, &body));
+    }
+    Ok(serde_json::from_slice(&body)?)
 }
 
 impl CasTransport for HubHttpClient {

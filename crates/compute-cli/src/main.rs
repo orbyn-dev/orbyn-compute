@@ -23,11 +23,11 @@ use compute_node::cache::CasStore;
 use compute_node::client::{
     CasTransport, EngineAuthClient, FileKeyStore, FilePeerCache, HttpEngineClient, HubHttpClient,
     KeyStore, ScopedHubCasClient, ScopedTrustedPeer, ScopedWorkerCredentialsFile,
-    StoredDeviceIdentity,
+    StoredDeviceIdentity, redeem_pairing_code,
 };
 use compute_node::client_ops::{
-    SubmitEncryptedShardsParams, collect_sync_dir, load_saved_job_key, resolve_data_dir,
-    submit_encrypted_shards_with_clients,
+    LoginDeviceRequest, SubmitEncryptedShardsParams, collect_sync_dir, load_saved_job_key,
+    login_device, logout_device, resolve_data_dir, submit_encrypted_shards_with_clients,
 };
 use compute_node::ipc::{DaemonState, send_ipc_request, serve_ipc};
 use compute_node::lan::{
@@ -84,37 +84,93 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
 
     match cli.command {
         Commands::Login(args) => {
-            let password = match args.password {
-                Some(pw) => pw,
-                None => std::env::var(&args.password_env).map_err(|_| {
-                    format!(
-                        "provide --password or set environment variable {}",
-                        args.password_env
-                    )
-                })?,
-            };
-            let device_name = args
-                .device_name
-                .unwrap_or_else(|| format!("orbyn-{}", std::env::consts::OS));
-            let client = HttpEngineClient::new(&args.engine)?;
-            let identity = client
-                .login(&args.email, &password, &device_name, &args.hub)
-                .await?;
-            let store = FileKeyStore::new(&keystore_path);
-            store.save(&identity)?;
+            let password = resolve_cli_password(args.password, &args.password_env, true)?;
+            let summary = login_device(
+                &config_dir,
+                LoginDeviceRequest {
+                    email: args.email,
+                    password: password.to_string(),
+                    engine_url: args.engine,
+                    hub_url: args.hub,
+                    device_name: args.device_name,
+                },
+            )
+            .await?;
             print_output(
                 json_mode,
                 &serde_json::json!({
                     "logged_in": true,
-                    "account_id": identity.account_id,
-                    "device_id": identity.device_id,
-                    "device_name": identity.device_name,
-                    "engine_url": identity.engine_url,
-                    "hub_url": identity.hub_url,
+                    "account_id": summary.account_id,
+                    "device_id": summary.device_id,
+                    "device_name": summary.device_name,
+                    "email": summary.email,
+                    "engine_url": summary.engine_url,
+                    "hub_url": summary.hub_url,
                 }),
                 &format!(
                     "signed in as {} (device {} on {})",
-                    identity.email, identity.device_id, identity.hub_url
+                    summary.email, summary.device_id, summary.hub_url
+                ),
+            );
+        }
+        Commands::Pair(args) => {
+            let pre_resolved =
+                resolve_non_interactive_password(args.password.clone(), &args.password_env)?;
+            if pre_resolved.is_none() && !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                return Err(format!(
+                    "provide --password or set environment variable {} before redeeming a pairing code",
+                    args.password_env
+                )
+                .into());
+            }
+            let redeemed = redeem_pairing_code(&args.hub, &args.code).await?;
+            let password = match pre_resolved {
+                Some(pw) => pw,
+                None => {
+                    eprintln!(
+                        "Pairing machine with {} on {} (hub: {})",
+                        redeemed.account_email, redeemed.engine_url, redeemed.hub_url
+                    );
+                    resolve_cli_password(None, &args.password_env, true)?
+                }
+            };
+            let summary = login_device(
+                &config_dir,
+                LoginDeviceRequest {
+                    email: redeemed.account_email,
+                    password: password.to_string(),
+                    engine_url: redeemed.engine_url,
+                    hub_url: redeemed.hub_url,
+                    device_name: args.device_name.or(redeemed.suggested_name),
+                },
+            )
+            .await?;
+            let mut initialized_policy = false;
+            if !policy_path.exists() {
+                let mgr =
+                    PolicyManager::load_or_init(policy_path.clone(), &data_dir.to_string_lossy())?;
+                let snap = mgr.snapshot().await;
+                let role: DeviceRole = args.role.into();
+                let _ = mgr
+                    .update_local_ceiling(role, snap.ceiling, Some(role.can_share()), None)
+                    .await?;
+                initialized_policy = true;
+            }
+            print_output(
+                json_mode,
+                &serde_json::json!({
+                    "paired": true,
+                    "account_id": summary.account_id,
+                    "device_id": summary.device_id,
+                    "device_name": summary.device_name,
+                    "email": summary.email,
+                    "engine_url": summary.engine_url,
+                    "hub_url": summary.hub_url,
+                    "policy_initialized": initialized_policy,
+                }),
+                &format!(
+                    "paired machine as {} (device {} on {})",
+                    summary.email, summary.device_id, summary.hub_url
                 ),
             );
         }
@@ -148,17 +204,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
         }
         Commands::Logout(args) => {
-            let store = FileKeyStore::new(&keystore_path);
-            if args.forget {
-                store.clear()?;
-            }
-            let _ = send_ipc_request(
-                &ipc_endpoint,
-                &LocalIpcRequest::Logout {
-                    forget_keys: args.forget,
-                },
-            )
-            .await;
+            let _ = logout_device(&config_dir, &ipc_endpoint, args.forget).await?;
             print_output(
                 json_mode,
                 &serde_json::json!({ "logged_out": true, "keys_forgotten": args.forget }),
@@ -1555,6 +1601,42 @@ fn format_nodes_human(nodes: &[RegisteredNode]) -> String {
     lines.join("\n")
 }
 
+fn resolve_non_interactive_password(
+    flag: Option<String>,
+    password_env: &str,
+) -> Result<Option<zeroize::Zeroizing<String>>, Box<dyn std::error::Error>> {
+    if let Some(pw) = flag {
+        return Ok(Some(zeroize::Zeroizing::new(pw)));
+    }
+    if let Ok(pw) = std::env::var(password_env)
+        && !pw.is_empty()
+    {
+        return Ok(Some(zeroize::Zeroizing::new(pw)));
+    }
+    Ok(None)
+}
+
+fn resolve_cli_password(
+    flag: Option<String>,
+    password_env: &str,
+    allow_prompt: bool,
+) -> Result<zeroize::Zeroizing<String>, Box<dyn std::error::Error>> {
+    if let Some(pw) = resolve_non_interactive_password(flag, password_env)? {
+        return Ok(pw);
+    }
+    if allow_prompt && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        eprint!("Orbyn account password: ");
+        std::io::stderr().flush()?;
+        let mut line = zeroize::Zeroizing::new(String::new());
+        std::io::stdin().read_line(&mut line)?;
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_owned();
+        if !trimmed.is_empty() {
+            return Ok(zeroize::Zeroizing::new(trimmed));
+        }
+    }
+    Err(format!("provide --password or set environment variable {password_env}").into())
+}
+
 fn print_output<T: Serialize>(json_mode: bool, value: &T, human_text: &str) {
     if json_mode {
         if let Ok(text) = serde_json::to_string_pretty(value) {
@@ -1567,8 +1649,44 @@ fn print_output<T: Serialize>(json_mode: bool, value: &T, human_text: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::format_nodes_human;
+    use super::{format_nodes_human, resolve_cli_password};
+    use crate::cli::{Cli, CliRole, Commands};
+    use clap::Parser;
     use compute_contracts::{DeviceRole, NodeBudget, NodeCapabilities, NodeStatus, RegisteredNode};
+
+    #[test]
+    fn pair_cli_args_parse_and_resolve_password() {
+        let cli = Cli::try_parse_from([
+            "orbyn-compute",
+            "pair",
+            "--code",
+            "ABCD-2345",
+            "--hub",
+            "http://127.0.0.1:8080",
+            "--device-name",
+            "gpu-rig",
+            "--role",
+            "node",
+        ])
+        .expect("parse pair args");
+        match cli.command {
+            Commands::Pair(args) => {
+                assert_eq!(args.code, "ABCD-2345");
+                assert_eq!(args.hub, "http://127.0.0.1:8080");
+                assert_eq!(args.device_name.as_deref(), Some("gpu-rig"));
+                assert!(matches!(args.role, CliRole::Node));
+            }
+            other => panic!("expected Pair, got {other:?}"),
+        }
+
+        assert_eq!(
+            resolve_cli_password(Some("pw".into()), "UNUSED_ENV", false)
+                .expect("flag pw")
+                .as_str(),
+            "pw"
+        );
+        assert!(resolve_cli_password(None, "ORBYN_MISSING_PW_VAR_9999", false).is_err());
+    }
 
     #[test]
     fn format_nodes_human_includes_name_status_role_cpu_mem_and_leases() {

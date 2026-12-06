@@ -24,6 +24,10 @@ pub enum HubError {
     PayloadTooLarge(&'static str),
     #[error("item not found")]
     NotFound,
+    #[error("{0}")]
+    Gone(&'static str),
+    #[error("rate limit exceeded; retry after {retry_after_secs}s")]
+    RateLimited { retry_after_secs: u64 },
     #[error("node is currently offline")]
     NodeOffline,
     #[error("lease {got} superseded (active lease: {expected:?})")]
@@ -85,6 +89,23 @@ impl IntoResponse for HubError {
                 StatusCode::NOT_FOUND,
                 ApiError::new("not_found", "The requested resource was not found."),
             ),
+            Self::Gone(msg) => api_error(
+                StatusCode::GONE,
+                ApiError::new("pairing_code_unavailable", msg),
+            ),
+            Self::RateLimited { retry_after_secs } => {
+                let mut resp = api_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    ApiError::new(
+                        "rate_limited",
+                        format!("Too many pairing attempts; retry in {retry_after_secs}s."),
+                    ),
+                );
+                if let Ok(val) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+                    resp.headers_mut().insert(header::RETRY_AFTER, val);
+                }
+                resp
+            }
             Self::NodeOffline => api_error(
                 StatusCode::CONFLICT,
                 ApiError::new(

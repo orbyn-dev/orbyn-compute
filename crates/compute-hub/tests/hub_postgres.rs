@@ -12,13 +12,14 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Utc;
 use compute_contracts::{
-    ActiveLeaseRef, CasDigest, CasMissingRequest, CasMissingResponse, DeviceRole, FailurePolicy,
-    JobKind, JobListResponse, JobPriority, JobSpec, JobState, JobStatusResponse, LogsPageResponse,
-    NodeBudget, NodeCapabilities, NodeClientMessage, NodeConnectProof, NodeControlAction,
-    NodeListResponse, NodeServerMessage, NodeStatus, PolitenessMode, QueueStatusResponse,
-    RemoteBudgetUpdateRequest, RemoteNodeControlRequest, RetryPolicy, SandboxKind,
-    ShardConstraints, ShardEdge, ShardSpec, ShardState, SubmitJobRequest, SubmitJobResponse,
-    UpdateJobPriorityRequest, WrappedKeyEnvelope,
+    ActiveLeaseRef, CasDigest, CasMissingRequest, CasMissingResponse, CreatePairingCodeRequest,
+    CreatePairingCodeResponse, DeviceRole, FailurePolicy, JobKind, JobListResponse, JobPriority,
+    JobSpec, JobState, JobStatusResponse, LogsPageResponse, NodeBudget, NodeCapabilities,
+    NodeClientMessage, NodeConnectProof, NodeControlAction, NodeListResponse, NodeServerMessage,
+    NodeStatus, PolitenessMode, QueueStatusResponse, RedeemPairingCodeRequest,
+    RedeemPairingCodeResponse, RemoteBudgetUpdateRequest, RemoteNodeControlRequest, RetryPolicy,
+    SandboxKind, ShardConstraints, ShardEdge, ShardSpec, ShardState, SubmitJobRequest,
+    SubmitJobResponse, UpdateJobPriorityRequest, WrappedKeyEnvelope,
 };
 use compute_crypto::{DeviceKeys, MAX_CHUNK_BYTES, sign_connect_proof};
 use compute_hub::{
@@ -85,7 +86,7 @@ async fn setup_clean_db() -> (String, PgPool) {
     let pool = connect_pool(&cfg).await.expect("connect pool");
     migrate(&pool).await.expect("migrate");
     sqlx::query(
-        "TRUNCATE nodes, jobs, account_queue_state, cas_objects, cas_scoped_objects, shard_duration_stats, action_cache RESTART IDENTITY CASCADE",
+        "TRUNCATE nodes, jobs, account_queue_state, cas_objects, cas_scoped_objects, shard_duration_stats, action_cache, pairing_codes RESTART IDENTITY CASCADE",
     )
     .execute(&pool)
     .await
@@ -109,11 +110,14 @@ async fn start_hub_with_config(cfg: HubConfig, pool: PgPool) -> TestHub {
 
     let mut srv_rx = shutdown_tx.subscribe();
     tokio::spawn(async move {
-        let _ = axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                let _ = srv_rx.wait_for(|d| *d).await;
-            })
-            .await;
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = srv_rx.wait_for(|d| *d).await;
+        })
+        .await;
     });
 
     TestHub {
@@ -2599,4 +2603,157 @@ async fn unit7_queue_cross_account_isolation_and_waiting_promotion() {
     );
 
     let _ = ws1.close(None).await;
+}
+
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn unit9_pairing_codes_single_use_hash_expiry_and_rate_limit() {
+    let _guard = db_guard().lock().await;
+    let (url, pool) = setup_clean_db().await;
+    let hub = start_hub_with_config(
+        test_config(url, temp_cas_dir("unit9-pairing")),
+        pool.clone(),
+    )
+    .await;
+    let client = reqwest::Client::new();
+
+    let _sub = register_device(&hub.verifier, "tok-pair", "acct-pair", "mac-local");
+
+    // 1. Unauthenticated creation must return 401.
+    let unauth = client
+        .post(format!("{}/v1/pairing/codes", hub.base_url))
+        .json(&CreatePairingCodeRequest {
+            engine_url: "https://orbyn.dev".into(),
+            hub_url: hub.base_url.clone(),
+            account_email: "User@Orbyn.dev".into(),
+            suggested_name: Some("workstation-1".into()),
+        })
+        .send()
+        .await
+        .expect("unauth create");
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Authenticated creation stores ONLY BLAKE3 hash (no plaintext code in DB).
+    let created_resp = client
+        .post(format!("{}/v1/pairing/codes", hub.base_url))
+        .bearer_auth("tok-pair")
+        .json(&CreatePairingCodeRequest {
+            engine_url: "https://orbyn.dev".into(),
+            hub_url: hub.base_url.clone(),
+            account_email: "User@Orbyn.dev".into(),
+            suggested_name: Some("workstation-1".into()),
+        })
+        .send()
+        .await
+        .expect("create pairing code");
+    assert_eq!(created_resp.status(), StatusCode::CREATED);
+    let created: CreatePairingCodeResponse = created_resp.json().await.expect("create json");
+    assert_eq!(created.code.len(), 9);
+    assert!(created.cli_command.contains(&created.code));
+    assert!(created.cli_command.contains(&hub.base_url));
+    assert!(created.expires_at_unix_ms > Utc::now().timestamp_millis());
+
+    let normalized = db::normalize_pairing_code(&created.code).expect("normalize code");
+    let expected_hash = db::hash_pairing_code(&normalized);
+    let stored_hashes: Vec<String> = sqlx::query_scalar("SELECT code_hash FROM pairing_codes")
+        .fetch_all(&pool)
+        .await
+        .expect("fetch hashes");
+    assert_eq!(stored_hashes, vec![expected_hash.clone()]);
+    assert_ne!(stored_hashes[0], created.code);
+    assert_ne!(stored_hashes[0], normalized);
+
+    // 3. Valid unauthenticated redeem succeeds once (and accepts lowercase without dash).
+    let first_redeem = client
+        .post(format!("{}/v1/pairing/redeem", hub.base_url))
+        .json(&RedeemPairingCodeRequest {
+            code: normalized.to_lowercase(),
+        })
+        .send()
+        .await
+        .expect("first redeem");
+    assert_eq!(first_redeem.status(), StatusCode::OK);
+    let redeemed: RedeemPairingCodeResponse = first_redeem.json().await.expect("redeem json");
+    assert_eq!(redeemed.account_email, "user@orbyn.dev");
+    assert_eq!(redeemed.engine_url, "https://orbyn.dev");
+    assert_eq!(redeemed.hub_url, hub.base_url);
+    assert_eq!(redeemed.suggested_name.as_deref(), Some("workstation-1"));
+
+    // 4. Second redeem of the same single-use code fails cleanly with 410 Gone.
+    let replay = client
+        .post(format!("{}/v1/pairing/redeem", hub.base_url))
+        .json(&RedeemPairingCodeRequest {
+            code: created.code.clone(),
+        })
+        .send()
+        .await
+        .expect("replay redeem");
+    assert_eq!(replay.status(), StatusCode::GONE);
+
+    // 5. Expired code cannot be redeemed (410 Gone).
+    let created_expired: CreatePairingCodeResponse = client
+        .post(format!("{}/v1/pairing/codes", hub.base_url))
+        .bearer_auth("tok-pair")
+        .json(&CreatePairingCodeRequest {
+            engine_url: "https://orbyn.dev".into(),
+            hub_url: hub.base_url.clone(),
+            account_email: "user@orbyn.dev".into(),
+            suggested_name: None,
+        })
+        .send()
+        .await
+        .expect("create second code")
+        .json()
+        .await
+        .expect("create second json");
+    let expired_hash = db::hash_pairing_code(
+        &db::normalize_pairing_code(&created_expired.code).expect("normalize expired"),
+    );
+    sqlx::query(
+        "UPDATE pairing_codes SET expires_at = NOW() - INTERVAL '1 second' WHERE code_hash = $1",
+    )
+    .bind(&expired_hash)
+    .execute(&pool)
+    .await
+    .expect("expire code");
+    let expired_redeem = client
+        .post(format!("{}/v1/pairing/redeem", hub.base_url))
+        .json(&RedeemPairingCodeRequest {
+            code: created_expired.code,
+        })
+        .send()
+        .await
+        .expect("redeem expired");
+    assert_eq!(expired_redeem.status(), StatusCode::GONE);
+
+    // 6. Unknown valid-format code fails cleanly with 404 Not Found.
+    let unknown = client
+        .post(format!("{}/v1/pairing/redeem", hub.base_url))
+        .json(&RedeemPairingCodeRequest {
+            code: "ZZZZ-ZZZZ".into(),
+        })
+        .send()
+        .await
+        .expect("redeem unknown");
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+
+    // 7. Exceeding per-IP rate limit (10 attempts / 60s) returns 429 Too Many Requests.
+    // We already sent 4 redeem requests above from loopback; 6 more succeed (404), 7th hits 429.
+    let mut hit_rate_limit = false;
+    for _ in 0..8 {
+        let resp = client
+            .post(format!("{}/v1/pairing/redeem", hub.base_url))
+            .json(&RedeemPairingCodeRequest {
+                code: "0000-0000".into(),
+            })
+            .send()
+            .await
+            .expect("rate limit probe");
+        if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+            hit_rate_limit = true;
+            assert!(resp.headers().get("retry-after").is_some());
+            break;
+        }
+    }
+    assert!(hit_rate_limit, "expected 429 rate limit on pairing redeem");
 }

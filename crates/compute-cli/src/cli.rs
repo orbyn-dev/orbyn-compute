@@ -38,6 +38,8 @@ pub struct Cli {
 pub enum Commands {
     /// Sign in to Orbyn Engine via OPAQUE and register this compute device.
     Login(LoginArgs),
+    /// Pair this machine using a 60-second single-use pairing code from another signed-in device.
+    Pair(PairArgs),
     /// List or manage trusted devices on your Orbyn account.
     Devices(DevicesArgs),
     /// Sign out locally (and optionally forget device keys).
@@ -154,6 +156,28 @@ pub struct LoginArgs {
     pub password_env: String,
     #[arg(long)]
     pub device_name: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct PairArgs {
+    /// 8-character pairing code (`XXXX-XXXX`) generated in the Desktop app.
+    #[arg(long)]
+    pub code: String,
+    /// Compute Hub base URL.
+    #[arg(long, default_value = "https://compute.orbyn.dev")]
+    pub hub: String,
+    /// Account password (omit to read from --password-env or interactive prompt).
+    #[arg(long)]
+    pub password: Option<String>,
+    /// Environment variable containing the account password.
+    #[arg(long, default_value = "ORBYN_PASSWORD")]
+    pub password_env: String,
+    /// Optional device name override shown in Fleet.
+    #[arg(long)]
+    pub device_name: Option<String>,
+    /// Node role if initializing a missing `node-policy.toml`.
+    #[arg(long, value_enum, default_value_t = CliRole::Both)]
+    pub role: CliRole,
 }
 
 #[derive(Args, Debug)]

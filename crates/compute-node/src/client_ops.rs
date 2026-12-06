@@ -2,24 +2,28 @@
 //! decrypted artifacts, and managing local job-key persistence across CLI and Desktop.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use compute_contracts::{
-    FailurePolicy, JobKind, JobPriority, JobSpec, JobStatusResponse, RetryPolicy, SandboxKind,
-    ShardConstraints, ShardEdge, ShardSpec, SubmitJobResponse,
+    FailurePolicy, JobKind, JobPriority, JobSpec, JobStatusResponse, LocalIpcRequest,
+    LocalIpcResponse, RetryPolicy, SandboxKind, ShardConstraints, ShardEdge, ShardSpec,
+    SubmitJobResponse,
 };
 use compute_crypto::{JobKey, ManifestInputFile};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::client::{
     CasTransport, EngineAuthClient, FileJobKeyStore, FileKeyStore, FilePeerCache, HttpEngineClient,
-    HubHttpClient, KeyStore, StoredDeviceIdentity,
+    HubHttpClient, KeyStore, StoredDeviceIdentity, validate_base_url,
 };
 use crate::error::NodeError;
-use crate::policy::load_policy;
+use crate::ipc::send_ipc_request;
+use crate::policy::{load_policy, validate_node_name};
 use crate::worker::{
     DownloadedShardArtifacts, EncryptedShardCommand, EnginePeerResolver, PeerKeyResolver,
     download_and_verify_artifacts_with_keys, fetch_and_verify_entry_chunks, prepare_and_upload_job,
@@ -841,6 +845,153 @@ pub async fn download_job_artifacts(
     })
 }
 
+/// Credentials and endpoints needed to authenticate and register this machine.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct LoginDeviceRequest {
+    pub email: String,
+    pub password: String,
+    pub engine_url: String,
+    pub hub_url: String,
+    pub device_name: Option<String>,
+}
+
+impl fmt::Debug for LoginDeviceRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoginDeviceRequest")
+            .field("email", &self.email)
+            .field("password", &"[REDACTED]")
+            .field("engine_url", &self.engine_url)
+            .field("hub_url", &self.hub_url)
+            .field("device_name", &self.device_name)
+            .finish()
+    }
+}
+
+/// Non-secret authenticated session summary returned to CLI/Desktop callers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthSummary {
+    pub account_id: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub email: String,
+    pub engine_url: String,
+    pub hub_url: String,
+}
+
+fn normalize_and_validate_login_inputs(
+    req: &LoginDeviceRequest,
+) -> Result<(String, String, String, String), NodeError> {
+    let email = req.email.trim().to_ascii_lowercase();
+    if email.is_empty()
+        || email.len() > 320
+        || !email.contains('@')
+        || email.chars().any(char::is_control)
+    {
+        return Err(NodeError::InvalidInput(
+            "account email must be a valid email address".into(),
+        ));
+    }
+    if req.password.is_empty() {
+        return Err(NodeError::InvalidInput("password must not be empty".into()));
+    }
+    let engine_url = validate_base_url(req.engine_url.trim())?
+        .as_str()
+        .trim_end_matches('/')
+        .to_owned();
+    let hub_url = validate_base_url(req.hub_url.trim())?
+        .as_str()
+        .trim_end_matches('/')
+        .to_owned();
+    let default_name = format!("orbyn-{}", std::env::consts::OS);
+    let device_name = match req
+        .device_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => validate_node_name(raw)?,
+        None => validate_node_name(&default_name)?,
+    };
+    Ok((email, engine_url, hub_url, device_name))
+}
+
+/// Authenticates via OPAQUE + Ed25519/X25519 registration and saves `identity.json` (`0600`)
+/// inside `config_dir` via a blocking worker thread.
+pub async fn login_device(
+    config_dir: &Path,
+    req: LoginDeviceRequest,
+) -> Result<AuthSummary, NodeError> {
+    let engine_url_raw = req.engine_url.trim().trim_end_matches('/').to_owned();
+    validate_base_url(&engine_url_raw)?;
+    let engine = HttpEngineClient::new(&engine_url_raw)?;
+    login_device_with_client(config_dir, &engine, req).await
+}
+
+/// Testable core of [`login_device`] accepting an injected [`EngineAuthClient`].
+pub async fn login_device_with_client(
+    config_dir: &Path,
+    engine: &dyn EngineAuthClient,
+    req: LoginDeviceRequest,
+) -> Result<AuthSummary, NodeError> {
+    let (email, _engine_url, hub_url, device_name) = normalize_and_validate_login_inputs(&req)?;
+    let identity = engine
+        .login(&email, &req.password, &device_name, &hub_url)
+        .await?;
+
+    let summary = AuthSummary {
+        account_id: identity.account_id.clone(),
+        device_id: identity.device_id.clone(),
+        device_name: identity.device_name.clone(),
+        email: identity.email.clone(),
+        engine_url: identity.engine_url.clone(),
+        hub_url: identity.hub_url.clone(),
+    };
+
+    let keystore_path = config_dir.join("identity.json");
+    run_blocking_io("save device identity", move || {
+        FileKeyStore::new(keystore_path).save(&identity)
+    })
+    .await?;
+
+    Ok(summary)
+}
+
+/// Signs out the current session, notifies the running local daemon IPC if reachable, and
+/// clears `identity.json` on disk via a blocking worker thread when `forget_keys` is true.
+pub async fn logout_device(
+    config_dir: &Path,
+    ipc_endpoint: &str,
+    forget_keys: bool,
+) -> Result<Option<String>, NodeError> {
+    let ipc_res = send_ipc_request(ipc_endpoint, &LocalIpcRequest::Logout { forget_keys }).await;
+    match ipc_res {
+        Ok(LocalIpcResponse::Ok { message }) => {
+            if forget_keys {
+                let keystore_path = config_dir.join("identity.json");
+                run_blocking_io("clear device identity", move || {
+                    FileKeyStore::new(keystore_path).clear()
+                })
+                .await?;
+            }
+            Ok(message)
+        }
+        Ok(LocalIpcResponse::Error { error }) => Err(NodeError::Ipc(error.message)),
+        Ok(other) => Err(NodeError::Ipc(format!(
+            "unexpected IPC response: {other:?}"
+        ))),
+        Err(_ipc_err) => {
+            if forget_keys {
+                let keystore_path = config_dir.join("identity.json");
+                run_blocking_io("clear device identity", move || {
+                    FileKeyStore::new(keystore_path).clear()
+                })
+                .await?;
+            }
+            Ok(Some("signed out locally".to_owned()))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1151,5 +1302,107 @@ mod tests {
                 .count(),
             MAX_INLINE_PREVIEWS
         );
+    }
+
+    struct StubAuthClient {
+        expected_email: String,
+    }
+
+    impl EngineAuthClient for StubAuthClient {
+        fn login<'a>(
+            &'a self,
+            email: &'a str,
+            _password: &'a str,
+            device_name: &'a str,
+            hub_url: &'a str,
+        ) -> crate::client::BoxFuture<'a, Result<StoredDeviceIdentity, NodeError>> {
+            let expected = self.expected_email.clone();
+            Box::pin(async move {
+                assert_eq!(email, expected);
+                Ok(StoredDeviceIdentity {
+                    account_id: "acct-stub".into(),
+                    device_id: "dev-stub".into(),
+                    device_name: device_name.to_owned(),
+                    email: email.to_owned(),
+                    engine_url: "https://orbyn.dev".into(),
+                    hub_url: hub_url.to_owned(),
+                    session_token: "tok-secret".into(),
+                    device_keys_b64: "c2lnYWdy".into(),
+                })
+            })
+        }
+
+        fn list_devices<'a>(
+            &'a self,
+            _bearer_token: &'a str,
+        ) -> crate::client::BoxFuture<'a, Result<Vec<crate::client::EngineDeviceRecord>, NodeError>>
+        {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn login_device_validates_inputs_redacts_password_and_writes_and_clears_keystore() {
+        let dir = std::env::temp_dir().join(format!("orbyn-login-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let req = LoginDeviceRequest {
+            email: "  User@Orbyn.DEV  ".into(),
+            password: "super-secret-password".into(),
+            engine_url: "https://orbyn.dev/".into(),
+            hub_url: "http://127.0.0.1:8080/".into(),
+            device_name: Some("  my-mac  ".into()),
+        };
+        let debug_str = format!("{req:?}");
+        assert!(!debug_str.contains("super-secret-password"));
+        assert!(debug_str.contains("[REDACTED]"));
+
+        // Non-loopback http:// URL must fail validation before hitting Engine.
+        let mut bad_req = req.clone();
+        bad_req.hub_url = "http://evil.example.com".into();
+        let err = login_device_with_client(
+            &dir,
+            &StubAuthClient {
+                expected_email: "user@orbyn.dev".into(),
+            },
+            bad_req,
+        )
+        .await
+        .expect_err("non-loopback http must fail");
+        assert!(matches!(err, NodeError::InvalidInput(_)));
+
+        let summary = login_device_with_client(
+            &dir,
+            &StubAuthClient {
+                expected_email: "user@orbyn.dev".into(),
+            },
+            req,
+        )
+        .await
+        .expect("login succeeds");
+        assert_eq!(summary.account_id, "acct-stub");
+        assert_eq!(summary.device_name, "my-mac");
+        assert_eq!(summary.email, "user@orbyn.dev");
+        assert_eq!(summary.hub_url, "http://127.0.0.1:8080");
+
+        let loaded = FileKeyStore::new(dir.join("identity.json"))
+            .load()
+            .expect("load keystore")
+            .expect("identity saved");
+        assert_eq!(loaded.device_id, "dev-stub");
+
+        // Logout with forget_keys=true clears identity.json even when daemon IPC is down.
+        let msg = logout_device(&dir, "/tmp/nonexistent-orbyn-ipc.sock", true)
+            .await
+            .expect("logout clears local identity");
+        assert!(msg.is_some());
+        assert!(
+            FileKeyStore::new(dir.join("identity.json"))
+                .load()
+                .expect("load after clear")
+                .is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

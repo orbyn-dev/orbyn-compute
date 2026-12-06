@@ -6,6 +6,7 @@ pub mod client_ops;
 pub mod error;
 pub mod ipc;
 pub mod lan;
+pub mod mcp_setup;
 pub mod platform;
 pub mod policy;
 pub mod politeness;

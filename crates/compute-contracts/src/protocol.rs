@@ -514,3 +514,48 @@ pub struct ScopedWorkerView {
     #[ts(optional)]
     pub cert: Option<ScopedWorkerCert>,
 }
+
+/// `POST /v1/pairing/codes` request creating a single-use 60-second machine pairing code.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct CreatePairingCodeRequest {
+    pub engine_url: String,
+    pub hub_url: String,
+    pub account_email: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub suggested_name: Option<String>,
+}
+
+/// `POST /v1/pairing/codes` response returning a short-lived code and copyable CLI command.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct CreatePairingCodeResponse {
+    pub code: String,
+    #[ts(type = "number")]
+    pub expires_at_unix_ms: i64,
+    pub cli_command: String,
+}
+
+/// `POST /v1/pairing/redeem` request redeeming a 60-second pairing code.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct RedeemPairingCodeRequest {
+    pub code: String,
+}
+
+/// `POST /v1/pairing/redeem` response returning non-secret bootstrap coordinates.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct RedeemPairingCodeResponse {
+    pub account_email: String,
+    pub engine_url: String,
+    pub hub_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub suggested_name: Option<String>,
+}

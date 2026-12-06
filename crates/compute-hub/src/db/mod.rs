@@ -3,6 +3,7 @@
 mod jobs;
 mod leases;
 mod nodes;
+pub mod pairing;
 mod workers;
 
 pub use jobs::{
@@ -20,6 +21,10 @@ pub use leases::{
 pub use nodes::{
     get_account_node, list_account_nodes, revoke_node_and_leases, set_node_budget,
     touch_node_session_checked, update_node_heartbeat, update_node_status, upsert_connected_node,
+};
+pub use pairing::{
+    create_pairing_code, generate_pairing_code, hash_pairing_code, normalize_pairing_code,
+    redeem_pairing_code,
 };
 pub use workers::{
     ScopedWorkerRecord, get_active_scoped_worker, list_scoped_workers, register_scoped_worker,

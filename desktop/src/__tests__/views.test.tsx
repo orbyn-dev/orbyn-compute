@@ -2533,7 +2533,7 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
       />,
     );
 
-    // Defaults to Sign In tab, switches to Create Account and back cleanly.
+    // Defaults to Sign In tab, clears secrets when toggling Sign In <-> Create Account or leaving Account.
     const signInTab = screen.getByRole("tab", { name: "Sign In" });
     const createTab = screen.getByRole("tab", { name: "Create Account" });
     expect(signInTab).toHaveAttribute("aria-selected", "true");
@@ -2541,9 +2541,20 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     expect(createTab).toHaveAttribute("aria-selected", "true");
     expect(screen.getByText("Create Orbyn Account")).toBeInTheDocument();
 
+    await userEvent.type(screen.getByLabelText("Password"), "secret-to-clear");
+    await userEvent.type(screen.getByLabelText("Invite Code (optional)"), "INV-TO-CLEAR");
     await userEvent.click(signInTab);
     expect(screen.getByText("Sign In to Orbyn")).toBeInTheDocument();
+    expect(screen.getByLabelText("Password")).toHaveValue("");
     await userEvent.click(createTab);
+    expect(screen.getByLabelText("Password")).toHaveValue("");
+    expect(screen.getByLabelText("Invite Code (optional)")).toHaveValue("");
+
+    // Leaving Account section also clears typed credentials & codes.
+    await userEvent.type(screen.getByLabelText("Password"), "leave-secret");
+    await userEvent.click(screen.getByRole("button", { name: "Appearance" }));
+    await userEvent.click(screen.getByRole("button", { name: "Account" }));
+    expect(screen.getByLabelText("Password")).toHaveValue("");
 
     await userEvent.type(screen.getByLabelText("Email"), "newuser@orbyn.dev");
     await userEvent.type(screen.getByLabelText("Password"), "unit14-secret-pw");
@@ -2564,7 +2575,17 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
       invite_code: "STAGING-42",
     });
 
-    // Transitions to Verify Email step; Resend Code and Verify Email work cleanly.
+    // Transitions to Verify Email step; Back cancels pending signup via signOutAccount(true).
+    expect(
+      await screen.findByText(/Enter the 8-character verification code sent to newuser@orbyn\.dev/i),
+    ).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(bridgeSignup.signOutAccount).toHaveBeenCalledWith(true);
+    expect(await screen.findByText("Create Orbyn Account")).toBeInTheDocument();
+
+    // Sign up again and complete Resend Code + Verify Email.
+    await userEvent.type(screen.getByLabelText("Password"), "unit14-secret-pw");
+    await userEvent.click(screen.getByRole("button", { name: "Create Account" }));
     expect(
       await screen.findByText(/Enter the 8-character verification code sent to newuser@orbyn\.dev/i),
     ).toBeInTheDocument();

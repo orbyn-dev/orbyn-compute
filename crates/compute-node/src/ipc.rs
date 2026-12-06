@@ -12,7 +12,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{RwLock, watch};
 
 use crate::cache::CasStore;
-use crate::client::KeyStore;
+use crate::client::{FilePendingSignupStore, KeyStore};
 use crate::error::NodeError;
 use crate::platform::{
     clamp_budget_to_host, probe_capabilities, set_restrictive_file_permissions,
@@ -266,10 +266,19 @@ pub async fn handle_ipc_request(req: LocalIpcRequest, state: &DaemonState) -> Lo
             ),
         },
         LocalIpcRequest::Logout { forget_keys } => {
-            if forget_keys && let Err(e) = state.keystore.clear() {
-                return LocalIpcResponse::Error {
-                    error: ApiError::new("keystore_error", e.to_string()),
-                };
+            if forget_keys {
+                if let Err(e) = state.keystore.clear() {
+                    return LocalIpcResponse::Error {
+                        error: ApiError::new("keystore_error", e.to_string()),
+                    };
+                }
+                if let Some(pending_path) = state.keystore.pending_signup_path()
+                    && let Err(e) = FilePendingSignupStore::new(pending_path).clear()
+                {
+                    return LocalIpcResponse::Error {
+                        error: ApiError::new("keystore_error", e.to_string()),
+                    };
+                }
             }
             LocalIpcResponse::Ok {
                 message: Some("signed out".into()),
@@ -289,7 +298,16 @@ fn load_auth_view(keystore: &dyn KeyStore) -> AuthStatusView {
             hub_url: Some(id.hub_url.clone()),
             pending_signup_email: None,
         },
-        _ => AuthStatusView::default(),
+        _ => {
+            let pending_signup_email = keystore
+                .pending_signup_path()
+                .and_then(|path| FilePendingSignupStore::new(path).load().ok().flatten())
+                .map(|pending| pending.email.clone());
+            AuthStatusView {
+                pending_signup_email,
+                ..AuthStatusView::default()
+            }
+        }
     }
 }
 

@@ -92,6 +92,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     match cli.command {
         Commands::Signup(args) => {
             let password = resolve_cli_password(args.password, &args.password_env, true)?;
+            let invite = args.invite.map(zeroize::Zeroizing::new);
             let summary = signup_device(
                 &config_dir,
                 SignUpDeviceRequest {
@@ -100,7 +101,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     engine_url: args.engine,
                     hub_url: args.hub,
                     device_name: args.device_name,
-                    invite_code: args.invite,
+                    invite_code: invite.as_deref().map(String::from),
                 },
             )
             .await?;
@@ -129,8 +130,9 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     "sent a fresh verification code to your pending sign-up address",
                 );
             } else {
-                let code = args.code.ok_or("provide --code <CODE> or --resend")?;
-                let summary = verify_account_email(&config_dir, &code).await?;
+                let code =
+                    zeroize::Zeroizing::new(args.code.ok_or("provide --code <CODE> or --resend")?);
+                let summary = verify_account_email(&config_dir, code.as_str()).await?;
                 print_output(
                     json_mode,
                     &serde_json::json!({

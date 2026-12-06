@@ -185,7 +185,21 @@ export function SettingsView({
   }, []);
 
   const selectSection = (next: SettingsSection) => {
+    if (next !== "account") {
+      setPassword("");
+      setInviteCode("");
+      setVerifyCode("");
+      setWebToken("");
+    }
     setSection(next);
+    setError(null);
+    setNotice(null);
+  };
+
+  const switchAuthMode = (next: "signin" | "signup") => {
+    setAuthMode(next);
+    setPassword("");
+    setInviteCode("");
     setError(null);
     setNotice(null);
   };
@@ -844,11 +858,7 @@ export function SettingsView({
                           role="tab"
                           aria-selected={authMode === "signin"}
                           disabled={busy}
-                          onClick={() => {
-                            setAuthMode("signin");
-                            setError(null);
-                            setNotice(null);
-                          }}
+                          onClick={() => switchAuthMode("signin")}
                         >
                           Sign In
                         </button>
@@ -857,11 +867,7 @@ export function SettingsView({
                           role="tab"
                           aria-selected={authMode === "signup"}
                           disabled={busy}
-                          onClick={() => {
-                            setAuthMode("signup");
-                            setError(null);
-                            setNotice(null);
-                          }}
+                          onClick={() => switchAuthMode("signup")}
                         >
                           Create Account
                         </button>
@@ -908,7 +914,7 @@ export function SettingsView({
                         <button
                           type="button"
                           className="ghost"
-                          disabled={busy}
+                          disabled={busy || !canWriteLocal}
                           onClick={() => void handleCancelVerification()}
                         >
                           Back

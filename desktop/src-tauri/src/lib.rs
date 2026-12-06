@@ -952,6 +952,24 @@ async fn logout(app: AppHandle, forget_keys: bool) -> Result<Option<String>, Str
     result
 }
 
+async fn signup_account_with_dir(
+    config_dir: &Path,
+    req: SignUpDeviceRequest,
+) -> Result<AuthSummary, String> {
+    signup_device(config_dir, req)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+async fn verify_account_email_with_dir(
+    config_dir: &Path,
+    code: zeroize::Zeroizing<String>,
+) -> Result<AuthSummary, String> {
+    verify_signup_email(config_dir, code.as_str())
+        .await
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 async fn sign_up_account(
     app: AppHandle,
@@ -962,7 +980,7 @@ async fn sign_up_account(
     device_name: Option<String>,
     invite_code: Option<String>,
 ) -> Result<AuthSummary, String> {
-    let summary = signup_device(
+    let summary = signup_account_with_dir(
         &default_config_dir(),
         SignUpDeviceRequest {
             email,
@@ -973,17 +991,15 @@ async fn sign_up_account(
             invite_code,
         },
     )
-    .await
-    .map_err(|e| e.to_string())?;
+    .await?;
     refresh_tray_status(&app).await;
     Ok(summary)
 }
 
 #[tauri::command]
 async fn verify_account_email(app: AppHandle, code: String) -> Result<AuthSummary, String> {
-    let summary = verify_signup_email(&default_config_dir(), &code)
-        .await
-        .map_err(|e| e.to_string())?;
+    let code = zeroize::Zeroizing::new(code);
+    let summary = verify_account_email_with_dir(&default_config_dir(), code).await?;
     refresh_tray_status(&app).await;
     Ok(summary)
 }
@@ -2268,5 +2284,79 @@ mod tests {
 
         let registry = ShellSessionRegistry::default();
         assert!(registry.ensure_capacity().is_ok());
+    }
+
+    #[tokio::test]
+    async fn unit14_signup_and_verify_account_email_validation() {
+        use compute_node::client::{FilePendingSignupStore, PendingSignupIdentity};
+
+        let dir = std::env::temp_dir().join(format!("orbyn-tauri-unit14-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        // Invalid email, empty password, and non-loopback http hub URL fail before network calls.
+        let bad_email = signup_account_with_dir(
+            &dir,
+            SignUpDeviceRequest {
+                email: "not-valid".into(),
+                password: "secret".into(),
+                engine_url: "https://api.orbyn.dev".into(),
+                hub_url: "https://compute.orbyn.dev".into(),
+                device_name: None,
+                invite_code: None,
+            },
+        )
+        .await
+        .expect_err("bad email must fail");
+        assert!(bad_email.contains("email"), "{bad_email}");
+
+        let bad_hub = signup_account_with_dir(
+            &dir,
+            SignUpDeviceRequest {
+                email: "dev@orbyn.dev".into(),
+                password: "secret".into(),
+                engine_url: "https://api.orbyn.dev".into(),
+                hub_url: "http://evil.example.com".into(),
+                device_name: None,
+                invite_code: Some("INV-1".into()),
+            },
+        )
+        .await
+        .expect_err("non-loopback http must fail");
+        assert!(bad_hub.contains("https"), "{bad_hub}");
+
+        // Verification rejects empty/oversized code and reports missing pending signup cleanly.
+        let empty_code = verify_account_email_with_dir(&dir, zeroize::Zeroizing::new("   ".into()))
+            .await
+            .expect_err("empty code must fail");
+        assert!(empty_code.contains("verification code"), "{empty_code}");
+
+        let missing_pending =
+            verify_account_email_with_dir(&dir, zeroize::Zeroizing::new("K7QM-R4TW".into()))
+                .await
+                .expect_err("missing pending signup must fail");
+        assert!(
+            missing_pending.contains("no pending account sign-up"),
+            "{missing_pending}"
+        );
+
+        // build_offline_status surfaces pending_signup_email when pending-signup.json exists.
+        FilePendingSignupStore::new(dir.join("pending-signup.json"))
+            .save(&PendingSignupIdentity {
+                signup_id: "signup-1".into(),
+                email: "pending@orbyn.dev".into(),
+                device_name: "mac-local".into(),
+                engine_url: "https://api.orbyn.dev".into(),
+                hub_url: "https://compute.orbyn.dev".into(),
+                device_keys_b64: "c2VjcmV0".into(),
+            })
+            .expect("save pending");
+        let status = build_offline_status(&dir, &dir.join("data"));
+        assert!(!status.auth.logged_in);
+        assert_eq!(
+            status.auth.pending_signup_email.as_deref(),
+            Some("pending@orbyn.dev")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

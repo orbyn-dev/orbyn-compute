@@ -20,12 +20,12 @@ use compute_core::workflows::{
 use compute_crypto::{JobKey, ManifestInputFile};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::client::{
     CasTransport, EngineAuthClient, FileJobKeyStore, FileKeyStore, FilePeerCache,
     FilePendingSignupStore, HttpEngineClient, HubHttpClient, KeyStore, PendingSignupIdentity,
-    StoredDeviceIdentity, validate_base_url,
+    StoredDeviceIdentity, normalize_email, validate_base_url,
 };
 use crate::error::NodeError;
 use crate::ipc::send_ipc_request;
@@ -953,16 +953,9 @@ fn validate_auth_inputs(
     hub_url_raw: &str,
     device_name_raw: Option<&str>,
 ) -> Result<(String, String, String, String), NodeError> {
-    let email = email_raw.trim().to_ascii_lowercase();
-    if email.is_empty()
-        || email.len() > 320
-        || !email.contains('@')
-        || email.chars().any(char::is_control)
-    {
-        return Err(NodeError::InvalidInput(
-            "account email must be a valid email address".into(),
-        ));
-    }
+    let email = normalize_email(email_raw).ok_or_else(|| {
+        NodeError::InvalidInput("account email must be a valid email address".into())
+    })?;
     if password.is_empty() {
         return Err(NodeError::InvalidInput("password must not be empty".into()));
     }
@@ -982,7 +975,7 @@ fn validate_auth_inputs(
     Ok((email, engine_url, hub_url, device_name))
 }
 
-fn normalize_invite_code(raw: Option<&str>) -> Result<Option<String>, NodeError> {
+fn normalize_invite_code(raw: Option<&str>) -> Result<Option<Zeroizing<String>>, NodeError> {
     let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
@@ -991,17 +984,17 @@ fn normalize_invite_code(raw: Option<&str>) -> Result<Option<String>, NodeError>
             "invite code must be at most 128 printable characters".into(),
         ));
     }
-    Ok(Some(trimmed.to_owned()))
+    Ok(Some(Zeroizing::new(trimmed.to_owned())))
 }
 
-fn normalize_verification_code(raw: &str) -> Result<String, NodeError> {
+fn normalize_verification_code(raw: &str) -> Result<Zeroizing<String>, NodeError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 32 || trimmed.chars().any(char::is_control) {
         return Err(NodeError::InvalidInput(
             "verification code must be 1..=32 characters".into(),
         ));
     }
-    Ok(trimmed.to_owned())
+    Ok(Zeroizing::new(trimmed.to_owned()))
 }
 
 /// Returns the pending sign-up email saved on disk if a sign-up is awaiting email verification.
@@ -1045,7 +1038,7 @@ pub async fn signup_device_with_client(
             &req.password,
             &device_name,
             &hub_url,
-            invite_code.as_deref(),
+            invite_code.as_deref().map(String::as_str),
         )
         .await?;
 
@@ -1220,35 +1213,22 @@ pub async fn logout_device(
     forget_keys: bool,
 ) -> Result<Option<String>, NodeError> {
     let ipc_res = send_ipc_request(ipc_endpoint, &LocalIpcRequest::Logout { forget_keys }).await;
+    if forget_keys {
+        let keystore_path = config_dir.join("identity.json");
+        let pending_path = config_dir.join("pending-signup.json");
+        run_blocking_io("clear device identity", move || {
+            FileKeyStore::new(keystore_path).clear()?;
+            FilePendingSignupStore::new(pending_path).clear()
+        })
+        .await?;
+    }
     match ipc_res {
-        Ok(LocalIpcResponse::Ok { message }) => {
-            if forget_keys {
-                let keystore_path = config_dir.join("identity.json");
-                let pending_path = config_dir.join("pending-signup.json");
-                run_blocking_io("clear device identity", move || {
-                    FileKeyStore::new(keystore_path).clear()?;
-                    FilePendingSignupStore::new(pending_path).clear()
-                })
-                .await?;
-            }
-            Ok(message)
-        }
+        Ok(LocalIpcResponse::Ok { message }) => Ok(message),
         Ok(LocalIpcResponse::Error { error }) => Err(NodeError::Ipc(error.message)),
         Ok(other) => Err(NodeError::Ipc(format!(
             "unexpected IPC response: {other:?}"
         ))),
-        Err(_ipc_err) => {
-            if forget_keys {
-                let keystore_path = config_dir.join("identity.json");
-                let pending_path = config_dir.join("pending-signup.json");
-                run_blocking_io("clear device identity", move || {
-                    FileKeyStore::new(keystore_path).clear()?;
-                    FilePendingSignupStore::new(pending_path).clear()
-                })
-                .await?;
-            }
-            Ok(Some("signed out locally".to_owned()))
-        }
+        Err(_ipc_err) => Ok(Some("signed out locally".to_owned())),
     }
 }
 

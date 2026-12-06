@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { App, SIDEBAR_WIDTH_KEY } from "../App";
-import { bridge, isTauriRuntime } from "../lib/bridge";
+import { bridge, isDemoPreview, isTauriRuntime } from "../lib/bridge";
 import { FleetView } from "../views/FleetView";
 import { JobsView } from "../views/JobsView";
 import { SettingsView } from "../views/SettingsView";
@@ -115,8 +115,12 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     expect(screen.getByText("Local-only")).toBeInTheDocument();
     expect(screen.getByText("Live")).toBeInTheDocument();
 
-    // 6 clean columns, no Role column and no noisy secondary metadata.
+    // 6 clean columns, flexible Device/CPU/Memory/GPU and fixed Status/Controls.
     const table = screen.getByRole("table");
+    const cols = Array.from(table.querySelectorAll("colgroup col")).map((col) =>
+      (col as HTMLElement).style.width || "auto",
+    );
+    expect(cols).toEqual(["auto", "96px", "auto", "auto", "auto", "248px"]);
     const headers = within(table)
       .getAllByRole("columnheader")
       .map((th) => th.textContent);
@@ -142,6 +146,8 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     expect(within(linuxRow).getByText("65%")).toBeInTheDocument();
     expect(within(linuxRow).getByText("24 GiB / 64 GiB")).toBeInTheDocument();
     expect(within(linuxRow).getByText("38%")).toBeInTheDocument();
+    expect(linuxRow.querySelectorAll(".cell-metric")).toHaveLength(2);
+    expect(linuxRow.querySelectorAll(".cell-metric-h")).toHaveLength(2);
     expect(within(linuxRow).getByText(/NVIDIA RTX 4090 · 72%/)).toBeInTheDocument();
     expect(within(linuxRow).getByText(/8 GiB \/ 24 GiB VRAM/)).toBeInTheDocument();
     expect(within(linuxRow).getByText("3 active")).toBeInTheDocument();
@@ -468,6 +474,35 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
       (await screen.findAllByText(/Daemon offline \(browser preview\)/i)).length,
     ).toBeGreaterThanOrEqual(1);
     expect(screen.queryByText(/IPC error/i)).not.toBeInTheDocument();
+  });
+
+  it("provides signed-in Fleet demo data in browser preview when ?demo=1 is present", async () => {
+    const prevHref = window.location.pathname + window.location.search;
+    window.history.replaceState(null, "", "/?demo=1");
+    try {
+      expect(isDemoPreview()).toBe(true);
+      const status = await bridge.getDaemonStatus();
+      expect(status.running).toBe(true);
+      expect(status.auth.logged_in).toBe(true);
+      expect(status.auth.account_id).toBe("dev@orbyn.local");
+      expect(status.auth.hub_url).toBe("http://127.0.0.1:19090");
+
+      const fleet = await bridge.listFleetNodes();
+      expect(fleet.nodes).toHaveLength(2);
+      expect(fleet.nodes[0]).toMatchObject({
+        name: "mac-local",
+        status: "ready",
+        capabilities: expect.objectContaining({ gpu_devices: ["Apple M6"] }),
+      });
+      expect(fleet.nodes[1]).toMatchObject({
+        name: "workstation-gpu",
+        status: "paused",
+        capabilities: expect.objectContaining({ gpu_devices: ["NVIDIA RTX 4090"] }),
+      });
+    } finally {
+      window.history.replaceState(null, "", prevHref || "/");
+    }
+    expect(isDemoPreview()).toBe(false);
   });
 
   it("uses h3 headings in empty FleetView and JobsView states", async () => {

@@ -1255,6 +1255,43 @@ input[type="range"].range {
   min-width: 0;
 }
 
+.cell-metric {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-6);
+  min-width: 0;
+}
+
+.cell-metric-h {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--sp-8);
+  font-size: var(--fs-12-5);
+  font-variant-numeric: tabular-nums;
+  min-width: 0;
+}
+
+.cell-metric-h b {
+  font-weight: var(--fw-medium);
+  color: var(--t1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cell-metric-h span {
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
+
+.slider-val {
+  white-space: nowrap;
+  min-width: 82px;
+  text-align: right;
+  flex: none;
+}
+
 .tele-card {
   background: var(--raise);
   border-radius: var(--r-12);

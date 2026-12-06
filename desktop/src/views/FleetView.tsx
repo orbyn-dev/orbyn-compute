@@ -249,9 +249,9 @@ export function FleetView({
                 <table className="data-table fleet-table">
                   <colgroup>
                     <col />
-                    <col style={{ width: "88px" }} />
-                    <col style={{ width: "106px" }} />
-                    <col style={{ width: "134px" }} />
+                    <col style={{ width: "96px" }} />
+                    <col />
+                    <col />
                     <col />
                     <col style={{ width: "248px" }} />
                   </colgroup>
@@ -308,7 +308,10 @@ export function FleetView({
                             </td>
                             <td className="num">
                               {cpuPct !== undefined ? (
-                                <div className="meter-row">
+                                <div className="cell-metric">
+                                  <div className="cell-metric-h">
+                                    <b>{cpuPct}%</b>
+                                  </div>
                                   <div
                                     className="meter"
                                     role="progressbar"
@@ -319,7 +322,6 @@ export function FleetView({
                                   >
                                     <i style={{ width: `${cpuPct}%` }} />
                                   </div>
-                                  <span className="mono">{cpuPct}%</span>
                                 </div>
                               ) : (
                                 <span className="t3">—</span>
@@ -327,24 +329,24 @@ export function FleetView({
                             </td>
                             <td className="num">
                               {memPct !== undefined && memUsed !== undefined ? (
-                                <>
-                                  <div className="truncate" style={{ fontSize: "12px" }}>
-                                    {formatBytes(memUsed)} / {formatBytes(memTotal)}
+                                <div className="cell-metric">
+                                  <div className="cell-metric-h">
+                                    <b>
+                                      {formatBytes(memUsed)} / {formatBytes(memTotal)}
+                                    </b>
+                                    <span className="t3">{memPct}%</span>
                                   </div>
-                                  <div className="meter-row" style={{ marginTop: "4px" }}>
-                                    <div
-                                      className="meter"
-                                      role="progressbar"
-                                      aria-label={`Memory usage ${displayName}`}
-                                      aria-valuenow={memPct}
-                                      aria-valuemin={0}
-                                      aria-valuemax={100}
-                                    >
-                                      <i style={{ width: `${memPct}%` }} />
-                                    </div>
-                                    <span className="mono">{memPct}%</span>
+                                  <div
+                                    className="meter"
+                                    role="progressbar"
+                                    aria-label={`Memory usage ${displayName}`}
+                                    aria-valuenow={memPct}
+                                    aria-valuemin={0}
+                                    aria-valuemax={100}
+                                  >
+                                    <i style={{ width: `${memPct}%` }} />
                                   </div>
-                                </>
+                                </div>
                               ) : (
                                 <span className="t3">—</span>
                               )}

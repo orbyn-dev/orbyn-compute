@@ -1,0 +1,795 @@
+//! Protocol conformance tests for `compute-mcp` over `stdio` (`tokio::io::duplex`) and loopback HTTP.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use compute_contracts::{
+    CasDigest, DeviceRole, JobState, JobStatusResponse, LogsPageResponse, NodeBudget,
+    NodeCapabilities, NodeListResponse, NodeStatus, PolitenessMode, RegisteredNode, SandboxKind,
+    SealedLogFrameView, ShardState, ShardStatusView, SubmitJobRequest, SubmitJobResponse,
+};
+use compute_crypto::{
+    DeviceKeys, DevicePublic, MAX_CHUNK_BYTES, ManifestInputFile, build_merkle_manifest,
+    validate_relative_path,
+};
+use compute_mcp::client::BoxFuture;
+use compute_mcp::{
+    McpError, McpHubBackend, McpServer, parse_loopback_addr, serve_stdio, validate_loopback_bind,
+};
+use compute_node::NodeError;
+use compute_node::client::{CasTransport, StoredDeviceIdentity};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+const GIB: u64 = 1024 * 1024 * 1024;
+
+#[derive(Default)]
+struct FakeHubState {
+    nodes: Vec<RegisteredNode>,
+    jobs: HashMap<String, JobStatusResponse>,
+    logs: HashMap<String, Vec<SealedLogFrameView>>,
+    cas: HashMap<String, Vec<u8>>,
+    submitted_count: usize,
+    cas_put_count: usize,
+}
+
+#[derive(Clone)]
+struct FakeCas {
+    state: Arc<Mutex<FakeHubState>>,
+}
+
+impl CasTransport for FakeCas {
+    fn missing_chunks<'a>(
+        &'a self,
+        digests: Vec<String>,
+    ) -> compute_node::client::BoxFuture<'a, Result<Vec<String>, NodeError>> {
+        Box::pin(async move {
+            let guard = self.state.lock().expect("lock");
+            Ok(digests
+                .into_iter()
+                .filter(|d| !guard.cas.contains_key(d))
+                .collect())
+        })
+    }
+
+    fn put_chunk<'a>(
+        &'a self,
+        blake3_hex: &'a str,
+        ciphertext: Vec<u8>,
+    ) -> compute_node::client::BoxFuture<'a, Result<(), NodeError>> {
+        Box::pin(async move {
+            let mut guard = self.state.lock().expect("lock");
+            guard.cas_put_count += 1;
+            guard.cas.insert(blake3_hex.to_owned(), ciphertext);
+            Ok(())
+        })
+    }
+
+    fn get_chunk<'a>(
+        &'a self,
+        blake3_hex: &'a str,
+    ) -> compute_node::client::BoxFuture<'a, Result<Vec<u8>, NodeError>> {
+        Box::pin(async move {
+            let guard = self.state.lock().expect("lock");
+            guard
+                .cas
+                .get(blake3_hex)
+                .cloned()
+                .ok_or_else(|| NodeError::Server {
+                    status: 404,
+                    code: "not_found".into(),
+                    message: "chunk missing".into(),
+                })
+        })
+    }
+}
+
+struct FakeBackend {
+    identity: StoredDeviceIdentity,
+    keys: DeviceKeys,
+    state: Arc<Mutex<FakeHubState>>,
+}
+
+impl FakeBackend {
+    fn new() -> Self {
+        let keys = DeviceKeys::generate().expect("keys");
+        let identity = StoredDeviceIdentity {
+            account_id: "acct-1".into(),
+            device_id: "laptop-1".into(),
+            device_name: "Laptop".into(),
+            email: "user@example.com".into(),
+            engine_url: "https://api.orbyn.dev".into(),
+            hub_url: "https://compute.orbyn.dev".into(),
+            session_token: "tok-1".into(),
+            device_keys_b64: B64.encode(keys.to_bytes().as_slice()),
+        };
+        let node = RegisteredNode {
+            device_id: "linux-srv".into(),
+            name: "Linux Server".into(),
+            role: DeviceRole::Node,
+            status: NodeStatus::Ready,
+            capabilities: NodeCapabilities {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                runtimes: vec!["docker".into(), "rust".into()],
+                cpu_cores: 16,
+                total_memory_bytes: 32 * GIB,
+                has_container_runtime: true,
+                ..NodeCapabilities::default()
+            },
+            budget: NodeBudget {
+                sharing_enabled: true,
+                politeness_mode: PolitenessMode::Dedicated,
+                max_cpu_cores: 16,
+                max_cpu_percent: 100,
+                max_memory_bytes: 32 * GIB,
+                max_storage_bytes: 100 * GIB,
+                max_job_scratch_bytes: 20 * GIB,
+                sandbox: SandboxKind::Container,
+                max_job_timeout_secs: 3600,
+                free_cpu_cores: 16,
+                free_memory_bytes: 32 * GIB,
+                free_storage_bytes: 100 * GIB,
+                ..NodeBudget::default()
+            },
+        };
+        let state = FakeHubState {
+            nodes: vec![node],
+            ..FakeHubState::default()
+        };
+        Self {
+            identity,
+            keys,
+            state: Arc::new(Mutex::new(state)),
+        }
+    }
+}
+
+impl McpHubBackend for FakeBackend {
+    fn load_identity(&self) -> Result<StoredDeviceIdentity, McpError> {
+        Ok(self.identity.clone())
+    }
+
+    fn list_trusted_recipients(
+        &self,
+    ) -> BoxFuture<'_, Result<Vec<(String, DevicePublic)>, McpError>> {
+        Box::pin(async move {
+            let mut out = vec![(self.identity.device_id.clone(), self.keys.public())];
+            let guard = self.state.lock().expect("lock");
+            for n in &guard.nodes {
+                let k = DeviceKeys::generate().expect("k");
+                out.push((n.device_id.clone(), k.public()));
+            }
+            Ok(out)
+        })
+    }
+
+    fn list_nodes(&self) -> BoxFuture<'_, Result<NodeListResponse, McpError>> {
+        Box::pin(async move {
+            let guard = self.state.lock().expect("lock");
+            Ok(NodeListResponse {
+                nodes: guard.nodes.clone(),
+            })
+        })
+    }
+
+    fn submit_job<'a>(
+        &'a self,
+        req: &'a SubmitJobRequest,
+    ) -> BoxFuture<'a, Result<SubmitJobResponse, McpError>> {
+        Box::pin(async move {
+            let mut guard = self.state.lock().expect("lock");
+            guard.submitted_count += 1;
+            let shards: Vec<ShardStatusView> = req
+                .job
+                .shards
+                .iter()
+                .map(|s| ShardStatusView {
+                    shard_id: s.shard_id.clone(),
+                    shard_index: s.shard_index,
+                    state: ShardState::Queued,
+                    attempt: 0,
+                    max_attempts: s.max_attempts,
+                    ..ShardStatusView::default()
+                })
+                .collect();
+            let job_status = JobStatusResponse {
+                job_id: req.job.job_id.clone(),
+                state: JobState::Queued,
+                kind: req.job.kind,
+                priority: req.job.priority,
+                retry_policy: req.job.retry_policy,
+                failure_policy: req.job.failure_policy,
+                manifest_digest: req.job.manifest_digest.clone(),
+                sealed_manifest: req.sealed_manifest.clone(),
+                wrapped_keys: req.wrapped_keys.clone(),
+                shards: shards.clone(),
+                created_at: "2026-12-06T00:00:00Z".into(),
+                completed_at: None,
+            };
+            guard.jobs.insert(req.job.job_id.clone(), job_status);
+            Ok(SubmitJobResponse {
+                job_id: req.job.job_id.clone(),
+                state: JobState::Queued,
+                replayed: false,
+                shards,
+            })
+        })
+    }
+
+    fn get_job<'a>(
+        &'a self,
+        job_id: &'a str,
+    ) -> BoxFuture<'a, Result<JobStatusResponse, McpError>> {
+        Box::pin(async move {
+            let guard = self.state.lock().expect("lock");
+            guard
+                .jobs
+                .get(job_id)
+                .cloned()
+                .ok_or_else(|| McpError::InvalidParams(format!("unknown job `{job_id}`")))
+        })
+    }
+
+    fn cancel_job<'a>(&'a self, job_id: &'a str) -> BoxFuture<'a, Result<(), McpError>> {
+        Box::pin(async move {
+            let mut guard = self.state.lock().expect("lock");
+            let job = guard
+                .jobs
+                .get_mut(job_id)
+                .ok_or_else(|| McpError::InvalidParams(format!("unknown job `{job_id}`")))?;
+            job.state = JobState::Cancelled;
+            for s in &mut job.shards {
+                if !s.state.is_terminal() {
+                    s.state = ShardState::Cancelled;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn get_logs<'a>(
+        &'a self,
+        job_id: &'a str,
+        cursor: Option<u64>,
+    ) -> BoxFuture<'a, Result<LogsPageResponse, McpError>> {
+        Box::pin(async move {
+            let guard = self.state.lock().expect("lock");
+            let frames = guard.logs.get(job_id).cloned().unwrap_or_default();
+            let start = cursor.unwrap_or(0) as usize;
+            let sliced = if start < frames.len() {
+                frames[start..].to_vec()
+            } else {
+                Vec::new()
+            };
+            Ok(LogsPageResponse {
+                job_id: job_id.to_owned(),
+                frames: sliced,
+                next_cursor: None,
+                has_more: false,
+            })
+        })
+    }
+
+    fn cas_transport(&self) -> Result<Arc<dyn CasTransport>, McpError> {
+        Ok(Arc::new(FakeCas {
+            state: self.state.clone(),
+        }))
+    }
+}
+
+async fn send_stdio_line(writer: &mut tokio::io::DuplexStream, msg: &Value) {
+    let mut line = serde_json::to_vec(msg).expect("serialize");
+    line.push(b'\n');
+    writer.write_all(&line).await.expect("write");
+    writer.flush().await.expect("flush");
+}
+
+async fn read_stdio_line(reader: &mut BufReader<tokio::io::DuplexStream>) -> Value {
+    let mut line = String::new();
+    let n = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+        .await
+        .expect("timeout")
+        .expect("read");
+    assert!(n > 0, "unexpected EOF from MCP stdio server");
+    serde_json::from_str(&line).expect("json line")
+}
+
+#[tokio::test]
+async fn stdio_lifecycle_plan_run_tasks_cancel_and_dag_validation() {
+    let backend = Arc::new(FakeBackend::new());
+    let (tx, rx) = mpsc::unbounded_channel();
+    let server = Arc::new(McpServer::with_notifier(backend.clone(), tx));
+
+    let (client_write, server_read) = tokio::io::duplex(64 * 1024);
+    let (server_write, client_read) = tokio::io::duplex(64 * 1024);
+    let srv_task = tokio::spawn(async move {
+        serve_stdio(BufReader::new(server_read), server_write, server, rx).await
+    });
+
+    let mut cw = client_write;
+    let mut cr = BufReader::new(client_read);
+
+    // 1. initialize & notifications/initialized
+    send_stdio_line(
+        &mut cw,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "test" } }
+        }),
+    )
+    .await;
+    let init = read_stdio_line(&mut cr).await;
+    assert_eq!(init["id"], 1);
+    assert!(init["result"]["capabilities"]["tasks"].is_object());
+    assert!(init["result"]["capabilities"]["tools"].is_object());
+
+    send_stdio_line(
+        &mut cw,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    )
+    .await;
+
+    // 2. tools/list
+    send_stdio_line(
+        &mut cw,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+    )
+    .await;
+    let list = read_stdio_line(&mut cr).await;
+    let tools = list["result"]["tools"].as_array().expect("tools array");
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|t| t["name"].as_str().expect("name"))
+        .collect();
+    for expected in [
+        "compute_nodes",
+        "compute_plan",
+        "compute_run",
+        "compute_fanout",
+        "compute_dag",
+        "compute_status",
+        "compute_logs",
+        "compute_artifacts",
+        "compute_cancel",
+    ] {
+        assert!(names.contains(&expected), "missing tool {expected}");
+    }
+
+    // 3. compute_plan dry-run does NOT submit or upload anything.
+    send_stdio_line(
+        &mut cw,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "compute_plan",
+                "arguments": {
+                    "constraints": { "os": "linux", "min_ram_bytes": 4 * 1024 * 1024 }
+                }
+            }
+        }),
+    )
+    .await;
+    let plan = read_stdio_line(&mut cr).await;
+    let plan_sc = &plan["result"]["structuredContent"];
+    assert_eq!(plan_sc["dry_run"], true);
+    assert_eq!(plan_sc["admissible"], true);
+    assert_eq!(plan_sc["placements"][0]["selected_device_id"], "linux-srv");
+    {
+        let st = backend.state.lock().expect("lock");
+        assert_eq!(st.submitted_count, 0);
+        assert_eq!(st.cas_put_count, 0);
+    }
+
+    // 4. compute_dag rejects cyclic DAG BEFORE uploading any CAS chunk.
+    send_stdio_line(
+        &mut cw,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "compute_dag",
+                "arguments": {
+                    "shards": [
+                        { "id": "a", "command": ["echo", "a"] },
+                        { "id": "b", "command": ["echo", "b"] }
+                    ],
+                    "edges": [
+                        { "parent_shard_id": "a", "child_shard_id": "b" },
+                        { "parent_shard_id": "b", "child_shard_id": "a" }
+                    ]
+                }
+            }
+        }),
+    )
+    .await;
+    let dag_err = read_stdio_line(&mut cr).await;
+    assert_eq!(dag_err["error"]["code"], -32602);
+    assert_eq!(backend.state.lock().expect("lock").cas_put_count, 0);
+
+    // 5. compute_run emits notifications/progress and returns CreateTaskResult immediately.
+    send_stdio_line(
+        &mut cw,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "compute_run",
+                "arguments": {
+                    "command": ["cargo", "test"],
+                    "constraints": { "os": "linux" }
+                },
+                "_meta": {
+                    "io.modelcontextprotocol/tasks": { "ttl": 3600000 },
+                    "progressToken": "prog-run-5"
+                }
+            }
+        }),
+    )
+    .await;
+    let first = read_stdio_line(&mut cr).await;
+    let second = read_stdio_line(&mut cr).await;
+    let (notif, run_resp) = if first.get("method").is_some() {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert_eq!(notif["method"], "notifications/progress");
+    assert_eq!(notif["params"]["progressToken"], "prog-run-5");
+    let task_id = run_resp["result"]["task"]["taskId"]
+        .as_str()
+        .expect("taskId")
+        .to_owned();
+    assert_eq!(run_resp["result"]["task"]["status"], "working");
+
+    // 6. tasks/get and tasks/list work.
+    send_stdio_line(
+        &mut cw,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tasks/get",
+            "params": { "taskId": task_id }
+        }),
+    )
+    .await;
+    let task_get = read_stdio_line(&mut cr).await;
+    assert_eq!(task_get["result"]["status"], "working");
+
+    send_stdio_line(
+        &mut cw,
+        &json!({ "jsonrpc": "2.0", "id": 7, "method": "tasks/list", "params": {} }),
+    )
+    .await;
+    let task_list = read_stdio_line(&mut cr).await;
+    assert_eq!(
+        task_list["result"]["tasks"].as_array().expect("arr").len(),
+        1
+    );
+
+    // 7. tasks/cancel cancels active task, and repeating tasks/cancel returns -32602!
+    send_stdio_line(
+        &mut cw,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tasks/cancel",
+            "params": { "taskId": task_id }
+        }),
+    )
+    .await;
+    let cancelled = read_stdio_line(&mut cr).await;
+    assert_eq!(cancelled["result"]["status"], "cancelled");
+
+    send_stdio_line(
+        &mut cw,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tasks/cancel",
+            "params": { "taskId": task_id }
+        }),
+    )
+    .await;
+    let terminal_err = read_stdio_line(&mut cr).await;
+    assert_eq!(terminal_err["error"]["code"], -32602);
+
+    drop(cw);
+    let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn compute_logs_decrypts_and_strictly_caps_64_kib_and_400_lines() {
+    let backend = Arc::new(FakeBackend::new());
+    let server = Arc::new(McpServer::new(backend.clone()));
+
+    // Submit a job via compute_run so JobKey is wrapped to laptop-1 and stored.
+    let resp = server
+        .handle_request(compute_mcp::JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(1)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "compute_run",
+                "arguments": { "command": ["echo", "hi"] }
+            })),
+        })
+        .await
+        .expect("resp");
+    let job_id = resp.result.expect("res")["task"]["taskId"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    let job_key = server.key_store().get(&job_id).await.expect("stored key");
+
+    // Seed 500 encrypted log lines (should cap at 400 lines).
+    {
+        let mut guard = backend.state.lock().expect("lock");
+        let mut frames = Vec::new();
+        for seq in 1..=500u64 {
+            let line = format!("line-{seq:04}\n");
+            let sealed = job_key
+                .seal_log_frame(&job_id, "shard-0", 1, seq, line.as_bytes())
+                .expect("seal");
+            frames.push(SealedLogFrameView {
+                shard_id: "shard-0".into(),
+                lease_id: 1,
+                seq,
+                sealed_frame_b64: B64.encode(sealed.to_bytes()),
+            });
+        }
+        guard.logs.insert(job_id.clone(), frames);
+    }
+
+    // Also verify a fresh McpServer with an empty JobKeyStore unwraps the key from wrapped_keys!
+    let fresh_server = Arc::new(McpServer::new(backend.clone()));
+    let logs_resp = fresh_server
+        .handle_request(compute_mcp::JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(2)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "compute_logs",
+                "arguments": { "job_id": job_id }
+            })),
+        })
+        .await
+        .expect("logs resp");
+    let sc = &logs_resp.result.expect("res")["structuredContent"];
+    assert_eq!(sc["line_count"], 400);
+    assert_eq!(sc["has_more"], true);
+    assert!(
+        sc["byte_count"].as_u64().expect("bytes") <= 64 * 1024,
+        "must stay <= 64 KiB"
+    );
+    assert!(
+        sc["text"]
+            .as_str()
+            .expect("text")
+            .starts_with("line-0001\n")
+    );
+
+    // Seed huge lines totaling > 64 KiB across only 10 lines -> capped at <= 64 KiB.
+    {
+        let mut guard = backend.state.lock().expect("lock");
+        let mut frames = Vec::new();
+        for seq in 1..=10u64 {
+            let line = format!("{}\n", "X".repeat(10_000));
+            let sealed = job_key
+                .seal_log_frame(&job_id, "shard-0", 2, seq, line.as_bytes())
+                .expect("seal");
+            frames.push(SealedLogFrameView {
+                shard_id: "shard-0".into(),
+                lease_id: 2,
+                seq,
+                sealed_frame_b64: B64.encode(sealed.to_bytes()),
+            });
+        }
+        guard.logs.insert(job_id.clone(), frames);
+    }
+    let big_resp = fresh_server
+        .handle_request(compute_mcp::JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(3)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "compute_logs",
+                "arguments": { "job_id": job_id }
+            })),
+        })
+        .await
+        .expect("big logs");
+    let big_sc = &big_resp.result.expect("res")["structuredContent"];
+    let bytes = big_sc["byte_count"].as_u64().expect("bytes");
+    assert!(bytes <= 64 * 1024 && bytes > 0);
+    assert_eq!(big_sc["has_more"], true);
+}
+
+#[tokio::test]
+async fn compute_artifacts_downloads_verifies_and_rejects_path_traversal() {
+    let backend = Arc::new(FakeBackend::new());
+    let server = Arc::new(McpServer::new(backend.clone()));
+
+    let resp = server
+        .handle_request(compute_mcp::JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(1)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "compute_run",
+                "arguments": { "command": ["echo", "build"] }
+            })),
+        })
+        .await
+        .expect("resp");
+    let job_id = resp.result.expect("res")["task"]["taskId"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    let job_key = server.key_store().get(&job_id).await.expect("key");
+
+    // Build and seal output artifacts in FakeCas.
+    let artifact_bytes = b"compiled binary output";
+    let (manifest, chunks) = build_merkle_manifest(
+        &[ManifestInputFile {
+            path: "dist/out.txt",
+            executable: false,
+            data: artifact_bytes,
+        }],
+        MAX_CHUNK_BYTES,
+    )
+    .expect("manifest");
+    {
+        let mut guard = backend.state.lock().expect("lock");
+        for c in chunks {
+            let sealed = job_key
+                .seal_chunk("acct-1", &job_id, &c.data)
+                .expect("seal");
+            guard
+                .cas
+                .insert(c.digest.blake3_hex, sealed.payload.to_bytes());
+        }
+        let sealed_manifest = job_key
+            .seal_manifest("acct-1", &job_id, &manifest)
+            .expect("seal manifest");
+        guard
+            .cas
+            .insert(manifest.root_blake3_hex.clone(), sealed_manifest.to_bytes());
+        let job = guard.jobs.get_mut(&job_id).expect("job");
+        job.state = JobState::Completed;
+        job.shards[0].state = ShardState::Completed;
+        job.shards[0].output_digest = Some(CasDigest {
+            blake3_hex: manifest.root_blake3_hex.clone(),
+            size_bytes: manifest.total_bytes,
+        });
+    }
+
+    let out_dir = std::env::temp_dir().join(format!("orbyn-mcp-artifacts-{}", Uuid::new_v4()));
+    let art_resp = server
+        .handle_request(compute_mcp::JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(2)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "compute_artifacts",
+                "arguments": {
+                    "job_id": job_id,
+                    "output_dir": out_dir.to_string_lossy(),
+                }
+            })),
+        })
+        .await
+        .expect("artifacts");
+    let sc = &art_resp.result.expect("res")["structuredContent"];
+    assert_eq!(sc["files_written"], 1);
+    assert_eq!(
+        std::fs::read(out_dir.join("dist/out.txt")).expect("read artifact"),
+        artifact_bytes
+    );
+
+    // Path traversal rejection via validate_relative_path and multi-shard shard_id check.
+    assert!(validate_relative_path("../escape.txt").is_err());
+    assert!(validate_relative_path("/abs/path").is_err());
+    assert!(validate_relative_path("a\\b").is_err());
+
+    {
+        let mut guard = backend.state.lock().expect("lock");
+        let job = guard.jobs.get_mut(&job_id).expect("job");
+        job.shards.push(ShardStatusView {
+            shard_id: "../evil-shard".into(),
+            shard_index: 1,
+            state: ShardState::Completed,
+            output_digest: Some(CasDigest {
+                blake3_hex: manifest.root_blake3_hex.clone(),
+                size_bytes: manifest.total_bytes,
+            }),
+            ..ShardStatusView::default()
+        });
+    }
+    let bad_art = server
+        .handle_request(compute_mcp::JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(3)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "compute_artifacts",
+                "arguments": {
+                    "job_id": job_id,
+                    "output_dir": out_dir.to_string_lossy(),
+                }
+            })),
+        })
+        .await
+        .expect("bad artifacts");
+    assert_eq!(bad_art.error.expect("traversal err").code, -32602);
+    let _ = std::fs::remove_dir_all(&out_dir);
+}
+
+#[tokio::test]
+async fn loopback_http_transport_refuses_non_loopback_and_serves_mcp() {
+    assert!(parse_loopback_addr("127.0.0.1:8787").is_ok());
+    assert!(parse_loopback_addr("[::1]:8787").is_ok());
+    assert!(parse_loopback_addr("0.0.0.0:8787").is_err());
+    assert!(parse_loopback_addr("[::]:8787").is_err());
+    assert!(validate_loopback_bind("192.168.1.50:8787".parse().expect("ip")).is_err());
+
+    let backend = Arc::new(FakeBackend::new());
+    let server = Arc::new(McpServer::new(backend));
+    let app = compute_mcp::http_router(server);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::new();
+    let health = client
+        .get(format!("http://{addr}/health"))
+        .send()
+        .await
+        .expect("health");
+    assert_eq!(health.status(), reqwest::StatusCode::OK);
+
+    let init = client
+        .post(format!("http://{addr}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {}
+        }))
+        .send()
+        .await
+        .expect("init");
+    assert_eq!(init.status(), reqwest::StatusCode::OK);
+    let init_json: Value = init.json().await.expect("json");
+    assert_eq!(
+        init_json["result"]["serverInfo"]["name"],
+        "orbyn-compute-mcp"
+    );
+
+    let notif = client
+        .post(format!("http://{addr}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }))
+        .send()
+        .await
+        .expect("notif");
+    assert_eq!(notif.status(), reqwest::StatusCode::ACCEPTED);
+}

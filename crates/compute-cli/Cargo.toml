@@ -17,6 +17,7 @@ clap.workspace = true
 compute-contracts.workspace = true
 compute-core.workspace = true
 compute-crypto.workspace = true
+compute-mcp.workspace = true
 compute-node.workspace = true
 serde.workspace = true
 serde_json.workspace = true

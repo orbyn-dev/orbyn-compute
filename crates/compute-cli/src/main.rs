@@ -35,7 +35,8 @@ use tokio::sync::{RwLock, watch};
 use uuid::Uuid;
 
 use cli::{
-    Cli, Commands, DeviceAction, LimitsSubcommand, NodeSubcommand, ShareToggle, parse_byte_size,
+    Cli, Commands, DeviceAction, LimitsSubcommand, McpAction, NodeSubcommand, ShareToggle,
+    parse_byte_size,
 };
 
 #[tokio::main]
@@ -606,11 +607,22 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             print_output(json_mode, &serde_json::json!({ "error": msg }), msg);
             return Ok(ExitCode::from(2));
         }
-        Commands::Mcp(_) => {
-            let msg = "not enabled yet; added in Unit 3";
-            print_output(json_mode, &serde_json::json!({ "error": msg }), msg);
-            return Ok(ExitCode::from(2));
-        }
+        Commands::Mcp(args) => match args.action {
+            Some(McpAction::PrintConfig) => {
+                println!("{}", compute_mcp::MCP_CLIENT_CONFIG_JSON);
+            }
+            None => {
+                let store = Arc::new(FileKeyStore::new(&keystore_path));
+                let backend = Arc::new(compute_mcp::LiveHubBackend::new(store));
+                if let Some(addr_raw) = args.http {
+                    let addr = compute_mcp::parse_loopback_addr(&addr_raw)?;
+                    let server = Arc::new(compute_mcp::McpServer::new(backend));
+                    compute_mcp::serve_http(addr, server).await?;
+                } else {
+                    compute_mcp::serve_process_stdio(backend).await?;
+                }
+            }
+        },
     }
 
     Ok(ExitCode::SUCCESS)

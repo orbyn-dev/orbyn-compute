@@ -127,3 +127,12 @@ export interface McpClientStatus {
   configured: boolean;
   detail: string;
 }
+
+export type RuntimeMode = "desktop" | "demo" | "web";
+
+export interface ConnectWebHubRequest {
+  hubUrl: string;
+  token: string;
+  engineUrl?: string;
+  label?: string;
+}

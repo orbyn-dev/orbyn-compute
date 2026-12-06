@@ -1,14 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../components/Icon";
 import { Toggle } from "../components/Toggle";
-import { bridge, isDemoPreview, isTauriRuntime, type ComputeBridge } from "../lib/bridge";
+import {
+  bridge,
+  getRuntimeMode,
+  isDemoPreview,
+  isTauriRuntime,
+  type ComputeBridge,
+} from "../lib/bridge";
 import { CHOICES, type DarkTheme, type ThemeChoice } from "../lib/theme";
 import type {
   CreatePairingCodeResponse,
   DaemonStatusView,
   McpClientStatus,
   McpConfigSnippet,
+  RuntimeMode,
 } from "../lib/types";
+import { defaultWebHubUrl } from "../lib/webBridge";
 
 export type SettingsSection = "account" | "appearance" | "mcp" | "about";
 
@@ -36,6 +44,8 @@ export function SettingsView({
   notificationsEnabled = true,
   onNotificationsChange,
   initialSection = "account",
+  sectionNonce = 0,
+  runtimeMode,
   bridgeApi = bridge,
 }: {
   daemon: DaemonStatusView | null;
@@ -47,8 +57,13 @@ export function SettingsView({
   notificationsEnabled?: boolean;
   onNotificationsChange?: (enabled: boolean) => void;
   initialSection?: SettingsSection;
+  sectionNonce?: number;
+  runtimeMode?: RuntimeMode;
   bridgeApi?: ComputeBridge;
 }) {
+  const effectiveMode: RuntimeMode =
+    runtimeMode ?? (bridgeApi === bridge ? getRuntimeMode() : "desktop");
+  const webMode = effectiveMode === "web";
   const [section, setSection] = useState<SettingsSection>(initialSection);
   const [find, setFind] = useState("");
   const [mcpConfig, setMcpConfig] = useState<McpConfigSnippet | null>(null);
@@ -65,7 +80,10 @@ export function SettingsView({
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [engineUrl, setEngineUrl] = useState("https://api.orbyn.dev");
-  const [hubUrl, setHubUrl] = useState("https://compute.orbyn.dev");
+  const [hubUrl, setHubUrl] = useState(() =>
+    webMode ? defaultWebHubUrl() : "https://compute.orbyn.dev",
+  );
+  const [webToken, setWebToken] = useState("");
   const [deviceName, setDeviceName] = useState("");
 
   const [pairingSuggestedName, setPairingSuggestedName] = useState("");
@@ -82,6 +100,15 @@ export function SettingsView({
   const copyPairTimerRef = useRef<number | null>(null);
 
   const canWriteLocal = bridgeApi !== bridge || isTauriRuntime() || isDemoPreview();
+  const canManageSession = webMode || canWriteLocal;
+
+  useEffect(() => {
+    if (sectionNonce > 0) {
+      setSection(initialSection);
+      setError(null);
+      setNotice(null);
+    }
+  }, [initialSection, sectionNonce]);
 
   const loadMcpClients = useCallback(async () => {
     const seq = ++mcpLoadSeqRef.current;
@@ -116,13 +143,13 @@ export function SettingsView({
           if (active) setError(err instanceof Error ? err.message : String(err));
         });
     }
-    if (mcpClients === null && !mcpLoading && !mcpError) {
+    if (mcpClients === null && !mcpLoading && !mcpError && !webMode) {
       void loadMcpClients();
     }
     return () => {
       active = false;
     };
-  }, [bridgeApi, loadMcpClients, mcpClients, mcpConfig, mcpError, mcpLoading, section]);
+  }, [bridgeApi, loadMcpClients, mcpClients, mcpConfig, mcpError, mcpLoading, section, webMode]);
 
   useEffect(() => {
     if (!pairing) return;
@@ -211,6 +238,35 @@ export function SettingsView({
       setPassword("");
       await onRefreshDaemon();
       setNotice(`Signed in as ${summary.email} (${summary.device_name}).`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      authLockRef.current = false;
+      setBusy(false);
+    }
+  };
+
+  const handleConnectWeb = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (authLockRef.current) return;
+    if (!bridgeApi.connectWebHub) {
+      setError("Web Hub connection helper is unavailable.");
+      return;
+    }
+    authLockRef.current = true;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const next = await bridgeApi.connectWebHub({
+        hubUrl: hubUrl.trim(),
+        token: webToken,
+        engineUrl: engineUrl.trim() || undefined,
+        label: email.trim() || undefined,
+      });
+      setWebToken("");
+      await onRefreshDaemon();
+      setNotice(`Connected to Compute Hub (${next.auth.hub_url ?? hubUrl.trim()}).`);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -382,39 +438,64 @@ export function SettingsView({
           {section === "account" && (
             <>
               <div className="bh">
-                <b>Orbyn Engine</b>
-                <span>OPAQUE + Ed25519/X25519 keys stay inside Rust &amp; OS storage</span>
+                <b>{webMode ? "Compute Hub Session" : "Orbyn Engine"}</b>
+                <span>
+                  {webMode
+                    ? "Session token stays in memory only and clears when you close this tab"
+                    : "OPAQUE + Ed25519/X25519 keys stay inside Rust & OS storage"}
+                </span>
               </div>
 
               <div className="card settings-card">
                 <div className="kv settings-row">
                   <span>Status</span>
                   <b style={{ display: "inline-flex", alignItems: "center", gap: "var(--sp-8)" }}>
-                    {auth?.logged_in ? "Connected" : "Not signed in"}
-                    <span className={`pillx ${auth?.logged_in ? "on" : "amber"}`}>
-                      {auth?.logged_in ? "Signed in" : "Local-only"}
+                    {auth?.logged_in
+                      ? "Connected"
+                      : webMode
+                        ? "Disconnected"
+                        : "Not signed in"}
+                    <span className={`pillx ${auth?.logged_in ? "on" : webMode ? "" : "amber"}`}>
+                      {auth?.logged_in
+                        ? webMode
+                          ? "Connected"
+                          : "Signed in"
+                        : webMode
+                          ? "Web"
+                          : "Local-only"}
                     </span>
+                    {webMode && auth?.logged_in && <span className="pillx">Web</span>}
                   </b>
                 </div>
 
                 {auth?.logged_in ? (
                   <>
-                    <div className="kv settings-row">
-                      <span>Engine Connection</span>
-                      <b>Authenticated via Orbyn Engine</b>
-                    </div>
-                    <div className="kv settings-row">
-                      <span>Device Name</span>
-                      <b>{auth.device_name ?? "—"}</b>
-                    </div>
-                    <div className="kv settings-row">
-                      <span>Device ID</span>
-                      <b className="mono">{auth.device_id ?? "—"}</b>
-                    </div>
-                    <div className="kv settings-row">
-                      <span>Account ID</span>
-                      <b className="mono">{auth.account_id ?? "—"}</b>
-                    </div>
+                    {!webMode && (
+                      <>
+                        <div className="kv settings-row">
+                          <span>Engine Connection</span>
+                          <b>Authenticated via Orbyn Engine</b>
+                        </div>
+                        <div className="kv settings-row">
+                          <span>Device Name</span>
+                          <b>{auth.device_name ?? "—"}</b>
+                        </div>
+                        <div className="kv settings-row">
+                          <span>Device ID</span>
+                          <b className="mono">{auth.device_id ?? "—"}</b>
+                        </div>
+                        <div className="kv settings-row">
+                          <span>Account ID</span>
+                          <b className="mono">{auth.account_id ?? "—"}</b>
+                        </div>
+                      </>
+                    )}
+                    {webMode && auth.account_id && auth.account_id !== "Web session" && (
+                      <div className="kv settings-row">
+                        <span>Account Email</span>
+                        <b className="mono">{auth.account_id}</b>
+                      </div>
+                    )}
                     <div className="kv settings-row">
                       <span>Engine URL</span>
                       <b className="mono">{auth.engine_url ?? "—"}</b>
@@ -426,7 +507,7 @@ export function SettingsView({
                   </>
                 ) : (
                   <div className="kv settings-row">
-                    <span>Engine Connection</span>
+                    <span>{webMode ? "Hub Connection" : "Engine Connection"}</span>
                     <b>Not connected</b>
                   </div>
                 )}
@@ -448,13 +529,13 @@ export function SettingsView({
                           placeholder="e.g. linux-gpu-box"
                           value={pairingSuggestedName}
                           onChange={(e) => setPairingSuggestedName(e.target.value)}
-                          disabled={pairingBusy || !canWriteLocal}
+                          disabled={pairingBusy || !canManageSession}
                         />
                       </label>
                       <button
                         type="button"
                         className="btn"
-                        disabled={pairingBusy || !canWriteLocal}
+                        disabled={pairingBusy || !canManageSession}
                         onClick={() => void handleCreatePairingCode()}
                       >
                         <Icon name="key" small />
@@ -493,23 +574,105 @@ export function SettingsView({
                   </div>
 
                   <div className="bh">
-                    <b>Device Session</b>
+                    <b>{webMode ? "Web Session" : "Device Session"}</b>
                     <span></span>
                   </div>
                   <div className="card settings-card">
                     <div className="kv settings-row">
-                      <span>Clear local session and device keys on this machine.</span>
+                      <span>
+                        {webMode
+                          ? "Clear the ephemeral session bearer token from browser memory."
+                          : "Clear local session and device keys on this machine."}
+                      </span>
                       <button
                         type="button"
                         className="danger"
-                        disabled={busy || !canWriteLocal}
+                        disabled={busy || !canManageSession}
                         onClick={() => void handleLogout()}
                       >
                         <Icon name="key" small />
-                        {busy ? "Signing out..." : "Sign Out & Forget Keys"}
+                        {webMode
+                          ? busy
+                            ? "Disconnecting..."
+                            : "Disconnect"
+                          : busy
+                            ? "Signing out..."
+                            : "Sign Out & Forget Keys"}
                       </button>
                     </div>
                   </div>
+                </>
+              ) : webMode ? (
+                <>
+                  <div className="bh">
+                    <b>Connect Web Dashboard</b>
+                    <span>Session stays in memory only and clears when you close this tab</span>
+                  </div>
+                  <form className="card auth-form" onSubmit={(e) => void handleConnectWeb(e)}>
+                    <div className="auth-form-grid">
+                      <label>
+                        <span>Compute Hub URL</span>
+                        <input
+                          aria-label="Compute Hub URL"
+                          className="field mono"
+                          type="url"
+                          required
+                          value={hubUrl}
+                          onChange={(e) => setHubUrl(e.target.value)}
+                          disabled={busy}
+                        />
+                      </label>
+                      <label>
+                        <span>Session Bearer Token</span>
+                        <input
+                          aria-label="Session Bearer Token"
+                          className="field mono"
+                          type="password"
+                          required
+                          placeholder="Paste Hub/Engine bearer token"
+                          value={webToken}
+                          onChange={(e) => setWebToken(e.target.value)}
+                          disabled={busy}
+                        />
+                      </label>
+                      <label>
+                        <span>Engine URL (for pairing codes)</span>
+                        <input
+                          aria-label="Engine URL"
+                          className="field mono"
+                          type="url"
+                          value={engineUrl}
+                          onChange={(e) => setEngineUrl(e.target.value)}
+                          disabled={busy}
+                        />
+                      </label>
+                      <label>
+                        <span>Account Email (optional, for pairing)</span>
+                        <input
+                          aria-label="Account Email"
+                          className="field"
+                          type="email"
+                          placeholder="you@example.com"
+                          value={email}
+                          onChange={(e) => setEmail(e.target.value)}
+                          disabled={busy}
+                        />
+                      </label>
+                    </div>
+                    <div className="auth-form-foot">
+                      <button
+                        type="submit"
+                        className="btn"
+                        disabled={busy || !hubUrl.trim() || !webToken.trim()}
+                      >
+                        <Icon name="key" small />
+                        {busy ? "Connecting..." : "Connect"}
+                      </button>
+                      <span className="inline-note">
+                        Session stays in memory only and clears when you close this tab.
+                      </span>
+                    </div>
+                  </form>
                 </>
               ) : (
                 <>
@@ -677,78 +840,89 @@ export function SettingsView({
                 <span>Install Orbyn Compute MCP safely without touching existing servers</span>
               </div>
 
-              <div className="card settings-card">
-                {mcpError ? (
+              {webMode ? (
+                <div className="card settings-card">
                   <div className="kv settings-row">
-                    <span>Could not inspect installed AI agents: {mcpError}</span>
-                    <button
-                      type="button"
-                      className="ghost"
-                      disabled={mcpLoading}
-                      onClick={() => void loadMcpClients()}
-                    >
-                      {mcpLoading ? "Retrying..." : "Retry"}
-                    </button>
+                    <span>One-click local agent config is available in the Desktop app.</span>
+                    <span className="pillx">Desktop only</span>
                   </div>
-                ) : mcpClients === null ? (
-                  <div className="kv settings-row">
-                    <span>Inspecting installed AI agents...</span>
-                  </div>
-                ) : (
-                  mcpClients.map((client) => {
-                    const rowBusy = mcpBusyId === client.id;
-                    const badgeClass = client.configured
-                      ? "pillx on"
-                      : client.detected
-                        ? "pillx amber"
-                        : "pillx";
-                    const badgeLabel = client.configured
-                      ? "Configured"
-                      : client.detected
-                        ? "Ready"
-                        : "Not detected";
-                    return (
-                      <div className="srow" key={client.id}>
-                        <div className="lab2">
-                          <div className="mcp-client-head">
-                            <b>{client.name}</b>
-                            <span className={badgeClass}>{badgeLabel}</span>
-                          </div>
-                          <small className="mono mcp-client-path">{client.config_path}</small>
-                        </div>
-                        <div className="ctrl">
-                          {client.configured ? (
-                            <button
-                              type="button"
-                              className="ghost"
-                              disabled={mcpBusy || !canWriteLocal}
-                              aria-label={`Remove ${client.name}`}
-                              onClick={() => void handleRemoveMcpClient(client.id)}
-                            >
-                              {rowBusy ? "Removing..." : "Remove"}
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              className="btn"
-                              disabled={mcpBusy || !canWriteLocal}
-                              aria-label={`Configure ${client.name}`}
-                              onClick={() => void handleConfigureMcpClient(client.id)}
-                            >
-                              {rowBusy ? "Configuring..." : "Configure"}
-                            </button>
-                          )}
-                        </div>
+                </div>
+              ) : (
+                <>
+                  <div className="card settings-card">
+                    {mcpError ? (
+                      <div className="kv settings-row">
+                        <span>Could not inspect installed AI agents: {mcpError}</span>
+                        <button
+                          type="button"
+                          className="ghost"
+                          disabled={mcpLoading}
+                          onClick={() => void loadMcpClients()}
+                        >
+                          {mcpLoading ? "Retrying..." : "Retry"}
+                        </button>
                       </div>
-                    );
-                  })
-                )}
-              </div>
+                    ) : mcpClients === null ? (
+                      <div className="kv settings-row">
+                        <span>Inspecting installed AI agents...</span>
+                      </div>
+                    ) : (
+                      mcpClients.map((client) => {
+                        const rowBusy = mcpBusyId === client.id;
+                        const badgeClass = client.configured
+                          ? "pillx on"
+                          : client.detected
+                            ? "pillx amber"
+                            : "pillx";
+                        const badgeLabel = client.configured
+                          ? "Configured"
+                          : client.detected
+                            ? "Ready"
+                            : "Not detected";
+                        return (
+                          <div className="srow" key={client.id}>
+                            <div className="lab2">
+                              <div className="mcp-client-head">
+                                <b>{client.name}</b>
+                                <span className={badgeClass}>{badgeLabel}</span>
+                              </div>
+                              <small className="mono mcp-client-path">{client.config_path}</small>
+                            </div>
+                            <div className="ctrl">
+                              {client.configured ? (
+                                <button
+                                  type="button"
+                                  className="ghost"
+                                  disabled={mcpBusy || !canWriteLocal}
+                                  aria-label={`Remove ${client.name}`}
+                                  onClick={() => void handleRemoveMcpClient(client.id)}
+                                >
+                                  {rowBusy ? "Removing..." : "Remove"}
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="btn"
+                                  disabled={mcpBusy || !canWriteLocal}
+                                  aria-label={`Configure ${client.name}`}
+                                  onClick={() => void handleConfigureMcpClient(client.id)}
+                                >
+                                  {rowBusy ? "Configuring..." : "Configure"}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
 
-              {!canWriteLocal && (
-                <span className="inline-note">
-                  Launch the desktop app to configure local agent MCP files.
-                </span>
+                  {!canWriteLocal && (
+                    <span className="inline-note">
+                      Launch the desktop app to configure local agent MCP files.
+                    </span>
+                  )}
+                </>
               )}
 
               <div className="bh">
@@ -791,13 +965,18 @@ export function SettingsView({
             <>
               <div className="bh">
                 <b>About Orbyn Compute</b>
-                <span>Desktop &amp; local daemon controller</span>
+                <span>
+                  {webMode ? "Remote fleet & queue web dashboard" : "Desktop & local daemon controller"}
+                </span>
               </div>
 
               <div className="card settings-card">
                 <div className="kv settings-row">
                   <span>Application</span>
-                  <b>Orbyn Compute</b>
+                  <b style={{ display: "inline-flex", alignItems: "center", gap: "var(--sp-8)" }}>
+                    Orbyn Compute
+                    {webMode && <span className="pillx">Web</span>}
+                  </b>
                 </div>
                 <div className="kv settings-row">
                   <span>Version</span>

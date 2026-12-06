@@ -229,6 +229,7 @@ impl MultiNodeHarness {
             ws_idle_secs,
             session_recheck_secs: 30,
             max_queued_jobs: 64,
+            web_dist_dir: None,
         };
 
         let pool: PgPool = compute_hub::connect_pool(&config)

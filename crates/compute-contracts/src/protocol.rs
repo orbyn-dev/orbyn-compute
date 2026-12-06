@@ -79,6 +79,9 @@ pub struct ScopedWorkerCert {
 pub struct NodeConnectProof {
     pub account_id: String,
     pub device_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub device_name: Option<String>,
     pub nonce_b64: String,
     #[ts(type = "number")]
     pub signed_at_unix: i64,
@@ -100,6 +103,7 @@ impl fmt::Debug for NodeConnectProof {
         f.debug_struct("NodeConnectProof")
             .field("account_id", &self.account_id)
             .field("device_id", &self.device_id)
+            .field("device_name", &self.device_name)
             .field("nonce_b64", &self.nonce_b64)
             .field("signed_at_unix", &self.signed_at_unix)
             .field("signature_b64", &self.signature_b64)
@@ -154,6 +158,9 @@ pub enum NodeClientMessage {
         active_budget: NodeBudget,
         #[serde(default)]
         active_leases: Vec<ActiveLeaseRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        device_name: Option<String>,
     },
     LeaseAck {
         job_id: String,

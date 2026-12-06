@@ -12,6 +12,44 @@ use tokio::sync::RwLock;
 use crate::error::NodeError;
 use crate::platform::set_restrictive_file_permissions;
 
+/// Validates and trims a human-friendly node name (`1..=64` chars, no control characters).
+pub fn validate_node_name(name: &str) -> Result<String, NodeError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(NodeError::InvalidInput(
+            "node name cannot be empty".to_string(),
+        ));
+    }
+    if trimmed.chars().count() > 64 {
+        return Err(NodeError::InvalidInput(
+            "node name cannot exceed 64 characters".to_string(),
+        ));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(NodeError::InvalidInput(
+            "node name cannot contain control characters".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn normalize_name_candidate(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    Some(trimmed.chars().take(64).collect())
+}
+
+/// Resolves the effective human-friendly node name:
+/// `policy.node_name` -> `identity.device_name` -> OS hostname -> `"orbyn-node"`.
+pub fn effective_node_name(policy_name: Option<&str>, identity_name: Option<&str>) -> String {
+    normalize_name_candidate(policy_name)
+        .or_else(|| normalize_name_candidate(identity_name))
+        .or_else(|| normalize_name_candidate(sysinfo::System::host_name().as_deref()))
+        .unwrap_or_else(|| "orbyn-node".to_string())
+}
+
 /// Creates a safe default [`NodePolicyFile`] (`role = client`, `sharing_enabled = false`).
 pub fn default_policy(data_dir: impl Into<String>) -> NodePolicyFile {
     let ceiling = NodeCeiling::default();
@@ -28,6 +66,7 @@ pub fn default_policy(data_dir: impl Into<String>) -> NodePolicyFile {
         active_budget,
         sharing_enabled: false,
         data_dir: data_dir.into(),
+        node_name: None,
     }
 }
 
@@ -52,6 +91,15 @@ pub fn load_policy(path: &Path) -> Result<NodePolicyFile, NodeError> {
     let clamped = clamp_budget(policy.role, &policy.ceiling, &requested)?;
     policy.sharing_enabled = clamped.sharing_enabled;
     policy.active_budget = clamped;
+    if let Some(raw_name) = policy.node_name.take() {
+        match validate_node_name(&raw_name) {
+            Ok(valid) => policy.node_name = Some(valid),
+            Err(err) => {
+                tracing::warn!(error = %err, "ignoring invalid node_name in node-policy.toml");
+                policy.node_name = None;
+            }
+        }
+    }
     Ok(policy)
 }
 
@@ -61,6 +109,9 @@ pub fn save_policy(path: &Path, policy: &NodePolicyFile) -> Result<NodePolicyFil
         return Err(NodeError::UnsupportedPolicyVersion(policy.schema_version));
     }
     let mut sanitized = policy.clone();
+    if let Some(name) = sanitized.node_name.take() {
+        sanitized.node_name = Some(validate_node_name(&name)?);
+    }
     let mut requested = sanitized.active_budget.clone();
     requested.sharing_enabled = sanitized.role.can_share() && sanitized.sharing_enabled;
     let clamped = clamp_budget(sanitized.role, &sanitized.ceiling, &requested)?;
@@ -153,6 +204,17 @@ impl PolicyManager {
         Ok(saved)
     }
 
+    /// Persists a validated human-friendly `node_name` atomically into `node-policy.toml`.
+    pub async fn set_node_name(&self, name: &str) -> Result<NodePolicyFile, NodeError> {
+        let validated = validate_node_name(name)?;
+        let mut guard = self.state.write().await;
+        let mut next = guard.clone();
+        next.node_name = Some(validated);
+        let saved = save_policy(&self.path, &next)?;
+        *guard = saved.clone();
+        Ok(saved)
+    }
+
     /// Updates the local role and hard ceiling (`orbyn-compute node init` / `node limits set --ceiling`).
     pub async fn update_local_ceiling(
         &self,
@@ -227,6 +289,34 @@ mod tests {
         assert_eq!(clamped.active_budget.max_cpu_cores, 4);
         assert_eq!(clamped.active_budget.free_cpu_cores, 4);
         assert_eq!(clamped.active_budget.sandbox, SandboxKind::Container);
+
+        let renamed = mgr.set_node_name("  studio-m4  ").await.expect("rename");
+        assert_eq!(renamed.node_name.as_deref(), Some("studio-m4"));
+        let reloaded = load_policy(&path).expect("reload");
+        assert_eq!(reloaded.node_name.as_deref(), Some("studio-m4"));
+
+        assert!(mgr.set_node_name("   ").await.is_err());
+        assert!(mgr.set_node_name("bad\nname").await.is_err());
+        assert!(mgr.set_node_name("bad\x00name").await.is_err());
+        assert!(mgr.set_node_name(&"a".repeat(65)).await.is_err());
+        assert!(validate_node_name(&"a".repeat(64)).is_ok());
+
+        // Invalid hand-edited node_name on disk is ignored on load so unrelated saves succeed.
+        let raw_toml = std::fs::read_to_string(&path).expect("read toml");
+        let corrupted_toml = raw_toml.replace("studio-m4", "bad\\nname");
+        std::fs::write(&path, corrupted_toml).expect("write corrupted toml");
+        let loaded_sanitized = load_policy(&path).expect("load_policy tolerates invalid node_name");
+        assert_eq!(loaded_sanitized.node_name, None);
+        let mgr_reloaded =
+            PolicyManager::load_or_init(path.clone(), "/tmp/orbyn-data").expect("reload mgr");
+        assert!(mgr_reloaded.set_sharing(false).await.is_ok());
+
+        assert_eq!(
+            effective_node_name(Some("custom-node"), Some("id-name")),
+            "custom-node"
+        );
+        assert_eq!(effective_node_name(Some("   "), Some("id-name")), "id-name");
+        assert!(!effective_node_name(None, None).is_empty());
 
         if let Some(dir) = path.parent() {
             let _ = std::fs::remove_dir_all(dir);

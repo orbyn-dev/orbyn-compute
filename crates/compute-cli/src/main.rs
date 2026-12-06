@@ -14,8 +14,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use clap::Parser;
 use compute_contracts::{
     DeviceRole, FailurePolicy, JobKind, JobPriority, JobSpec, JobState, LocalIpcRequest,
-    NodeBudget, NodeControlAction, NodeStatus, RetryPolicy, ScopedWorkerCert, ShardConstraints,
-    ShardEdge, ShardSpec,
+    LocalIpcResponse, NodeBudget, NodeControlAction, NodeStatus, RegisteredNode, RetryPolicy,
+    ScopedWorkerCert, ShardConstraints, ShardEdge, ShardSpec,
 };
 use compute_core::dag::DagPlan;
 use compute_crypto::{DeviceKeys, DevicePublic, ManifestInputFile, sign_scoped_worker_cert};
@@ -33,7 +33,7 @@ use compute_node::lan::{
 use compute_node::platform::{
     check_docker_available, default_config_dir, default_data_dir, default_ipc_endpoint,
 };
-use compute_node::policy::PolicyManager;
+use compute_node::policy::{PolicyManager, validate_node_name};
 use compute_node::runner::{ContainerRunner, PolicyRunner, ProcessRunner, SandboxRunner};
 use compute_node::service::{install_service, service_status, uninstall_service};
 use compute_node::worker::{
@@ -500,6 +500,37 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 .await?;
                 print_output(json_mode, &resp, "node draining");
             }
+            NodeSubcommand::Rename { name } => {
+                let validated = validate_node_name(&name)?;
+                let req = LocalIpcRequest::SetNodeName {
+                    name: validated.clone(),
+                };
+                match send_ipc_request(&ipc_endpoint, &req).await {
+                    Ok(LocalIpcResponse::PolicyUpdated { policy }) => {
+                        let shown = policy.node_name.as_deref().unwrap_or(&validated);
+                        print_output(json_mode, &policy, &format!("node renamed to `{shown}`"));
+                    }
+                    Ok(LocalIpcResponse::Error { error }) => {
+                        return Err(
+                            format!("rename failed ({}): {}", error.code, error.message).into()
+                        );
+                    }
+                    Ok(other) => {
+                        return Err(format!("unexpected IPC response: {other:?}").into());
+                    }
+                    Err(_) => {
+                        let mgr =
+                            PolicyManager::load_or_init(policy_path, &data_dir.to_string_lossy())?;
+                        let updated = mgr.set_node_name(&validated).await?;
+                        let shown = updated.node_name.as_deref().unwrap_or(&validated);
+                        print_output(
+                            json_mode,
+                            &updated,
+                            &format!("node renamed to `{shown}` (daemon offline)"),
+                        );
+                    }
+                }
+            }
         },
         Commands::Share(args) => {
             let enabled = matches!(args.state, ShareToggle::On);
@@ -604,11 +635,8 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
         Commands::Nodes => {
             let hub = load_hub_client(&keystore_path)?;
             let nodes = hub.list_nodes().await?;
-            print_output(
-                json_mode,
-                &nodes,
-                &format!("{} compute nodes registered", nodes.nodes.len()),
-            );
+            let human = format_nodes_human(&nodes.nodes);
+            print_output(json_mode, &nodes, &human);
         }
         Commands::Run(args) => {
             if let (Some(lan_peer), Some(lan_peer_device)) =
@@ -1465,6 +1493,52 @@ async fn wait_for_shutdown_signal() -> Result<(), std::io::Error> {
     }
 }
 
+fn format_bytes_human(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.1} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.0} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.0} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_nodes_human(nodes: &[RegisteredNode]) -> String {
+    if nodes.is_empty() {
+        return "0 compute nodes registered".to_owned();
+    }
+    let mut lines = Vec::with_capacity(nodes.len() + 1);
+    lines.push(format!("{} compute nodes registered:", nodes.len()));
+    for node in nodes {
+        let name = if node.name.trim().is_empty() {
+            node.device_id.as_str()
+        } else {
+            node.name.as_str()
+        };
+        let cpu_str = node
+            .capabilities
+            .cpu_usage_percent
+            .map_or_else(|| "--".to_owned(), |pct| format!("{pct}%"));
+        let mem_total = format_bytes_human(node.capabilities.total_memory_bytes);
+        let mem_str = match node.capabilities.memory_used_bytes {
+            Some(used) => format!("{} / {}", format_bytes_human(used), mem_total),
+            None => format!("-- / {mem_total}"),
+        };
+        let leases = node.capabilities.active_lease_count.unwrap_or(0);
+        lines.push(format!(
+            "{name}  status={:?}  role={:?}  cpu={cpu_str}  mem={mem_str}  leases={leases}  id={}",
+            node.status, node.role, node.device_id
+        ));
+    }
+    lines.join("\n")
+}
+
 fn print_output<T: Serialize>(json_mode: bool, value: &T, human_text: &str) {
     if json_mode {
         if let Ok(text) = serde_json::to_string_pretty(value) {
@@ -1517,4 +1591,37 @@ fn collect_dir(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_nodes_human;
+    use compute_contracts::{DeviceRole, NodeBudget, NodeCapabilities, NodeStatus, RegisteredNode};
+
+    #[test]
+    fn format_nodes_human_includes_name_status_role_cpu_mem_and_leases() {
+        assert_eq!(format_nodes_human(&[]), "0 compute nodes registered");
+        let gib = 1024 * 1024 * 1024;
+        let nodes = vec![RegisteredNode {
+            device_id: "dev_uuid_01".into(),
+            name: "studio-m4".into(),
+            role: DeviceRole::Both,
+            status: NodeStatus::Ready,
+            capabilities: NodeCapabilities {
+                total_memory_bytes: 64 * gib,
+                cpu_usage_percent: Some(37),
+                memory_used_bytes: Some(24 * gib),
+                active_lease_count: Some(2),
+                ..NodeCapabilities::default()
+            },
+            budget: NodeBudget::default(),
+        }];
+        let out = format_nodes_human(&nodes);
+        assert!(out.contains("studio-m4"), "{out}");
+        assert!(out.contains("Ready"), "{out}");
+        assert!(out.contains("Both"), "{out}");
+        assert!(out.contains("cpu=37%"), "{out}");
+        assert!(out.contains("24.0 GiB / 64.0 GiB"), "{out}");
+        assert!(out.contains("leases=2"), "{out}");
+    }
 }

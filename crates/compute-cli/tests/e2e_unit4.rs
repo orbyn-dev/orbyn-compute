@@ -134,6 +134,7 @@ fn make_worker_policy(data_dir: &Path, cpu_cores: u32) -> NodePolicyFile {
         active_budget: budget,
         sharing_enabled: true,
         data_dir: data_dir.to_string_lossy().into_owned(),
+        node_name: None,
     }
 }
 

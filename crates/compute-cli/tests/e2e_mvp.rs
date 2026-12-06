@@ -118,6 +118,7 @@ fn make_node_policy(data_dir: &Path, role: DeviceRole, share: bool) -> NodePolic
         active_budget: budget,
         sharing_enabled: share && role.can_share(),
         data_dir: data_dir.to_string_lossy().into_owned(),
+        node_name: None,
     }
 }
 

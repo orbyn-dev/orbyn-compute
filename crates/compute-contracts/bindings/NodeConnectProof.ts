@@ -9,4 +9,4 @@ import type { ScopedWorkerCert } from "./ScopedWorkerCert";
  * Node handshake proof signing `(account_id, device_id, nonce, signed_at_unix)` under
  * `orbyn/compute-connect/v1`.
  */
-export type NodeConnectProof = { account_id: string, device_id: string, nonce_b64: string, signed_at_unix: number, signature_b64: string, bearer_token?: string, scoped_cert?: ScopedWorkerCert, role: DeviceRole, capabilities: NodeCapabilities, active_budget: NodeBudget, active_leases: Array<ActiveLeaseRef>, };
+export type NodeConnectProof = { account_id: string, device_id: string, device_name?: string, nonce_b64: string, signed_at_unix: number, signature_b64: string, bearer_token?: string, scoped_cert?: ScopedWorkerCert, role: DeviceRole, capabilities: NodeCapabilities, active_budget: NodeBudget, active_leases: Array<ActiveLeaseRef>, };

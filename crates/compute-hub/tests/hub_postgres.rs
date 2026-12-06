@@ -144,6 +144,7 @@ fn ready_caps() -> NodeCapabilities {
         has_container_runtime: true,
         warm_cas_digests: vec![],
         lan_endpoint: None,
+        ..NodeCapabilities::default()
     }
 }
 
@@ -254,6 +255,7 @@ async fn connect_and_auth_node(
             proof: NodeConnectProof {
                 account_id: account_id.into(),
                 device_id: device_id.into(),
+                device_name: None,
                 nonce_b64: challenge.nonce_b64,
                 signed_at_unix: now,
                 signature_b64: URL_SAFE_NO_PAD.encode(sig),
@@ -727,6 +729,7 @@ async fn startup_grace_45s_reattach_and_engine_outage_120s_vs_401_revoke() {
         &pool,
         "acct-1",
         "n1",
+        Some("node-1"),
         DeviceRole::Node,
         &ready_caps(),
         ready_budget(true),
@@ -840,6 +843,7 @@ async fn startup_grace_45s_reattach_and_engine_outage_120s_vs_401_revoke() {
             proof: NodeConnectProof {
                 account_id: "acct-1".into(),
                 device_id: "n1".into(),
+                device_name: Some("node-1".into()),
                 nonce_b64: ch.nonce_b64,
                 signed_at_unix: now,
                 signature_b64: URL_SAFE_NO_PAD.encode(sig),
@@ -867,6 +871,7 @@ async fn startup_grace_45s_reattach_and_engine_outage_120s_vs_401_revoke() {
             capabilities: ready_caps(),
             active_budget: ready_budget(true),
             active_leases: vec![],
+            device_name: None,
         },
     )
     .await;
@@ -1576,6 +1581,7 @@ async fn list_jobs_action_cache_and_load_parent_outputs_enforce_e2e_invariants()
         &pool,
         "acct-1",
         "n3",
+        Some("node-3"),
         DeviceRole::Node,
         &ready_caps(),
         ready_budget(true),
@@ -1966,4 +1972,159 @@ async fn submit_job_rejects_unsafe_job_id_and_shard_id() {
     }
 
     let _ = ws1.close(None).await;
+}
+
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn node_registration_and_heartbeat_rename_update_name_and_telemetry() {
+    let _guard = db_guard().lock().await;
+    let (url, pool) = setup_clean_db().await;
+    let hub = start_hub_with_config(test_config(url, temp_cas_dir("rename")), pool.clone()).await;
+    let client = reqwest::Client::new();
+
+    let _sub_keys = register_device(&hub.verifier, "tok-sub", "acct-1", "laptop-1");
+    let node_keys = register_device(&hub.verifier, "tok-node", "acct-1", "dev-uuid-1234");
+    let fallback_keys =
+        register_device(&hub.verifier, "tok-fallback", "acct-1", "dev-uuid-fallback");
+
+    // 1. Register fallback node with empty device_name -> falls back to device_id.
+    db::upsert_connected_node(
+        &pool,
+        "acct-1",
+        "dev-uuid-fallback",
+        Some("   "),
+        DeviceRole::Node,
+        &ready_caps(),
+        ready_budget(true),
+    )
+    .await
+    .expect("upsert fallback");
+    let fallback_node = db::get_account_node(&pool, "acct-1", "dev-uuid-fallback")
+        .await
+        .expect("get fallback")
+        .expect("present");
+    assert_eq!(fallback_node.name, "dev-uuid-fallback");
+    let _ = fallback_keys;
+
+    // 2. Connect WS node with explicit human device_name and live telemetry.
+    let (mut ws, _, _) = tokio_tungstenite::connect_async(format!("{}/v1/nodes/ws", hub.ws_base))
+        .await
+        .map(|(s, _)| (s, (), ()))
+        .expect("ws connect");
+    let ch = match next_ws_msg(&mut ws).await {
+        NodeServerMessage::Challenge { challenge } => challenge,
+        other => panic!("expected Challenge, got {other:?}"),
+    };
+    let nonce: [u8; 32] = URL_SAFE_NO_PAD
+        .decode(ch.nonce_b64.as_bytes())
+        .expect("b64")
+        .try_into()
+        .expect("32");
+    let now = Utc::now().timestamp();
+    let sig = sign_connect_proof(&node_keys, "acct-1", "dev-uuid-1234", &nonce, now).expect("sig");
+    let mut initial_caps = ready_caps();
+    initial_caps.cpu_usage_percent = Some(23);
+    initial_caps.memory_used_bytes = Some(12 * GIB);
+    initial_caps.active_lease_count = Some(0);
+
+    send_ws_msg(
+        &mut ws,
+        &NodeClientMessage::Authenticate {
+            proof: NodeConnectProof {
+                account_id: "acct-1".into(),
+                device_id: "dev-uuid-1234".into(),
+                device_name: Some("  mac-studio  ".into()),
+                nonce_b64: ch.nonce_b64,
+                signed_at_unix: now,
+                signature_b64: URL_SAFE_NO_PAD.encode(sig),
+                bearer_token: Some("tok-node".into()),
+                scoped_cert: None,
+                role: DeviceRole::Both,
+                capabilities: initial_caps,
+                active_budget: ready_budget(true),
+                active_leases: vec![],
+            },
+        },
+    )
+    .await;
+    match next_ws_msg(&mut ws).await {
+        NodeServerMessage::Authenticated { .. } => {}
+        other => panic!("expected Authenticated, got {other:?}"),
+    }
+
+    let list1: NodeListResponse = client
+        .get(format!("{}/v1/nodes", hub.base_url))
+        .bearer_auth("tok-sub")
+        .send()
+        .await
+        .expect("list1")
+        .json()
+        .await
+        .expect("json1");
+    let n1 = list1
+        .nodes
+        .iter()
+        .find(|n| n.device_id == "dev-uuid-1234")
+        .expect("node in fleet");
+    assert_eq!(n1.name, "mac-studio");
+    assert_eq!(n1.capabilities.cpu_usage_percent, Some(23));
+    assert_eq!(n1.capabilities.memory_used_bytes, Some(12 * GIB));
+    assert_eq!(n1.capabilities.active_lease_count, Some(0));
+
+    // 3. Heartbeat with updated device_name + telemetry updates nodes.name immediately;
+    //    invalid control-char device_name is ignored without clobbering.
+    let mut hb_caps = ready_caps();
+    hb_caps.cpu_usage_percent = Some(64);
+    hb_caps.memory_used_bytes = Some(18 * GIB);
+    hb_caps.active_lease_count = Some(2);
+    send_ws_msg(
+        &mut ws,
+        &NodeClientMessage::Heartbeat {
+            capabilities: hb_caps.clone(),
+            active_budget: ready_budget(true),
+            active_leases: vec![],
+            device_name: Some("studio-m4-pro".into()),
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let list2: NodeListResponse = client
+        .get(format!("{}/v1/nodes", hub.base_url))
+        .bearer_auth("tok-sub")
+        .send()
+        .await
+        .expect("list2")
+        .json()
+        .await
+        .expect("json2");
+    let n2 = list2
+        .nodes
+        .iter()
+        .find(|n| n.device_id == "dev-uuid-1234")
+        .expect("node after hb");
+    assert_eq!(n2.name, "studio-m4-pro");
+    assert_eq!(n2.capabilities.cpu_usage_percent, Some(64));
+    assert_eq!(n2.capabilities.memory_used_bytes, Some(18 * GIB));
+    assert_eq!(n2.capabilities.active_lease_count, Some(2));
+
+    // Invalid control char name in Heartbeat must not overwrite valid name.
+    send_ws_msg(
+        &mut ws,
+        &NodeClientMessage::Heartbeat {
+            capabilities: hb_caps,
+            active_budget: ready_budget(true),
+            active_leases: vec![],
+            device_name: Some("bad\nname".into()),
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let n3 = db::get_account_node(&pool, "acct-1", "dev-uuid-1234")
+        .await
+        .expect("get n3")
+        .expect("present");
+    assert_eq!(n3.name, "studio-m4-pro");
+
+    let _ = ws.close(None).await;
 }

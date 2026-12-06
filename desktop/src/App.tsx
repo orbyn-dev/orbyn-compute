@@ -39,6 +39,8 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
   const [themeChoice, setThemeChoice] = useState<ThemeChoice>(() => readStoredChoice());
   const [darkTheme, setDarkThemeState] = useState<DarkTheme>(() => readDarkTheme());
   const sheetRef = useRef<HTMLElement>(null);
+  const refreshInFlightRef = useRef(false);
+  const daemonSeqRef = useRef(0);
 
   useEffect(() => {
     const sheet = sheetRef.current;
@@ -50,15 +52,34 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
     }
   }, [tab]);
 
-  const refreshDaemon = useCallback(async () => {
-    try {
-      const next = await bridgeApi.getDaemonStatus();
-      setDaemon(next);
-      setDaemonError(null);
-    } catch (err) {
-      setDaemonError(err instanceof Error ? err.message : String(err));
-    }
-  }, [bridgeApi]);
+  const refreshDaemon = useCallback(
+    async (force = false) => {
+      if (!force && refreshInFlightRef.current) return;
+      const seq = ++daemonSeqRef.current;
+      refreshInFlightRef.current = true;
+      try {
+        const next = await bridgeApi.getDaemonStatus();
+        if (seq !== daemonSeqRef.current) return;
+        setDaemon(next);
+        setDaemonError(null);
+      } catch (err) {
+        if (seq !== daemonSeqRef.current) return;
+        setDaemonError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (seq === daemonSeqRef.current) {
+          refreshInFlightRef.current = false;
+        }
+      }
+    },
+    [bridgeApi],
+  );
+
+  const applyDaemonChange = useCallback((next: DaemonStatusView) => {
+    daemonSeqRef.current += 1;
+    refreshInFlightRef.current = false;
+    setDaemon(next);
+    setDaemonError(null);
+  }, []);
 
   useEffect(() => {
     void refreshDaemon().finally(() => {
@@ -73,7 +94,7 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
 
     void bridgeApi.onPolicyUpdated(() => {
       if (active) {
-        void refreshDaemon();
+        void refreshDaemon(true);
       }
     }).then((unlisten) => {
       if (active) {
@@ -89,6 +110,21 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
       stopEvent?.();
     };
   }, [bridgeApi, refreshDaemon]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const poll = () => {
+      if (document.visibilityState === "visible") {
+        void refreshDaemon();
+      }
+    };
+    const timer = window.setInterval(poll, 2000);
+    document.addEventListener("visibilitychange", poll);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", poll);
+    };
+  }, [refreshDaemon]);
 
   const handleThemeChange = (choice: ThemeChoice) => {
     chooseTheme(choice);
@@ -187,9 +223,10 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
             <div className="meta">
               <b>{statusText}</b>
               <small>
-                {daemon?.auth.logged_in
-                  ? daemon.auth.device_name ?? "Signed in"
-                  : "Not signed in"}
+                {daemon?.node_name ??
+                  (daemon?.auth.logged_in
+                    ? (daemon.auth.device_name ?? "Signed in")
+                    : "Not signed in")}
               </small>
             </div>
           </div>
@@ -211,7 +248,7 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
                 <span className="mono">orbyn-compute node start</span>.
               </span>
               <div className="acts">
-                <button type="button" className="ghost" onClick={() => void refreshDaemon()}>
+                <button type="button" className="ghost" onClick={() => void refreshDaemon(true)}>
                   Reconnect
                 </button>
               </div>
@@ -228,7 +265,7 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
               </span>
               <span className="msg">{daemonError}</span>
               <div className="acts">
-                <button type="button" className="ghost" onClick={() => void refreshDaemon()}>
+                <button type="button" className="ghost" onClick={() => void refreshDaemon(true)}>
                   Retry
                 </button>
               </div>
@@ -238,7 +275,7 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
 
         {tab === "fleet" && <FleetView daemon={daemon} bridgeApi={bridgeApi} />}
         {tab === "machine" && (
-          <MachineView daemon={daemon} onDaemonChange={setDaemon} bridgeApi={bridgeApi} />
+          <MachineView daemon={daemon} onDaemonChange={applyDaemonChange} bridgeApi={bridgeApi} />
         )}
         {tab === "jobs" && <JobsView daemon={daemon} bridgeApi={bridgeApi} />}
         {tab === "settings" && (
@@ -248,7 +285,7 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
             darkTheme={darkTheme}
             onThemeChange={handleThemeChange}
             onDarkThemeChange={handleDarkThemeChange}
-            onRefreshDaemon={refreshDaemon}
+            onRefreshDaemon={() => refreshDaemon(true)}
             bridgeApi={bridgeApi}
           />
         )}

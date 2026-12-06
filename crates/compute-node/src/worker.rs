@@ -38,7 +38,7 @@ use crate::client::{
 };
 use crate::error::NodeError;
 use crate::platform::{clamp_budget_to_host, probe_capabilities};
-use crate::policy::PolicyManager;
+use crate::policy::{PolicyManager, effective_node_name};
 use crate::politeness::{IdleProbe, OsIdleProbe};
 use crate::runner::{RunJobRequest, RunOutcome, SandboxRunner};
 
@@ -649,6 +649,14 @@ impl Default for WorkerConfig {
     }
 }
 
+struct StatusSnapshot {
+    role: DeviceRole,
+    node_name: String,
+    caps: compute_contracts::NodeCapabilities,
+    budget: NodeBudget,
+    active_leases: Vec<ActiveLeaseRef>,
+}
+
 #[derive(Clone)]
 struct RunningLeaseHandle {
     lease_ref: ActiveLeaseRef,
@@ -828,21 +836,22 @@ impl WorkerRuntime {
             signed_at_unix,
         )?;
 
-        let (role, caps, budget, active_leases) = self.probe_status_snapshot().await?;
+        let snapshot = self.probe_status_snapshot().await?;
 
         let auth_msg = NodeClientMessage::Authenticate {
             proof: NodeConnectProof {
                 account_id: self.identity.account_id.clone(),
                 device_id: self.identity.device_id.clone(),
+                device_name: Some(snapshot.node_name),
                 nonce_b64: challenge.nonce_b64,
                 signed_at_unix,
                 signature_b64: B64.encode(sig),
                 bearer_token: None,
                 scoped_cert: self.config.scoped_cert.clone(),
-                role,
-                capabilities: caps,
-                active_budget: budget,
-                active_leases,
+                role: snapshot.role,
+                capabilities: snapshot.caps,
+                active_budget: snapshot.budget,
+                active_leases: snapshot.active_leases,
             },
         };
         send_ws_json(&mut stream, &auth_msg).await?;
@@ -1002,17 +1011,7 @@ impl WorkerRuntime {
         newly_preempted
     }
 
-    async fn probe_status_snapshot(
-        &self,
-    ) -> Result<
-        (
-            compute_contracts::DeviceRole,
-            compute_contracts::NodeCapabilities,
-            NodeBudget,
-            Vec<ActiveLeaseRef>,
-        ),
-        NodeError,
-    > {
+    async fn probe_status_snapshot(&self) -> Result<StatusSnapshot, NodeError> {
         let snap = self.policy.snapshot().await;
         let (idle_secs, on_battery) = self.sample_idle_probe().await;
         let user_idle = idle_secs.is_some_and(|s| s >= self.config.idle_after_secs);
@@ -1023,11 +1022,13 @@ impl WorkerRuntime {
         self.preempted.store(should_preempt, Ordering::SeqCst);
 
         let disk_pressure = self.cache.disk_pressure(snap.ceiling.min_free_disk_bytes);
-        let mut caps = probe_capabilities(
-            self.config.docker_available,
-            self.cache.warm_digests(),
-            disk_pressure,
-        );
+        let docker_available = self.config.docker_available;
+        let warm_digests = self.cache.warm_digests();
+        let mut caps = tokio::task::spawn_blocking(move || {
+            probe_capabilities(docker_available, warm_digests, disk_pressure)
+        })
+        .await
+        .map_err(|e| NodeError::Ipc(format!("capability probe task failed: {e}")))?;
         caps.user_idle = user_idle;
         caps.on_battery = on_battery;
         caps.lan_endpoint = self.config.lan_endpoint.clone();
@@ -1063,19 +1064,29 @@ impl WorkerRuntime {
             }
             (refs, cpu, mem, vram, storage)
         };
+        caps.active_lease_count = Some(u32::try_from(active_leases.len()).unwrap_or(u32::MAX));
         budget.free_cpu_cores = budget.free_cpu_cores.saturating_sub(used_cpu);
         budget.free_memory_bytes = budget.free_memory_bytes.saturating_sub(used_mem);
         budget.free_vram_bytes = budget.free_vram_bytes.saturating_sub(used_vram);
         budget.free_storage_bytes = budget.free_storage_bytes.saturating_sub(used_storage);
-        Ok((effective_role, caps, budget, active_leases))
+        let node_name =
+            effective_node_name(snap.node_name.as_deref(), Some(&self.identity.device_name));
+        Ok(StatusSnapshot {
+            role: effective_role,
+            node_name,
+            caps,
+            budget,
+            active_leases,
+        })
     }
 
     async fn build_heartbeat_message(&self) -> Result<NodeClientMessage, NodeError> {
-        let (_role, caps, budget, active_leases) = self.probe_status_snapshot().await?;
+        let snapshot = self.probe_status_snapshot().await?;
         Ok(NodeClientMessage::Heartbeat {
-            capabilities: caps,
-            active_budget: budget,
-            active_leases,
+            capabilities: snapshot.caps,
+            active_budget: snapshot.budget,
+            active_leases: snapshot.active_leases,
+            device_name: Some(snapshot.node_name),
         })
     }
 
@@ -4136,7 +4147,11 @@ mod tests {
             dir.join("work"),
         );
 
-        let (_role, caps, budget, _) = runtime.probe_status_snapshot().await.expect("snap");
+        let snap_view = runtime.probe_status_snapshot().await.expect("snap");
+        let caps = snap_view.caps;
+        let budget = snap_view.budget;
+        assert_eq!(caps.active_lease_count, Some(0));
+        assert!(!snap_view.node_name.is_empty());
         assert!(caps.user_idle);
         assert!(!caps.on_battery);
         assert_eq!(

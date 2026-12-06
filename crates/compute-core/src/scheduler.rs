@@ -393,6 +393,7 @@ mod tests {
                 has_container_runtime: true,
                 warm_cas_digests: vec![],
                 lan_endpoint: None,
+                ..NodeCapabilities::default()
             },
             budget: NodeBudget {
                 sharing_enabled: true,

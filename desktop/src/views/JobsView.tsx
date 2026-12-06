@@ -151,7 +151,7 @@ export function JobsView({
           {loggedIn && (
             <form
               onSubmit={(e) => void handleInspectLookup(e)}
-              style={{ display: "flex", gap: "6px" }}
+              style={{ display: "flex", alignItems: "center", gap: "6px" }}
             >
               <input
                 aria-label="Inspect job ID"
@@ -302,45 +302,58 @@ export function JobsView({
                         <b>Shards</b>
                         <span>{selectedJob.shards.length} total</span>
                       </div>
-                      <div className="tbl">
-                        <div className="tr tr-shards h">
-                          <span>Shard</span>
-                          <span>State</span>
-                          <span>Worker</span>
-                          <span>Attempt</span>
-                          <span>Exit</span>
-                        </div>
-                        {selectedJob.shards.map((shard) => {
-                          const sTone = shardStateTone(shard.state);
-                          return (
-                            <div className="tr tr-shards" key={shard.shard_id}>
-                              <span className="mono">{shard.shard_id}</span>
-                              <span>
-                                <span className={`pillx ${sTone === "neutral" ? "" : sTone}`}>
-                                  {statusLabel(shard.state)}
-                                </span>
-                              </span>
-                              <span className="mono t3">
-                                {shard.assigned_device_id
-                                  ? shortId(shard.assigned_device_id, 12)
-                                  : "—"}
-                              </span>
-                              <span className="mono">
-                                {shard.attempt}/{shard.max_attempts}
-                              </span>
-                              <span className="mono">
-                                {shard.exit_code !== undefined ? shard.exit_code : "—"}
-                              </span>
-                            </div>
-                          );
-                        })}
+                      <div className="table-wrap">
+                        <table className="data-table shards-table">
+                          <colgroup>
+                            <col />
+                            <col style={{ width: "120px" }} />
+                            <col />
+                            <col style={{ width: "84px" }} />
+                            <col style={{ width: "64px" }} />
+                          </colgroup>
+                          <thead>
+                            <tr>
+                              <th>Shard</th>
+                              <th>State</th>
+                              <th>Worker</th>
+                              <th>Attempt</th>
+                              <th className="col-right">Exit</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {selectedJob.shards.map((shard) => {
+                              const sTone = shardStateTone(shard.state);
+                              return (
+                                <tr className="data-row" key={shard.shard_id}>
+                                  <td className="mono truncate">{shard.shard_id}</td>
+                                  <td>
+                                    <span className={`pillx ${sTone === "neutral" ? "" : sTone}`}>
+                                      {statusLabel(shard.state)}
+                                    </span>
+                                  </td>
+                                  <td className="mono t3 truncate">
+                                    {shard.assigned_device_id
+                                      ? shortId(shard.assigned_device_id, 12)
+                                      : "—"}
+                                  </td>
+                                  <td className="mono">
+                                    {shard.attempt}/{shard.max_attempts}
+                                  </td>
+                                  <td className="mono col-right">
+                                    {shard.exit_code !== undefined ? shard.exit_code : "—"}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
                       </div>
                     </div>
 
                     <div className="blk">
                       <div className="bh">
                         <b>Decrypted Output Logs</b>
-                        <div style={{ display: "flex", gap: "6px" }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
                           <button
                             type="button"
                             className="ghost"

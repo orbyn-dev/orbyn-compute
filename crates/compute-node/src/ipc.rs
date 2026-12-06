@@ -13,7 +13,7 @@ use crate::cache::CasStore;
 use crate::client::KeyStore;
 use crate::error::NodeError;
 use crate::platform::{clamp_budget_to_host, probe_capabilities, set_restrictive_file_permissions};
-use crate::policy::PolicyManager;
+use crate::policy::{PolicyManager, effective_node_name};
 use crate::worker::WorkerRuntime;
 
 const MAX_IPC_FRAME_BYTES: usize = 256 * 1024;
@@ -47,11 +47,21 @@ pub async fn handle_ipc_request(req: LocalIpcRequest, state: &DaemonState) -> Lo
                     };
                 }
             };
-            let caps = probe_capabilities(
-                state.docker_available,
-                state.cache.warm_digests(),
-                cache.disk_pressure,
-            );
+            let docker_available = state.docker_available;
+            let warm_digests = state.cache.warm_digests();
+            let disk_pressure = cache.disk_pressure;
+            let mut caps = match tokio::task::spawn_blocking(move || {
+                probe_capabilities(docker_available, warm_digests, disk_pressure)
+            })
+            .await
+            {
+                Ok(caps) => caps,
+                Err(e) => {
+                    return LocalIpcResponse::Error {
+                        error: ApiError::new("probe_error", e.to_string()),
+                    };
+                }
+            };
             let active_budget = clamp_budget_to_host(&policy.active_budget, &caps);
             let auth = load_auth_view(state.keystore.as_ref());
             let status = *state.node_status.read().await;
@@ -66,9 +76,15 @@ pub async fn handle_ipc_request(req: LocalIpcRequest, state: &DaemonState) -> Lo
                 },
                 None => Vec::new(),
             };
+            caps.active_lease_count = Some(u32::try_from(active_leases.len()).unwrap_or(u32::MAX));
+            let node_name = Some(effective_node_name(
+                policy.node_name.as_deref(),
+                auth.device_name.as_deref(),
+            ));
             LocalIpcResponse::DaemonStatus {
                 status: Box::new(DaemonStatusView {
                     running: true,
+                    node_name,
                     role: policy.role,
                     status,
                     sharing_enabled: policy.sharing_enabled,
@@ -92,6 +108,17 @@ pub async fn handle_ipc_request(req: LocalIpcRequest, state: &DaemonState) -> Lo
                         w.cancel_all_leases();
                     }
                 }
+                if let Some(w) = state.worker.as_ref() {
+                    w.trigger_heartbeat();
+                }
+                LocalIpcResponse::PolicyUpdated { policy }
+            }
+            Err(e) => LocalIpcResponse::Error {
+                error: ApiError::new("policy_error", e.to_string()),
+            },
+        },
+        LocalIpcRequest::SetNodeName { name } => match state.policy.set_node_name(&name).await {
+            Ok(policy) => {
                 if let Some(w) = state.worker.as_ref() {
                     w.trigger_heartbeat();
                 }
@@ -468,6 +495,33 @@ mod tests {
             LocalIpcResponse::DaemonStatus { status } => {
                 assert_eq!(status.role, DeviceRole::Client);
                 assert!(!status.sharing_enabled);
+                assert!(status.node_name.as_deref().is_some_and(|n| !n.is_empty()));
+                assert_eq!(status.capabilities.active_lease_count, Some(0));
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        let rename_resp = send_ipc_request(
+            &endpoint,
+            &LocalIpcRequest::SetNodeName {
+                name: "dev-mac".into(),
+            },
+        )
+        .await
+        .expect("rename");
+        match rename_resp {
+            LocalIpcResponse::PolicyUpdated { policy } => {
+                assert_eq!(policy.node_name.as_deref(), Some("dev-mac"));
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        let status_after = send_ipc_request(&endpoint, &LocalIpcRequest::GetDaemonStatus)
+            .await
+            .expect("status after rename");
+        match status_after {
+            LocalIpcResponse::DaemonStatus { status } => {
+                assert_eq!(status.node_name.as_deref(), Some("dev-mac"));
             }
             other => panic!("unexpected response: {other:?}"),
         }

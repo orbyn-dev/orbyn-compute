@@ -259,4 +259,99 @@ describe("MachineView role guards, ceiling clamping, and local IPC", () => {
     expect(meter).toHaveAttribute("aria-valuemin", "0");
     expect(meter).toHaveAttribute("aria-valuemax", "100");
   });
+
+  it("renders live CPU/RAM/GPU/lease telemetry and renames node via setNodeName", async () => {
+    let current = makeDaemonStatus({
+      node_name: "studio-m4",
+      capabilities: {
+        ...makeDaemonStatus().capabilities,
+        os: "macos",
+        cpu_cores: 14,
+        total_memory_bytes: 48 * GIB,
+        cpu_usage_percent: 42,
+        memory_used_bytes: 18 * GIB,
+        gpu_devices: ["Apple M4 Pro"],
+        total_vram_bytes: 0,
+        active_lease_count: 2,
+      },
+      active_leases: [
+        { job_id: "job_01", shard_id: "shard-alpha", lease_id: 11 },
+        { job_id: "job_01", shard_id: "shard-beta", lease_id: 12 },
+      ],
+    });
+    const bridgeApi = makeMockBridge(current);
+    vi.mocked(bridgeApi.setNodeName).mockImplementation(async (name) => {
+      current = { ...current, node_name: name };
+      return {
+        schema_version: 1,
+        role: current.role,
+        ceiling: current.ceiling,
+        active_budget: current.active_budget,
+        sharing_enabled: current.sharing_enabled,
+        data_dir: current.cache.data_dir,
+        node_name: name,
+      };
+    });
+    vi.mocked(bridgeApi.getDaemonStatus).mockImplementation(async () => current);
+
+    const onDaemonChange = vi.fn();
+    render(
+      <MachineView daemon={current} onDaemonChange={onDaemonChange} bridgeApi={bridgeApi} />,
+    );
+
+    const telemetry = screen.getByLabelText("Live telemetry");
+    expect(within(telemetry).getByText("42%")).toBeInTheDocument();
+    expect(within(telemetry).getByText("18 GiB / 48 GiB")).toBeInTheDocument();
+    expect(within(telemetry).getByText("Apple M4 Pro")).toBeInTheDocument();
+    expect(within(telemetry).getByText(/Unified Memory \(48 GiB\)/)).toBeInTheDocument();
+    expect(within(telemetry).getByText("2 active leases")).toBeInTheDocument();
+    expect(within(telemetry).getByText("shard-alpha, shard-beta")).toBeInTheDocument();
+
+    const cpuMeter = screen.getByRole("progressbar", { name: "CPU usage" });
+    expect(cpuMeter).toHaveAttribute("aria-valuenow", "42");
+    const memMeter = screen.getByRole("progressbar", { name: "Memory usage" });
+    expect(memMeter).toHaveAttribute("aria-valuenow", "38");
+
+    const nameInput = screen.getByLabelText("Node name");
+    expect(nameInput).toHaveValue("studio-m4");
+    await userEvent.clear(nameInput);
+    await userEvent.type(nameInput, "studio-main");
+    await userEvent.click(screen.getByRole("button", { name: "Rename" }));
+
+    expect(bridgeApi.setNodeName).toHaveBeenCalledWith("studio-main");
+    expect(onDaemonChange).toHaveBeenCalledWith(expect.objectContaining({ node_name: "studio-main" }));
+    expect(screen.getByRole("status")).toHaveTextContent('Node renamed to "studio-main".');
+  });
+
+  it("preserves unsaved inline node name input across live telemetry refreshes", async () => {
+    const initial = makeDaemonStatus({
+      node_name: "studio-m4",
+      capabilities: {
+        ...makeDaemonStatus().capabilities,
+        cpu_usage_percent: 20,
+      },
+    });
+    const bridgeApi = makeMockBridge(initial);
+    const { rerender } = render(
+      <MachineView daemon={initial} onDaemonChange={vi.fn()} bridgeApi={bridgeApi} />,
+    );
+
+    const nameInput = screen.getByLabelText("Node name");
+    await userEvent.clear(nameInput);
+    await userEvent.type(nameInput, "unsaved-draft");
+    expect(nameInput).toHaveValue("unsaved-draft");
+
+    // Simulate a 2s telemetry refresh arriving while the user is still typing.
+    const refreshed = makeDaemonStatus({
+      node_name: "studio-m4",
+      capabilities: {
+        ...makeDaemonStatus().capabilities,
+        cpu_usage_percent: 58,
+      },
+    });
+    rerender(<MachineView daemon={refreshed} onDaemonChange={vi.fn()} bridgeApi={bridgeApi} />);
+
+    expect(screen.getByLabelText("Node name")).toHaveValue("unsaved-draft");
+    expect(within(screen.getByLabelText("Live telemetry")).getByText("58%")).toBeInTheDocument();
+  });
 });

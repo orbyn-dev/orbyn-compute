@@ -6,4 +6,4 @@ import type { NodeCeiling } from "./NodeCeiling";
 /**
  * Local `node-policy.toml` representation (`schema_version = 1`).
  */
-export type NodePolicyFile = { schema_version: number, role: DeviceRole, ceiling: NodeCeiling, active_budget: NodeBudget, sharing_enabled: boolean, data_dir: string, };
+export type NodePolicyFile = { schema_version: number, role: DeviceRole, ceiling: NodeCeiling, active_budget: NodeBudget, sharing_enabled: boolean, data_dir: string, node_name?: string, };

@@ -169,6 +169,11 @@ pub enum NodeSubcommand {
     Pause,
     /// Stop accepting new leases while letting active leases finish.
     Drain,
+    /// Set a human-friendly name for this node (`1..=64` printable characters).
+    Rename {
+        /// New node name.
+        name: String,
+    },
 }
 
 #[derive(Args, Debug, Default)]
@@ -1095,5 +1100,14 @@ mod tests {
                 action: WorkerSubcommand::Revoke { .. }
             })
         ));
+
+        let rename = Cli::try_parse_from(["orbyn-compute", "node", "rename", "studio-m4"])
+            .expect("parse node rename");
+        match rename.command {
+            Commands::Node(NodeArgs {
+                action: NodeSubcommand::Rename { name },
+            }) => assert_eq!(name, "studio-m4"),
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 }

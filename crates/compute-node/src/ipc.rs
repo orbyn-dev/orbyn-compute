@@ -1,0 +1,440 @@
+//! Cross-OS local daemon IPC server and client (`0600` Unix socket / Windows Named Pipe).
+
+use std::sync::Arc;
+
+use compute_contracts::{
+    ApiError, AuthStatusView, DaemonStatusView, LocalIpcRequest, LocalIpcResponse,
+    NodeControlAction, NodeStatus,
+};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{RwLock, watch};
+
+use crate::cache::CasStore;
+use crate::client::KeyStore;
+use crate::error::NodeError;
+use crate::platform::{clamp_budget_to_host, probe_capabilities, set_restrictive_file_permissions};
+use crate::policy::PolicyManager;
+
+const MAX_IPC_FRAME_BYTES: usize = 256 * 1024;
+
+/// Shared daemon state served over local IPC.
+#[derive(Clone)]
+pub struct DaemonState {
+    pub policy: PolicyManager,
+    pub cache: CasStore,
+    pub keystore: Arc<dyn KeyStore>,
+    pub node_status: Arc<RwLock<NodeStatus>>,
+    pub docker_available: bool,
+    pub shutdown_tx: watch::Sender<bool>,
+}
+
+/// Processes a single [`LocalIpcRequest`] against local daemon state.
+pub async fn handle_ipc_request(req: LocalIpcRequest, state: &DaemonState) -> LocalIpcResponse {
+    match req {
+        LocalIpcRequest::GetDaemonStatus => {
+            let policy = state.policy.snapshot().await;
+            let cache_res = state.cache.status(
+                policy.ceiling.max_storage_bytes,
+                policy.ceiling.min_free_disk_bytes,
+            );
+            let cache = match cache_res {
+                Ok(c) => c,
+                Err(e) => {
+                    return LocalIpcResponse::Error {
+                        error: ApiError::new("cache_error", e.to_string()),
+                    };
+                }
+            };
+            let caps = probe_capabilities(
+                state.docker_available,
+                state.cache.warm_digests(),
+                cache.disk_pressure,
+            );
+            let active_budget = clamp_budget_to_host(&policy.active_budget, &caps);
+            let auth = load_auth_view(state.keystore.as_ref());
+            let status = *state.node_status.read().await;
+            LocalIpcResponse::DaemonStatus {
+                status: Box::new(DaemonStatusView {
+                    running: true,
+                    role: policy.role,
+                    status,
+                    sharing_enabled: policy.sharing_enabled,
+                    ceiling: policy.ceiling,
+                    active_budget,
+                    capabilities: caps,
+                    cache,
+                    auth,
+                    active_leases: Vec::new(),
+                }),
+            }
+        }
+        LocalIpcRequest::SetSharing { enabled } => match state.policy.set_sharing(enabled).await {
+            Ok(policy) => {
+                let mut st = state.node_status.write().await;
+                if policy.sharing_enabled {
+                    *st = NodeStatus::Ready;
+                } else {
+                    *st = NodeStatus::Paused;
+                }
+                LocalIpcResponse::PolicyUpdated { policy }
+            }
+            Err(e) => LocalIpcResponse::Error {
+                error: ApiError::new("policy_error", e.to_string()),
+            },
+        },
+        LocalIpcRequest::UpdateBudget { budget } => {
+            match state.policy.apply_budget_update(&budget).await {
+                Ok(policy) => LocalIpcResponse::PolicyUpdated { policy },
+                Err(e) => LocalIpcResponse::Error {
+                    error: ApiError::new("policy_error", e.to_string()),
+                },
+            }
+        }
+        LocalIpcRequest::ControlNode { action } => match action {
+            NodeControlAction::Pause | NodeControlAction::Drain => {
+                match state.policy.set_sharing(false).await {
+                    Ok(policy) => {
+                        *state.node_status.write().await = NodeStatus::Paused;
+                        LocalIpcResponse::PolicyUpdated { policy }
+                    }
+                    Err(e) => LocalIpcResponse::Error {
+                        error: ApiError::new("policy_error", e.to_string()),
+                    },
+                }
+            }
+            NodeControlAction::Resume => match state.policy.set_sharing(true).await {
+                Ok(policy) => {
+                    *state.node_status.write().await = NodeStatus::Ready;
+                    LocalIpcResponse::PolicyUpdated { policy }
+                }
+                Err(e) => LocalIpcResponse::Error {
+                    error: ApiError::new("policy_error", e.to_string()),
+                },
+            },
+        },
+        LocalIpcRequest::GetCacheStatus => {
+            let policy = state.policy.snapshot().await;
+            match state.cache.status(
+                policy.ceiling.max_storage_bytes,
+                policy.ceiling.min_free_disk_bytes,
+            ) {
+                Ok(cache) => LocalIpcResponse::CacheStatus { cache },
+                Err(e) => LocalIpcResponse::Error {
+                    error: ApiError::new("cache_error", e.to_string()),
+                },
+            }
+        }
+        LocalIpcRequest::PruneCache { target_free_bytes } => {
+            let policy = state.policy.snapshot().await;
+            match state.cache.prune(
+                target_free_bytes,
+                policy.ceiling.max_storage_bytes,
+                policy.ceiling.min_free_disk_bytes,
+            ) {
+                Ok(reclaimed_bytes) => match state.cache.status(
+                    policy.ceiling.max_storage_bytes,
+                    policy.ceiling.min_free_disk_bytes,
+                ) {
+                    Ok(cache) => LocalIpcResponse::CachePruned {
+                        reclaimed_bytes,
+                        cache,
+                    },
+                    Err(e) => LocalIpcResponse::Error {
+                        error: ApiError::new("cache_error", e.to_string()),
+                    },
+                },
+                Err(e) => LocalIpcResponse::Error {
+                    error: ApiError::new("cache_error", e.to_string()),
+                },
+            }
+        }
+        LocalIpcRequest::GetAuthStatus => LocalIpcResponse::AuthStatus {
+            auth: load_auth_view(state.keystore.as_ref()),
+        },
+        LocalIpcRequest::Login { .. } => LocalIpcResponse::Error {
+            error: ApiError::new(
+                "use_cli_login",
+                "run `orbyn-compute login` directly to perform interactive OPAQUE sign-in",
+            ),
+        },
+        LocalIpcRequest::Logout { forget_keys } => {
+            if forget_keys && let Err(e) = state.keystore.clear() {
+                return LocalIpcResponse::Error {
+                    error: ApiError::new("keystore_error", e.to_string()),
+                };
+            }
+            LocalIpcResponse::Ok {
+                message: Some("signed out".into()),
+            }
+        }
+    }
+}
+
+fn load_auth_view(keystore: &dyn KeyStore) -> AuthStatusView {
+    match keystore.load() {
+        Ok(Some(id)) => AuthStatusView {
+            logged_in: true,
+            account_id: Some(id.account_id.clone()),
+            device_id: Some(id.device_id.clone()),
+            device_name: Some(id.device_name.clone()),
+            engine_url: Some(id.engine_url.clone()),
+            hub_url: Some(id.hub_url.clone()),
+        },
+        _ => AuthStatusView::default(),
+    }
+}
+
+async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, bytes: &[u8]) -> Result<(), NodeError> {
+    if bytes.len() > MAX_IPC_FRAME_BYTES {
+        return Err(NodeError::Ipc("IPC frame exceeds 256 KiB cap".into()));
+    }
+    let len = u32::try_from(bytes.len())
+        .map_err(|_| NodeError::Ipc("IPC frame length overflow".into()))?;
+    writer
+        .write_all(&len.to_be_bytes())
+        .await
+        .map_err(|source| NodeError::Io {
+            context: "write IPC frame header",
+            source,
+        })?;
+    writer
+        .write_all(bytes)
+        .await
+        .map_err(|source| NodeError::Io {
+            context: "write IPC frame body",
+            source,
+        })?;
+    writer.flush().await.map_err(|source| NodeError::Io {
+        context: "flush IPC stream",
+        source,
+    })?;
+    Ok(())
+}
+
+async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Vec<u8>, NodeError> {
+    let mut len_buf = [0u8; 4];
+    reader
+        .read_exact(&mut len_buf)
+        .await
+        .map_err(|source| NodeError::Io {
+            context: "read IPC frame header",
+            source,
+        })?;
+    let len = usize::try_from(u32::from_be_bytes(len_buf))
+        .map_err(|_| NodeError::Ipc("invalid frame length".into()))?;
+    if len > MAX_IPC_FRAME_BYTES {
+        return Err(NodeError::Ipc("incoming IPC frame exceeds 256 KiB".into()));
+    }
+    let mut body = vec![0u8; len];
+    reader
+        .read_exact(&mut body)
+        .await
+        .map_err(|source| NodeError::Io {
+            context: "read IPC frame body",
+            source,
+        })?;
+    Ok(body)
+}
+
+async fn handle_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    state: DaemonState,
+) -> Result<(), NodeError> {
+    let req_bytes = read_frame(&mut stream).await?;
+    let req: LocalIpcRequest = serde_json::from_slice(&req_bytes)?;
+    let resp = handle_ipc_request(req, &state).await;
+    let resp_bytes = serde_json::to_vec(&resp)?;
+    write_frame(&mut stream, &resp_bytes).await
+}
+
+/// Runs the local IPC server until `shutdown` signals `true`.
+pub async fn serve_ipc(
+    endpoint: &str,
+    state: DaemonState,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<(), NodeError> {
+    #[cfg(unix)]
+    {
+        let path = std::path::Path::new(endpoint);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|source| NodeError::Io {
+                context: "create IPC socket directory",
+                source,
+            })?;
+        }
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+        }
+        let listener = tokio::net::UnixListener::bind(path).map_err(|source| NodeError::Io {
+            context: "bind Unix IPC socket",
+            source,
+        })?;
+        set_restrictive_file_permissions(path)?;
+
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        break;
+                    }
+                }
+                accept_res = listener.accept() => {
+                    match accept_res {
+                        Ok((stream, _)) => {
+                            let st = state.clone();
+                            tokio::spawn(async move {
+                                let _ = handle_stream(stream, st).await;
+                            });
+                        }
+                        Err(e) => return Err(NodeError::Io { context: "accept IPC socket", source: e }),
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use tokio::net::windows::named_pipe::ServerOptions;
+        let _ = set_restrictive_file_permissions;
+        let mut server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(endpoint)
+            .map_err(|source| NodeError::Io {
+                context: "create Windows Named Pipe",
+                source,
+            })?;
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        break;
+                    }
+                }
+                res = server.connect() => {
+                    res.map_err(|source| NodeError::Io { context: "connect Named Pipe", source })?;
+                    let connected = server;
+                    server = ServerOptions::new().create(endpoint).map_err(|source| NodeError::Io {
+                        context: "recreate Named Pipe",
+                        source,
+                    })?;
+                    let st = state.clone();
+                    tokio::spawn(async move {
+                        let _ = handle_stream(connected, st).await;
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Sends a single [`LocalIpcRequest`] to a running daemon over the local IPC socket/pipe.
+pub async fn send_ipc_request(
+    endpoint: &str,
+    req: &LocalIpcRequest,
+) -> Result<LocalIpcResponse, NodeError> {
+    let payload = serde_json::to_vec(req)?;
+    #[cfg(unix)]
+    {
+        let mut stream = tokio::net::UnixStream::connect(endpoint)
+            .await
+            .map_err(|source| NodeError::Io {
+                context: "connect Unix IPC socket",
+                source,
+            })?;
+        write_frame(&mut stream, &payload).await?;
+        let resp_bytes = read_frame(&mut stream).await?;
+        Ok(serde_json::from_slice(&resp_bytes)?)
+    }
+    #[cfg(windows)]
+    {
+        use tokio::net::windows::named_pipe::ClientOptions;
+        let mut client = ClientOptions::new()
+            .open(endpoint)
+            .map_err(|source| NodeError::Io {
+                context: "open Windows Named Pipe",
+                source,
+            })?;
+        write_frame(&mut client, &payload).await?;
+        let resp_bytes = read_frame(&mut client).await?;
+        Ok(serde_json::from_slice(&resp_bytes)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::MemoryKeyStore;
+    use crate::policy::default_policy;
+    use compute_contracts::DeviceRole;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn local_ipc_round_trip_enforces_client_role_and_status() {
+        let dir = std::env::temp_dir().join(format!("orbyn-ipc-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let policy_mgr = PolicyManager::from_policy(
+            dir.join("node-policy.toml"),
+            default_policy(dir.to_string_lossy()),
+        )
+        .expect("policy");
+        let cache = CasStore::open(&dir).expect("cache");
+        let keystore = Arc::new(MemoryKeyStore::default());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let state = DaemonState {
+            policy: policy_mgr,
+            cache,
+            keystore,
+            node_status: Arc::new(RwLock::new(NodeStatus::Paused)),
+            docker_available: false,
+            shutdown_tx: shutdown_tx.clone(),
+        };
+
+        #[cfg(unix)]
+        let sock_path = std::path::PathBuf::from(format!(
+            "/tmp/oc-{}.sock",
+            &Uuid::new_v4().simple().to_string()[..12]
+        ));
+        #[cfg(unix)]
+        let endpoint = sock_path.to_string_lossy().into_owned();
+        #[cfg(windows)]
+        let endpoint = format!(r"\\.\pipe\orbyn-compute-test-{}", Uuid::new_v4());
+
+        let ep_srv = endpoint.clone();
+        let srv_task = tokio::spawn(async move { serve_ipc(&ep_srv, state, shutdown_rx).await });
+
+        // Give listener a brief moment to bind
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let status = send_ipc_request(&endpoint, &LocalIpcRequest::GetDaemonStatus)
+            .await
+            .expect("status");
+        match status {
+            LocalIpcResponse::DaemonStatus { status } => {
+                assert_eq!(status.role, DeviceRole::Client);
+                assert!(!status.sharing_enabled);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        let share_err = send_ipc_request(&endpoint, &LocalIpcRequest::SetSharing { enabled: true })
+            .await
+            .expect("share");
+        assert!(matches!(share_err, LocalIpcResponse::Error { .. }));
+
+        let _ = shutdown_tx.send(true);
+        let _ = srv_task.await;
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

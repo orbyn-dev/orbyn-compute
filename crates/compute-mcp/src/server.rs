@@ -212,6 +212,19 @@ impl McpServer {
             .shards
             .iter()
             .find_map(|s| s.output_digest.as_ref().map(|d| d.to_prefixed_string()));
+        let shard_outputs: Vec<Value> = job
+            .shards
+            .iter()
+            .filter_map(|s| {
+                s.output_digest.as_ref().map(|d| {
+                    json!({
+                        "shard_id": s.shard_id,
+                        "output_digest": d.to_prefixed_string(),
+                        "size_bytes": d.size_bytes,
+                    })
+                })
+            })
+            .collect();
         let completed_shards = job
             .shards
             .iter()
@@ -237,6 +250,7 @@ impl McpServer {
             "ttl": DEFAULT_TASK_TTL_MS,
             "pollInterval": DEFAULT_POLL_INTERVAL_MS,
             "artifacts_manifest": artifacts_manifest,
+            "shard_outputs": shard_outputs,
             "summary": {
                 "total_shards": job.shards.len(),
                 "completed": completed_shards,

@@ -3,8 +3,10 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::extract::{DefaultBodyLimit, State};
-use axum::http::StatusCode;
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::header::{CONTENT_TYPE, HOST, ORIGIN};
+use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -38,13 +40,42 @@ pub fn parse_loopback_addr(raw: &str) -> Result<SocketAddr, McpError> {
 }
 
 /// Builds the Axum router serving `POST /mcp` (and `POST /`) and `GET /health`.
-pub fn http_router(server: Arc<McpServer>) -> Router {
+///
+/// Enforces loopback DNS-rebinding & CSRF protections:
+/// - Rejects missing or mismatched `Host` header against `expected_host` (`403 Forbidden`).
+/// - Rejects any request carrying an `Origin` header (`403 Forbidden`).
+/// - Requires `Content-Type: application/json` on JSON-RPC `POST` endpoints (`415 Unsupported Media Type`).
+pub fn http_router(server: Arc<McpServer>, expected_host: SocketAddr) -> Router {
+    let expected_host: Arc<str> = Arc::from(expected_host.to_string());
     Router::new()
         .route("/health", get(health))
         .route("/mcp", post(handle_rpc))
         .route("/", post(handle_rpc))
         .layer(DefaultBodyLimit::max(MAX_MCP_HTTP_BODY))
         .with_state(server)
+        .layer(middleware::from_fn_with_state(
+            expected_host,
+            guard_loopback_headers,
+        ))
+}
+
+async fn guard_loopback_headers(
+    State(expected_host): State<Arc<str>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let headers = req.headers();
+    if headers.contains_key(ORIGIN) {
+        return (StatusCode::FORBIDDEN, "Origin header is not permitted").into_response();
+    }
+    let host_matches = headers
+        .get(HOST)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|h| h.eq_ignore_ascii_case(&expected_host));
+    if !host_matches {
+        return (StatusCode::FORBIDDEN, "Host header rejected").into_response();
+    }
+    next.run(req).await
 }
 
 async fn health() -> Json<Value> {
@@ -54,7 +85,23 @@ async fn health() -> Json<Value> {
     }))
 }
 
-async fn handle_rpc(State(server): State<Arc<McpServer>>, body: String) -> Response {
+async fn handle_rpc(
+    State(server): State<Arc<McpServer>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let content_type_ok = headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|ct| ct.split(';').next())
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"));
+    if !content_type_ok {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Content-Type must be application/json",
+        )
+            .into_response();
+    }
     let req: JsonRpcRequest = match serde_json::from_str(&body) {
         Ok(r) => r,
         Err(err) => {
@@ -79,8 +126,9 @@ async fn handle_rpc(State(server): State<Arc<McpServer>>, body: String) -> Respo
 pub async fn serve_http(bind: SocketAddr, server: Arc<McpServer>) -> Result<(), McpError> {
     let addr = validate_loopback_bind(bind)?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!(address = %addr, "compute-mcp HTTP listening on loopback");
-    axum::serve(listener, http_router(server))
+    let local_addr = listener.local_addr()?;
+    tracing::info!(address = %local_addr, "compute-mcp HTTP listening on loopback");
+    axum::serve(listener, http_router(server, local_addr))
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())

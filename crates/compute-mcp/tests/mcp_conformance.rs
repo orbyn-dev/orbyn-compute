@@ -261,12 +261,10 @@ impl McpHubBackend for FakeBackend {
         Box::pin(async move {
             let guard = self.state.lock().expect("lock");
             let frames = guard.logs.get(job_id).cloned().unwrap_or_default();
-            let start = cursor.unwrap_or(0) as usize;
-            let sliced = if start < frames.len() {
-                frames[start..].to_vec()
-            } else {
-                Vec::new()
-            };
+            let sliced: Vec<SealedLogFrameView> = frames
+                .into_iter()
+                .filter(|f| cursor.is_none_or(|c| f.seq > c))
+                .collect();
             Ok(LogsPageResponse {
                 job_id: job_id.to_owned(),
                 frames: sliced,
@@ -415,6 +413,29 @@ async fn stdio_lifecycle_plan_run_tasks_cancel_and_dag_validation() {
     .await;
     let dag_err = read_stdio_line(&mut cr).await;
     assert_eq!(dag_err["error"]["code"], -32602);
+    assert_eq!(backend.state.lock().expect("lock").cas_put_count, 0);
+
+    // 4b. compute_fanout rejects duplicate shard ids BEFORE uploading any CAS chunk.
+    send_stdio_line(
+        &mut cw,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 402,
+            "method": "tools/call",
+            "params": {
+                "name": "compute_fanout",
+                "arguments": {
+                    "shards": [
+                        { "id": "dup", "command": ["echo", "1"] },
+                        { "id": "dup", "command": ["echo", "2"] }
+                    ]
+                }
+            }
+        }),
+    )
+    .await;
+    let dup_err = read_stdio_line(&mut cr).await;
+    assert_eq!(dup_err["error"]["code"], -32602);
     assert_eq!(backend.state.lock().expect("lock").cas_put_count, 0);
 
     // 5. compute_run emits notifications/progress and returns CreateTaskResult immediately.
@@ -569,6 +590,7 @@ async fn compute_logs_decrypts_and_strictly_caps_64_kib_and_400_lines() {
     let sc = &logs_resp.result.expect("res")["structuredContent"];
     assert_eq!(sc["line_count"], 400);
     assert_eq!(sc["has_more"], true);
+    assert_eq!(sc["next_cursor"], 400);
     assert!(
         sc["byte_count"].as_u64().expect("bytes") <= 64 * 1024,
         "must stay <= 64 KiB"
@@ -578,6 +600,36 @@ async fn compute_logs_decrypts_and_strictly_caps_64_kib_and_400_lines() {
             .as_str()
             .expect("text")
             .starts_with("line-0001\n")
+    );
+    assert!(sc["text"].as_str().expect("text").ends_with("line-0400\n"));
+
+    // Fetching page 2 with returned next_cursor resumes at seq 401 with zero skipped frames.
+    let page2_resp = fresh_server
+        .handle_request(compute_mcp::JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(202)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "compute_logs",
+                "arguments": { "job_id": job_id, "cursor": sc["next_cursor"] }
+            })),
+        })
+        .await
+        .expect("logs page 2");
+    let sc2 = &page2_resp.result.expect("res2")["structuredContent"];
+    assert_eq!(sc2["line_count"], 100);
+    assert_eq!(sc2["has_more"], false);
+    assert!(
+        sc2["text"]
+            .as_str()
+            .expect("text2")
+            .starts_with("line-0401\n")
+    );
+    assert!(
+        sc2["text"]
+            .as_str()
+            .expect("text2")
+            .ends_with("line-0500\n")
     );
 
     // Seed huge lines totaling > 64 KiB across only 10 lines -> capped at <= 64 KiB.
@@ -614,6 +666,23 @@ async fn compute_logs_decrypts_and_strictly_caps_64_kib_and_400_lines() {
     let bytes = big_sc["byte_count"].as_u64().expect("bytes");
     assert!(bytes <= 64 * 1024 && bytes > 0);
     assert_eq!(big_sc["has_more"], true);
+    let big_cursor = big_sc["next_cursor"].as_u64().expect("big next_cursor");
+    assert_eq!(big_cursor, 6);
+    let big_page2 = fresh_server
+        .handle_request(compute_mcp::JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(302)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "compute_logs",
+                "arguments": { "job_id": job_id, "cursor": big_cursor }
+            })),
+        })
+        .await
+        .expect("big page 2");
+    let big_sc2 = &big_page2.result.expect("res")["structuredContent"];
+    assert_eq!(big_sc2["line_count"], 4);
+    assert_eq!(big_sc2["has_more"], false);
 }
 
 #[tokio::test]
@@ -698,6 +767,26 @@ async fn compute_artifacts_downloads_verifies_and_rejects_path_traversal() {
         artifact_bytes
     );
 
+    // tasks/get exposes both artifacts_manifest and per-shard shard_outputs.
+    let task_get_resp = server
+        .handle_request(compute_mcp::JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(20)),
+            method: "tasks/get".into(),
+            params: Some(json!({ "taskId": job_id })),
+        })
+        .await
+        .expect("tasks/get");
+    let task_res = task_get_resp.result.expect("task get res");
+    assert!(task_res["artifacts_manifest"].is_string());
+    let shard_outputs = task_res["shard_outputs"].as_array().expect("shard_outputs");
+    assert_eq!(shard_outputs.len(), 1);
+    assert_eq!(shard_outputs[0]["shard_id"], "shard-0");
+    assert_eq!(
+        shard_outputs[0]["output_digest"],
+        task_res["artifacts_manifest"]
+    );
+
     // Path traversal rejection via validate_relative_path and multi-shard shard_id check.
     assert!(validate_relative_path("../escape.txt").is_err());
     assert!(validate_relative_path("/abs/path").is_err());
@@ -738,6 +827,8 @@ async fn compute_artifacts_downloads_verifies_and_rejects_path_traversal() {
 
 #[tokio::test]
 async fn loopback_http_transport_refuses_non_loopback_and_serves_mcp() {
+    use tower::ServiceExt as _;
+
     assert!(parse_loopback_addr("127.0.0.1:8787").is_ok());
     assert!(parse_loopback_addr("[::1]:8787").is_ok());
     assert!(parse_loopback_addr("0.0.0.0:8787").is_err());
@@ -746,12 +837,33 @@ async fn loopback_http_transport_refuses_non_loopback_and_serves_mcp() {
 
     let backend = Arc::new(FakeBackend::new());
     let server = Arc::new(McpServer::new(backend));
-    let app = compute_mcp::http_router(server);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
     let addr = listener.local_addr().expect("addr");
+    let app = compute_mcp::http_router(server.clone(), addr);
+
+    // Missing Host header is rejected with 403 Forbidden.
+    let missing_host_resp = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("oneshot");
+    assert_eq!(
+        missing_host_resp.status(),
+        axum::http::StatusCode::FORBIDDEN
+    );
+
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
@@ -763,6 +875,50 @@ async fn loopback_http_transport_refuses_non_loopback_and_serves_mcp() {
         .await
         .expect("health");
     assert_eq!(health.status(), reqwest::StatusCode::OK);
+
+    // DNS rebinding: mismatched Host header -> 403 Forbidden.
+    let bad_host = client
+        .post(format!("http://{addr}/mcp"))
+        .header(reqwest::header::HOST, "evil.com")
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+        .send()
+        .await
+        .expect("bad host");
+    assert_eq!(bad_host.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Browser CSRF: Origin header -> 403 Forbidden.
+    let bad_origin = client
+        .post(format!("http://{addr}/mcp"))
+        .header(reqwest::header::ORIGIN, "https://evil.com")
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+        .send()
+        .await
+        .expect("bad origin");
+    assert_eq!(bad_origin.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Wrong Content-Type -> 415 Unsupported Media Type.
+    let bad_ct = client
+        .post(format!("http://{addr}/mcp"))
+        .header(reqwest::header::CONTENT_TYPE, "text/plain")
+        .body(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+        .send()
+        .await
+        .expect("bad ct");
+    assert_eq!(bad_ct.status(), reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    // Missing Content-Type -> 415 Unsupported Media Type.
+    let missing_ct = client
+        .post(format!("http://{addr}/mcp"))
+        .body(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+        .send()
+        .await
+        .expect("missing ct");
+    assert_eq!(
+        missing_ct.status(),
+        reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
 
     let init = client
         .post(format!("http://{addr}/mcp"))

@@ -713,6 +713,12 @@ fn build_shard_specs_and_cmds(
         if item.id.trim().is_empty() {
             return Err(McpError::InvalidParams("shard id cannot be empty".into()));
         }
+        if cmds.contains_key(&item.id) {
+            return Err(McpError::InvalidParams(format!(
+                "duplicate shard id `{}`",
+                item.id
+            )));
+        }
         if item.command.is_empty() {
             return Err(McpError::InvalidParams(format!(
                 "shard `{}` command cannot be empty",
@@ -860,6 +866,7 @@ pub async fn handle_compute_logs(
     let mut output = String::new();
     let mut line_count: usize = 0;
     let mut truncated = false;
+    let mut last_emitted_seq: Option<u64> = None;
 
     'frames: for frame in &page.frames {
         let sealed_bytes = B64
@@ -875,8 +882,12 @@ pub async fn handle_compute_logs(
         )?;
         let decoded = String::from_utf8_lossy(&plaintext);
 
+        let mut frame_emitted = false;
         for segment in decoded.split_inclusive('\n') {
             if line_count >= MAX_DECODED_LOG_LINES {
+                if frame_emitted && last_emitted_seq.is_none() {
+                    last_emitted_seq = Some(frame.seq);
+                }
                 truncated = true;
                 break 'frames;
             }
@@ -886,22 +897,35 @@ pub async fn handle_compute_logs(
                     let cut = floor_char_boundary(segment, remaining);
                     output.push_str(&segment[..cut]);
                     line_count += 1;
+                    last_emitted_seq = Some(frame.seq);
+                } else if frame_emitted && last_emitted_seq.is_none() {
+                    last_emitted_seq = Some(frame.seq);
                 }
                 truncated = true;
                 break 'frames;
             }
             output.push_str(segment);
             line_count += 1;
+            frame_emitted = true;
+        }
+        if frame_emitted {
+            last_emitted_seq = Some(frame.seq);
         }
     }
+
+    let (next_cursor, has_more) = if truncated {
+        (last_emitted_seq.or(input.cursor), true)
+    } else {
+        (page.next_cursor, page.has_more)
+    };
 
     Ok(json!({
         "job_id": page.job_id,
         "text": output,
         "line_count": line_count,
         "byte_count": output.len(),
-        "next_cursor": page.next_cursor,
-        "has_more": page.has_more || truncated,
+        "next_cursor": next_cursor,
+        "has_more": has_more,
     }))
 }
 

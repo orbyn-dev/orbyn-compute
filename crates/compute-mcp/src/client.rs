@@ -2,7 +2,9 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+use zeroize::Zeroizing;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
@@ -48,20 +50,59 @@ pub trait McpHubBackend: Send + Sync {
     fn cas_transport(&self) -> Result<Arc<dyn CasTransport>, McpError>;
 }
 
+struct CachedClients {
+    hub_url: String,
+    engine_url: String,
+    session_token: Zeroizing<String>,
+    hub: HubHttpClient,
+    engine: HttpEngineClient,
+}
+
 /// Live backend backed by `compute_node::client::{KeyStore, HttpEngineClient, HubHttpClient}`.
 #[derive(Clone)]
 pub struct LiveHubBackend {
     keystore: Arc<dyn KeyStore>,
+    cached: Arc<Mutex<Option<CachedClients>>>,
 }
 
 impl LiveHubBackend {
     pub fn new(keystore: Arc<dyn KeyStore>) -> Self {
-        Self { keystore }
+        Self {
+            keystore,
+            cached: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn cached_clients(
+        &self,
+    ) -> Result<(StoredDeviceIdentity, HubHttpClient, HttpEngineClient), McpError> {
+        let id = self.load_identity()?;
+        let mut guard = self
+            .cached
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = guard.as_ref()
+            && entry.hub_url == id.hub_url
+            && entry.engine_url == id.engine_url
+            && entry.session_token.as_str() == id.session_token
+        {
+            return Ok((id, entry.hub.clone(), entry.engine.clone()));
+        }
+        let hub = HubHttpClient::new(&id.hub_url, &id.session_token)?;
+        let engine = HttpEngineClient::new(&id.engine_url)?;
+        *guard = Some(CachedClients {
+            hub_url: id.hub_url.clone(),
+            engine_url: id.engine_url.clone(),
+            session_token: Zeroizing::new(id.session_token.clone()),
+            hub: hub.clone(),
+            engine: engine.clone(),
+        });
+        Ok((id, hub, engine))
     }
 
     fn hub_client(&self) -> Result<HubHttpClient, McpError> {
-        let id = self.load_identity()?;
-        Ok(HubHttpClient::new(&id.hub_url, &id.session_token)?)
+        let (_, hub, _) = self.cached_clients()?;
+        Ok(hub)
     }
 }
 
@@ -76,9 +117,8 @@ impl McpHubBackend for LiveHubBackend {
         &self,
     ) -> BoxFuture<'_, Result<Vec<(String, DevicePublic)>, McpError>> {
         Box::pin(async move {
-            let id = self.load_identity()?;
+            let (id, _, engine) = self.cached_clients()?;
             let keys = id.decode_keys()?;
-            let engine = HttpEngineClient::new(&id.engine_url)?;
             let devices = engine.list_devices(&id.session_token).await?;
             let mut recipients = Vec::new();
             for dev in devices {

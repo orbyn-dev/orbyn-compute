@@ -1,0 +1,501 @@
+//! Job submission, idempotency replay, status lookup, cancellation, and log pagination.
+
+use std::collections::{HashMap, HashSet};
+
+use chrono::{DateTime, SecondsFormat, Utc};
+use compute_contracts::{
+    JobSpec, JobStatusResponse, LogsPageResponse, SealedLogFrameView, ShardState, ShardStatusView,
+    SubmitJobRequest, SubmitJobResponse, WrappedKeyEnvelope,
+};
+use compute_core::scheduler::admit_job;
+use sqlx::{PgPool, Postgres, Transaction};
+use uuid::Uuid;
+
+use super::{
+    ActiveCancelTarget, failure_policy_str, job_kind_str, job_state_str, list_account_nodes,
+    parse_failure_policy, parse_job_kind, parse_job_state, parse_priority, parse_retry_policy,
+    parse_shard_state, priority_str, retry_policy_str, shard_state_str,
+};
+use crate::error::HubError;
+
+const MAX_LOG_FRAMES_PER_PAGE: usize = 400;
+const MAX_LOG_BYTES_PER_PAGE: usize = 64 * 1024;
+
+#[derive(sqlx::FromRow)]
+struct JobRow {
+    id: String,
+    kind: String,
+    priority: String,
+    retry_policy: String,
+    failure_policy: String,
+    state: String,
+    manifest_digest_json: Option<serde_json::Value>,
+    sealed_manifest: String,
+    wrapped_keys_json: serde_json::Value,
+    created_at: DateTime<Utc>,
+    completed_at: Option<DateTime<Utc>>,
+}
+
+#[derive(sqlx::FromRow)]
+struct ShardViewRow {
+    shard_id: String,
+    shard_index: i32,
+    state: String,
+    attempt: i32,
+    max_attempts: i32,
+    lease_id: Option<i64>,
+    assigned_device_id: Option<String>,
+    output_digest_json: Option<serde_json::Value>,
+    exit_code: Option<i32>,
+}
+
+fn map_shard_view(row: ShardViewRow) -> Result<ShardStatusView, HubError> {
+    let output_digest = row
+        .output_digest_json
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| HubError::Internal(format!("invalid output_digest_json: {e}")))?;
+    Ok(ShardStatusView {
+        shard_id: row.shard_id,
+        shard_index: u32::try_from(row.shard_index).unwrap_or(0),
+        state: parse_shard_state(&row.state)?,
+        attempt: u32::try_from(row.attempt).unwrap_or(0),
+        max_attempts: u32::try_from(row.max_attempts).unwrap_or(2),
+        lease_id: row.lease_id.and_then(|v| u64::try_from(v).ok()),
+        assigned_device_id: row.assigned_device_id,
+        output_digest,
+        exit_code: row.exit_code,
+    })
+}
+
+async fn load_shard_views(pool: &PgPool, job_id: &str) -> Result<Vec<ShardStatusView>, HubError> {
+    let rows: Vec<ShardViewRow> = sqlx::query_as(
+        "SELECT shard_id, shard_index, state, attempt, max_attempts, lease_id, assigned_device_id, output_digest_json, exit_code
+         FROM shards
+         WHERE job_id = $1
+         ORDER BY shard_index ASC, shard_id ASC",
+    )
+    .bind(job_id)
+    .fetch_all(pool)
+    .await?;
+    rows.into_iter().map(map_shard_view).collect()
+}
+
+async fn find_replayed_job(
+    pool: &PgPool,
+    account_id: &str,
+    idempotency_key: &str,
+) -> Result<Option<SubmitJobResponse>, HubError> {
+    let existing: Option<(String, String)> =
+        sqlx::query_as("SELECT id, state FROM jobs WHERE account_id = $1 AND idempotency_key = $2")
+            .bind(account_id)
+            .bind(idempotency_key)
+            .fetch_optional(pool)
+            .await?;
+
+    let Some((job_id, state_raw)) = existing else {
+        return Ok(None);
+    };
+    let shards = load_shard_views(pool, &job_id).await?;
+    Ok(Some(SubmitJobResponse {
+        job_id,
+        state: parse_job_state(&state_raw)?,
+        replayed: true,
+        shards,
+    }))
+}
+
+fn validate_submission_keys(
+    job: &JobSpec,
+    wrapped_keys: &[WrappedKeyEnvelope],
+) -> Result<(), HubError> {
+    if job.wrapped_key_recipients.is_empty() {
+        return Err(HubError::BadRequest(
+            "wrapped_key_recipients must name at least one trusted device".into(),
+        ));
+    }
+    let key_devices: HashSet<&str> = wrapped_keys.iter().map(|k| k.device_id.as_str()).collect();
+    for recipient in &job.wrapped_key_recipients {
+        if !key_devices.contains(recipient.as_str()) {
+            return Err(HubError::BadRequest(format!(
+                "missing wrapped_keys envelope for recipient `{recipient}`"
+            )));
+        }
+    }
+    if job.shards.iter().any(|s| s.shard_id.trim().is_empty()) {
+        return Err(HubError::BadRequest("shard_id cannot be empty".into()));
+    }
+    Ok(())
+}
+
+/// Admits and persists a new compute job, or replays an existing one matching `(account_id, idempotency_key)`.
+/// Returns `(response, is_new)`.
+pub async fn submit_job(
+    pool: &PgPool,
+    account_id: &str,
+    submitter_device_id: &str,
+    req: SubmitJobRequest,
+) -> Result<(SubmitJobResponse, bool), HubError> {
+    if let Some(key) = req.job.idempotency_key.as_deref()
+        && let Some(replayed) = find_replayed_job(pool, account_id, key).await?
+    {
+        return Ok((replayed, false));
+    }
+
+    let mut job = req.job;
+    job.account_id = account_id.to_owned();
+    job.submitter_device_id = submitter_device_id.to_owned();
+    if job.job_id.trim().is_empty() {
+        job.job_id = Uuid::now_v7().to_string();
+    }
+
+    validate_submission_keys(&job, &req.wrapped_keys)?;
+
+    let nodes = list_account_nodes(pool, account_id).await?;
+    let decision = admit_job(&job, &nodes)?;
+
+    // Fill estimated_ms from EMA duration stats when caller supplied 0.
+    let key_hashes: Vec<String> = job
+        .shards
+        .iter()
+        .filter(|s| s.estimated_ms == 0 && !s.shard_key_hash.is_empty())
+        .map(|s| s.shard_key_hash.clone())
+        .collect();
+    let mut ema_map: HashMap<String, u64> = HashMap::new();
+    if !key_hashes.is_empty() {
+        let stats: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT shard_key_hash, ema_duration_ms
+             FROM shard_duration_stats
+             WHERE account_id = $1 AND shard_key_hash = ANY($2)",
+        )
+        .bind(account_id)
+        .bind(&key_hashes)
+        .fetch_all(pool)
+        .await?;
+        for (hash, ema) in stats {
+            if let Ok(ms) = u64::try_from(ema) {
+                ema_map.insert(hash, ms);
+            }
+        }
+    }
+
+    let has_waiting = decision
+        .shard_states
+        .values()
+        .any(|st| *st == ShardState::WaitingForNode);
+    let waiting_deadline = if has_waiting {
+        let secs = i64::try_from(job.queue_timeout_secs).unwrap_or(60);
+        Some(Utc::now() + chrono::Duration::seconds(secs))
+    } else {
+        None
+    };
+
+    let manifest_digest_json = job
+        .manifest_digest
+        .as_ref()
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|e| HubError::Internal(e.to_string()))?;
+    let wrapped_keys_json =
+        serde_json::to_value(&req.wrapped_keys).map_err(|e| HubError::Internal(e.to_string()))?;
+    let recipients_json = serde_json::to_value(&job.wrapped_key_recipients)
+        .map_err(|e| HubError::Internal(e.to_string()))?;
+
+    let mut tx: Transaction<'_, Postgres> = pool.begin().await?;
+
+    let insert_job = sqlx::query(
+        "INSERT INTO jobs (
+             id, account_id, submitter_device_id, kind, priority, retry_policy, failure_policy,
+             queue_timeout_secs, state, manifest_digest_json, sealed_manifest,
+             wrapped_keys_json, wrapped_key_recipients, idempotency_key, waiting_deadline_at
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+    )
+    .bind(&job.job_id)
+    .bind(account_id)
+    .bind(submitter_device_id)
+    .bind(job_kind_str(job.kind))
+    .bind(priority_str(job.priority))
+    .bind(retry_policy_str(job.retry_policy))
+    .bind(failure_policy_str(job.failure_policy))
+    .bind(i64::try_from(job.queue_timeout_secs).unwrap_or(i64::MAX))
+    .bind(job_state_str(decision.job_state))
+    .bind(manifest_digest_json)
+    .bind(&req.sealed_manifest)
+    .bind(wrapped_keys_json)
+    .bind(recipients_json)
+    .bind(job.idempotency_key.as_deref())
+    .bind(waiting_deadline)
+    .execute(&mut *tx)
+    .await;
+
+    if let Err(err) = insert_job {
+        // Race with concurrent duplicate idempotency_key submission -> replay existing row.
+        if let sqlx::Error::Database(ref db_err) = err
+            && db_err.code().as_deref() == Some("23505")
+            && let Some(key) = job.idempotency_key.as_deref()
+        {
+            let _ = tx.rollback().await;
+            if let Some(replayed) = find_replayed_job(pool, account_id, key).await? {
+                return Ok((replayed, false));
+            }
+        }
+        return Err(HubError::Database(err));
+    }
+
+    for shard in &job.shards {
+        let initial_state = decision
+            .shard_states
+            .get(&shard.shard_id)
+            .copied()
+            .unwrap_or(ShardState::Queued);
+        let deps = i32::try_from(decision.dag.initial_deps_count(&shard.shard_id)).unwrap_or(0);
+        let est_ms = if shard.estimated_ms > 0 {
+            shard.estimated_ms
+        } else {
+            ema_map.get(&shard.shard_key_hash).copied().unwrap_or(0)
+        };
+        let constraints_json = serde_json::to_value(&shard.constraints)
+            .map_err(|e| HubError::Internal(e.to_string()))?;
+
+        sqlx::query(
+            "INSERT INTO shards (
+                 job_id, shard_id, shard_index, shard_key_hash, state, constraints_json,
+                 deps_remaining_count, estimated_ms, attempt, max_attempts
+             )
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, $9)",
+        )
+        .bind(&job.job_id)
+        .bind(&shard.shard_id)
+        .bind(i32::try_from(shard.shard_index).unwrap_or(0))
+        .bind(&shard.shard_key_hash)
+        .bind(shard_state_str(initial_state))
+        .bind(constraints_json)
+        .bind(deps)
+        .bind(i64::try_from(est_ms).unwrap_or(i64::MAX))
+        .bind(i32::try_from(shard.max_attempts).unwrap_or(2))
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    for edge in &job.edges {
+        sqlx::query(
+            "INSERT INTO shard_edges (job_id, parent_shard_id, child_shard_id)
+             VALUES ($1, $2, $3)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&job.job_id)
+        .bind(&edge.parent_shard_id)
+        .bind(&edge.child_shard_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+
+    let shards = load_shard_views(pool, &job.job_id).await?;
+    Ok((
+        SubmitJobResponse {
+            job_id: job.job_id,
+            state: decision.job_state,
+            replayed: false,
+            shards,
+        },
+        true,
+    ))
+}
+
+pub async fn get_job_status(
+    pool: &PgPool,
+    account_id: &str,
+    job_id: &str,
+) -> Result<JobStatusResponse, HubError> {
+    let row: Option<JobRow> = sqlx::query_as(
+        "SELECT id, kind, priority, retry_policy, failure_policy, state,
+                manifest_digest_json, sealed_manifest, wrapped_keys_json,
+                created_at, completed_at
+         FROM jobs
+         WHERE id = $1 AND account_id = $2",
+    )
+    .bind(job_id)
+    .bind(account_id)
+    .fetch_optional(pool)
+    .await?;
+
+    let row = row.ok_or(HubError::NotFound)?;
+    let manifest_digest = row
+        .manifest_digest_json
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| HubError::Internal(format!("invalid manifest_digest_json: {e}")))?;
+    let wrapped_keys: Vec<WrappedKeyEnvelope> = serde_json::from_value(row.wrapped_keys_json)
+        .map_err(|e| HubError::Internal(format!("invalid wrapped_keys_json: {e}")))?;
+    let shards = load_shard_views(pool, &row.id).await?;
+
+    Ok(JobStatusResponse {
+        job_id: row.id,
+        state: parse_job_state(&row.state)?,
+        kind: parse_job_kind(&row.kind)?,
+        priority: parse_priority(&row.priority)?,
+        retry_policy: parse_retry_policy(&row.retry_policy)?,
+        failure_policy: parse_failure_policy(&row.failure_policy)?,
+        manifest_digest,
+        sealed_manifest: row.sealed_manifest,
+        wrapped_keys,
+        shards,
+        created_at: row.created_at.to_rfc3339_opts(SecondsFormat::Millis, true),
+        completed_at: row
+            .completed_at
+            .map(|t| t.to_rfc3339_opts(SecondsFormat::Millis, true)),
+    })
+}
+
+pub async fn cancel_job(
+    pool: &PgPool,
+    account_id: &str,
+    job_id: &str,
+) -> Result<(JobStatusResponse, Vec<ActiveCancelTarget>), HubError> {
+    let mut tx = pool.begin().await?;
+    let exists: Option<String> =
+        sqlx::query_scalar("SELECT state FROM jobs WHERE id = $1 AND account_id = $2 FOR UPDATE")
+            .bind(job_id)
+            .bind(account_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if exists.is_none() {
+        return Err(HubError::NotFound);
+    }
+
+    let shard_rows: Vec<(String, String, Option<i64>, Option<String>)> = sqlx::query_as(
+        "SELECT shard_id, state, lease_id, assigned_device_id
+         FROM shards WHERE job_id = $1 FOR UPDATE",
+    )
+    .bind(job_id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let mut to_cancel = Vec::new();
+    let mut targets = Vec::new();
+    for (sid, state_raw, lease_id, device_id) in shard_rows {
+        let st = parse_shard_state(&state_raw)?;
+        if !st.is_terminal() {
+            to_cancel.push(sid.clone());
+            if let (Some(lid), Some(did)) = (lease_id, device_id)
+                && let Ok(lid_u64) = u64::try_from(lid)
+            {
+                targets.push(ActiveCancelTarget {
+                    device_id: did,
+                    job_id: job_id.to_owned(),
+                    shard_id: sid,
+                    lease_id: lid_u64,
+                });
+            }
+        }
+    }
+
+    if !to_cancel.is_empty() {
+        sqlx::query(
+            "UPDATE shards
+             SET state = 'cancelled', lease_id = NULL, assigned_device_id = NULL
+             WHERE job_id = $1 AND shard_id = ANY($2)",
+        )
+        .bind(job_id)
+        .bind(&to_cancel)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "UPDATE leases SET released_at = now()
+             WHERE job_id = $1 AND shard_id = ANY($2) AND released_at IS NULL",
+        )
+        .bind(job_id)
+        .bind(&to_cancel)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    super::recompute_job_state_in_tx(&mut tx, job_id).await?;
+    tx.commit().await?;
+
+    let status = get_job_status(pool, account_id, job_id).await?;
+    Ok((status, targets))
+}
+
+#[derive(sqlx::FromRow)]
+struct LogRow {
+    id: i64,
+    shard_id: String,
+    lease_id: i64,
+    seq: i64,
+    sealed_frame_b64: String,
+}
+
+/// Returns a bounded page of sealed log frames (`<= 400` frames and `<= 64 KiB` total frame bytes).
+pub async fn get_job_logs(
+    pool: &PgPool,
+    account_id: &str,
+    job_id: &str,
+    after_cursor: u64,
+    requested_limit: Option<usize>,
+) -> Result<LogsPageResponse, HubError> {
+    let job_exists: Option<String> =
+        sqlx::query_scalar("SELECT id FROM jobs WHERE id = $1 AND account_id = $2")
+            .bind(job_id)
+            .bind(account_id)
+            .fetch_optional(pool)
+            .await?;
+    if job_exists.is_none() {
+        return Err(HubError::NotFound);
+    }
+
+    let limit = requested_limit
+        .unwrap_or(MAX_LOG_FRAMES_PER_PAGE)
+        .clamp(1, MAX_LOG_FRAMES_PER_PAGE);
+    let fetch_limit = i64::try_from(limit + 1).unwrap_or(401);
+    let after_i64 = i64::try_from(after_cursor).unwrap_or(i64::MAX);
+
+    let rows: Vec<LogRow> = sqlx::query_as(
+        "SELECT id, shard_id, lease_id, seq, sealed_frame_b64
+         FROM sealed_logs
+         WHERE job_id = $1 AND id > $2
+         ORDER BY id ASC
+         LIMIT $3",
+    )
+    .bind(job_id)
+    .bind(after_i64)
+    .bind(fetch_limit)
+    .fetch_all(pool)
+    .await?;
+
+    let mut frames = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut last_id: Option<u64> = None;
+    let mut has_more = false;
+
+    for (idx, row) in rows.into_iter().enumerate() {
+        if idx >= limit {
+            has_more = true;
+            break;
+        }
+        let frame_bytes = row.sealed_frame_b64.len();
+        if !frames.is_empty() && total_bytes.saturating_add(frame_bytes) > MAX_LOG_BYTES_PER_PAGE {
+            has_more = true;
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(frame_bytes);
+        last_id = u64::try_from(row.id).ok();
+        frames.push(SealedLogFrameView {
+            shard_id: row.shard_id,
+            lease_id: u64::try_from(row.lease_id).unwrap_or(0),
+            seq: u64::try_from(row.seq).unwrap_or(0),
+            sealed_frame_b64: row.sealed_frame_b64,
+        });
+    }
+
+    Ok(LogsPageResponse {
+        job_id: job_id.to_owned(),
+        frames,
+        next_cursor: if has_more { last_id } else { None },
+        has_more,
+    })
+}

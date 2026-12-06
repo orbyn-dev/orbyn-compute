@@ -1,0 +1,873 @@
+//! WebSocket node hub (`GET /v1/nodes/ws`), connection registry, challenge/proof
+//! handshake, 30s ping / 90s idle drop, and 30s session re-check with 120s outage grace.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use axum::extract::State;
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::http::HeaderMap;
+use axum::response::IntoResponse;
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::Utc;
+use compute_contracts::{
+    ActiveLeaseRef, ApiError, NodeClientMessage, NodeConnectChallenge, NodeConnectProof,
+    NodeServerMessage, NodeStatus,
+};
+use futures_util::{SinkExt, StreamExt};
+use tokio::sync::mpsc;
+
+use crate::HubState;
+use crate::auth::{DeviceState, VerifyError, extract_bearer};
+use crate::db;
+use crate::error::HubError;
+
+const MAX_WS_FRAME_BYTES: usize = 64 * 1024;
+const MAX_WS_PER_ACCOUNT: usize = 128;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const CONNECT_PROOF_MAX_SKEW_SECS: i64 = 300;
+const OUTBOUND_CHANNEL_CAP: usize = 256;
+
+#[derive(Clone)]
+struct LiveEntry {
+    conn_id: u64,
+    account_id: String,
+    tx: mpsc::Sender<NodeServerMessage>,
+}
+
+/// In-memory registry of live WebSocket connections keyed by `device_id`,
+/// enforcing the 128-connections-per-account cap.
+#[derive(Default)]
+pub struct LiveNodes {
+    next_conn_id: AtomicU64,
+    by_device: RwLock<HashMap<String, LiveEntry>>,
+}
+
+impl LiveNodes {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a live connection for `(account_id, device_id)` or returns an error if the
+    /// account already holds 128 distinct live connections.
+    pub fn register(
+        &self,
+        account_id: &str,
+        device_id: &str,
+    ) -> Result<(u64, mpsc::Receiver<NodeServerMessage>), &'static str> {
+        let mut guard = self
+            .by_device
+            .write()
+            .map_err(|_| "live node registry lock poisoned")?;
+        if !guard.contains_key(device_id) {
+            let acct_count = guard
+                .values()
+                .filter(|entry| entry.account_id == account_id)
+                .count();
+            if acct_count >= MAX_WS_PER_ACCOUNT {
+                return Err("account exceeded 128 concurrent WebSocket connections");
+            }
+        }
+        let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let (tx, rx) = mpsc::channel(OUTBOUND_CHANNEL_CAP);
+        guard.insert(
+            device_id.to_owned(),
+            LiveEntry {
+                conn_id,
+                account_id: account_id.to_owned(),
+                tx,
+            },
+        );
+        Ok((conn_id, rx))
+    }
+
+    /// Removes the connection only if `conn_id` still matches the active registration.
+    pub fn unregister(&self, device_id: &str, conn_id: u64) -> bool {
+        let Ok(mut guard) = self.by_device.write() else {
+            return false;
+        };
+        if guard.get(device_id).is_some_and(|e| e.conn_id == conn_id) {
+            guard.remove(device_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns the set of currently connected `device_id`s.
+    pub fn connected_device_ids(&self) -> HashSet<String> {
+        let Ok(guard) = self.by_device.read() else {
+            return HashSet::new();
+        };
+        guard.keys().cloned().collect()
+    }
+
+    /// Sends a [`NodeServerMessage`] to `device_id` if currently connected.
+    pub fn send_to(&self, device_id: &str, msg: NodeServerMessage) -> bool {
+        let sender = {
+            let Ok(guard) = self.by_device.read() else {
+                return false;
+            };
+            guard.get(device_id).map(|e| e.tx.clone())
+        };
+        match sender {
+            Some(tx) => tx.try_send(msg).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Pushes `CancelShard` to every affected live node.
+    pub fn send_cancellations(&self, targets: &[db::ActiveCancelTarget]) {
+        for t in targets {
+            let _ = self.send_to(
+                &t.device_id,
+                NodeServerMessage::CancelShard {
+                    job_id: t.job_id.clone(),
+                    shard_id: t.shard_id.clone(),
+                    lease_id: t.lease_id,
+                },
+            );
+        }
+    }
+}
+
+pub(crate) async fn ws_upgrade(
+    State(state): State<HubState>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> impl IntoResponse {
+    let upgrade_bearer = extract_bearer(&headers).map(str::to_owned);
+    ws.max_message_size(MAX_WS_FRAME_BYTES)
+        .max_frame_size(MAX_WS_FRAME_BYTES)
+        .on_upgrade(move |socket| handle_socket(socket, state, upgrade_bearer))
+}
+
+async fn send_msg(
+    sink: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    msg: &NodeServerMessage,
+) -> Result<(), ()> {
+    let json = serde_json::to_string(msg).map_err(|_| ())?;
+    sink.send(Message::Text(json.into())).await.map_err(|_| ())
+}
+
+async fn close_with_error(
+    sink: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    code: u16,
+    err_code: &str,
+    message: &str,
+) {
+    let _ = send_msg(
+        sink,
+        &NodeServerMessage::Error {
+            error: ApiError::new(err_code, message),
+        },
+    )
+    .await;
+    let _ = sink
+        .send(Message::Close(Some(CloseFrame {
+            code,
+            reason: message.to_owned().into(),
+        })))
+        .await;
+}
+
+async fn handle_socket(socket: WebSocket, state: HubState, upgrade_bearer: Option<String>) {
+    let (mut sink, mut stream) = socket.split();
+
+    let mut nonce = [0u8; 32];
+    if getrandom::fill(&mut nonce).is_err() {
+        close_with_error(&mut sink, 1011, "internal", "Random source unavailable.").await;
+        return;
+    }
+    let now_unix = Utc::now().timestamp();
+    let challenge = NodeConnectChallenge {
+        nonce_b64: URL_SAFE_NO_PAD.encode(nonce),
+        issued_at_unix: now_unix,
+        expires_at_unix: now_unix + 60,
+    };
+    if send_msg(
+        &mut sink,
+        &NodeServerMessage::Challenge {
+            challenge: challenge.clone(),
+        },
+    )
+    .await
+    .is_err()
+    {
+        return;
+    }
+
+    let proof = match receive_auth_proof(&mut sink, &mut stream).await {
+        Some(p) => p,
+        None => return,
+    };
+
+    let Some(bearer) = proof
+        .bearer_token
+        .clone()
+        .filter(|t| !t.trim().is_empty())
+        .or(upgrade_bearer)
+    else {
+        close_with_error(&mut sink, 1008, "unauthorized", "Missing bearer token.").await;
+        return;
+    };
+
+    let session = match state.verifier.check_session(&bearer).await {
+        Ok(s) => s,
+        Err(VerifyError::Unauthorized) => {
+            close_with_error(
+                &mut sink,
+                1008,
+                "unauthorized",
+                "Invalid or revoked session.",
+            )
+            .await;
+            return;
+        }
+        Err(VerifyError::TransientUnavailable(_)) => {
+            close_with_error(
+                &mut sink,
+                1013,
+                "engine_unavailable",
+                "Authentication service unavailable; retry shortly.",
+            )
+            .await;
+            return;
+        }
+    };
+
+    if session.device_state != DeviceState::Trusted {
+        close_with_error(
+            &mut sink,
+            1008,
+            "device_not_trusted",
+            "Device is not trusted yet.",
+        )
+        .await;
+        return;
+    }
+
+    if session.account_id != proof.account_id || session.device_id != proof.device_id {
+        close_with_error(
+            &mut sink,
+            1008,
+            "unauthorized",
+            "Proof identity does not match bearer session.",
+        )
+        .await;
+        return;
+    }
+
+    if !verify_proof_crypto(&proof, &nonce, &challenge, &session.signing_key) {
+        close_with_error(
+            &mut sink,
+            1008,
+            "invalid_signature",
+            "Connect proof challenge, timestamp, or signature is invalid.",
+        )
+        .await;
+        return;
+    }
+
+    let (conn_id, mut out_rx) = match state
+        .live_nodes
+        .register(&session.account_id, &session.device_id)
+    {
+        Ok(pair) => pair,
+        Err(reason) => {
+            close_with_error(&mut sink, 1008, "too_many_connections", reason).await;
+            return;
+        }
+    };
+
+    let initial_status = match db::upsert_connected_node(
+        &state.pool,
+        &session.account_id,
+        &session.device_id,
+        proof.role,
+        &proof.capabilities,
+        proof.active_budget.clone(),
+    )
+    .await
+    {
+        Ok(st) => st,
+        Err(err) => {
+            tracing::error!(error = %err, "failed to upsert node on WS auth");
+            state.live_nodes.unregister(&session.device_id, conn_id);
+            close_with_error(&mut sink, 1011, "internal", "Failed to register node.").await;
+            return;
+        }
+    };
+
+    let startup_grace = if state.within_startup_grace() {
+        Some(state.config.startup_grace())
+    } else {
+        None
+    };
+    let (reattached, superseded) = match db::reattach_leases(
+        &state.pool,
+        &session.device_id,
+        &proof.active_leases,
+        state.config.lease_ttl_secs,
+        startup_grace,
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(err) => {
+            tracing::error!(error = %err, "failed to reconcile active leases");
+            (Vec::new(), proof.active_leases.clone())
+        }
+    };
+
+    if send_msg(
+        &mut sink,
+        &NodeServerMessage::Authenticated {
+            device_id: session.device_id.clone(),
+            status: initial_status,
+            reattached_leases: reattached,
+        },
+    )
+    .await
+    .is_err()
+    {
+        cleanup_disconnect(&state, &session.device_id, conn_id, false).await;
+        return;
+    }
+
+    for stale in superseded {
+        let _ = send_msg(
+            &mut sink,
+            &NodeServerMessage::LeaseRevoked {
+                job_id: stale.job_id,
+                shard_id: stale.shard_id,
+                lease_id: stale.lease_id,
+                reason: "lease_superseded".to_owned(),
+            },
+        )
+        .await;
+    }
+
+    if initial_status == NodeStatus::Ready {
+        let live_ids = state.live_nodes.connected_device_ids();
+        let _ = db::activate_waiting_shards(&state.pool, &live_ids).await;
+        state.notify_scheduler();
+    }
+
+    let mut last_rx = Instant::now();
+    let mut transient_outage_since: Option<Instant> = None;
+    let mut ping_interval = tokio::time::interval(state.config.ws_ping_interval());
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume the immediate first tick.
+    ping_interval.tick().await;
+
+    let mut recheck_interval = tokio::time::interval(state.config.session_recheck_interval());
+    recheck_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    recheck_interval.tick().await;
+
+    let mut revoked = false;
+    loop {
+        tokio::select! {
+            outbound = out_rx.recv() => {
+                let Some(msg) = outbound else {
+                    break;
+                };
+                if send_msg(&mut sink, &msg).await.is_err() {
+                    break;
+                }
+            }
+            inbound = stream.next() => {
+                match inbound {
+                    Some(Ok(Message::Text(text))) => {
+                        last_rx = Instant::now();
+                        match serde_json::from_str::<NodeClientMessage>(&text) {
+                            Ok(client_msg) => {
+                                handle_client_message(
+                                    &state,
+                                    &mut sink,
+                                    &session.device_id,
+                                    proof.role,
+                                    client_msg,
+                                )
+                                .await;
+                            }
+                            Err(err) => {
+                                let _ = send_msg(
+                                    &mut sink,
+                                    &NodeServerMessage::Error {
+                                        error: ApiError::new(
+                                            "invalid_message",
+                                            format!("invalid WS message: {err}"),
+                                        ),
+                                    },
+                                ).await;
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) => {
+                        last_rx = Instant::now();
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        last_rx = Instant::now();
+                        if sink.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(Message::Binary(_))) => {
+                        let _ = send_msg(
+                            &mut sink,
+                            &NodeServerMessage::Error {
+                                error: ApiError::new("invalid_message", "binary WS frames are not supported"),
+                            },
+                        ).await;
+                    }
+                    Some(Err(_)) => break,
+                }
+            }
+            _ = ping_interval.tick() => {
+                if last_rx.elapsed() >= state.config.ws_idle_timeout() {
+                    tracing::info!(device_id = %session.device_id, "closing idle node WebSocket");
+                    let _ = sink.send(Message::Close(Some(CloseFrame {
+                        code: 1001,
+                        reason: "idle timeout".into(),
+                    }))).await;
+                    break;
+                }
+                let ts_unix_ms = u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0);
+                if send_msg(&mut sink, &NodeServerMessage::Ping { ts_unix_ms }).await.is_err() {
+                    break;
+                }
+            }
+            _ = recheck_interval.tick() => {
+                match state.verifier.check_session(&bearer).await {
+                    Ok(checked) if checked.device_state == DeviceState::Trusted => {
+                        transient_outage_since = None;
+                        let _ = db::touch_node_session_checked(&state.pool, &session.device_id).await;
+                    }
+                    Ok(_) | Err(VerifyError::Unauthorized) => {
+                        revoked = true;
+                        match db::revoke_node_and_leases(&state.pool, &session.device_id).await {
+                            Ok(cancel_targets) => {
+                                state.live_nodes.send_cancellations(&cancel_targets);
+                                state.notify_scheduler();
+                            }
+                            Err(err) => {
+                                tracing::error!(device_id = %session.device_id, error = %err, "failed revoking node leases");
+                            }
+                        }
+                        close_with_error(
+                            &mut sink,
+                            1008,
+                            "unauthorized",
+                            "Device session revoked or no longer trusted.",
+                        )
+                        .await;
+                        break;
+                    }
+                    Err(VerifyError::TransientUnavailable(_)) => {
+                        let started = transient_outage_since.get_or_insert_with(Instant::now);
+                        if started.elapsed() >= state.config.engine_outage_grace() {
+                            tracing::warn!(
+                                device_id = %session.device_id,
+                                "orbyn-engine outage exceeded grace window; closing node WebSocket"
+                            );
+                            close_with_error(
+                                &mut sink,
+                                1013,
+                                "engine_unavailable",
+                                "Authentication service unreachable past grace window.",
+                            )
+                            .await;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    cleanup_disconnect(&state, &session.device_id, conn_id, revoked).await;
+}
+
+async fn cleanup_disconnect(state: &HubState, device_id: &str, conn_id: u64, revoked: bool) {
+    let was_active = state.live_nodes.unregister(device_id, conn_id);
+    if was_active && !revoked {
+        let _ = db::update_node_status(&state.pool, device_id, NodeStatus::Offline).await;
+    }
+}
+
+async fn receive_auth_proof(
+    sink: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    stream: &mut futures_util::stream::SplitStream<WebSocket>,
+) -> Option<NodeConnectProof> {
+    let deadline = tokio::time::sleep(HANDSHAKE_TIMEOUT);
+    tokio::pin!(deadline);
+
+    loop {
+        tokio::select! {
+            () = &mut deadline => {
+                close_with_error(sink, 1008, "handshake_timeout", "Authentication handshake timed out.").await;
+                return None;
+            }
+            frame = stream.next() => {
+                match frame {
+                    Some(Ok(Message::Text(text))) => {
+                        match serde_json::from_str::<NodeClientMessage>(&text) {
+                            Ok(NodeClientMessage::Authenticate { proof }) => return Some(proof),
+                            Ok(_) => {
+                                close_with_error(sink, 1008, "unauthorized", "First message must be Authenticate.").await;
+                                return None;
+                            }
+                            Err(err) => {
+                                close_with_error(sink, 1008, "invalid_message", &format!("Invalid Authenticate payload: {err}")).await;
+                                return None;
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(p))) => {
+                        let _ = sink.send(Message::Pong(p)).await;
+                    }
+                    Some(Ok(Message::Pong(_))) => {}
+                    _ => return None,
+                }
+            }
+        }
+    }
+}
+
+fn verify_proof_crypto(
+    proof: &NodeConnectProof,
+    expected_nonce: &[u8; 32],
+    challenge: &NodeConnectChallenge,
+    signing_key: &[u8; 32],
+) -> bool {
+    let now_unix = Utc::now().timestamp();
+    if now_unix > challenge.expires_at_unix {
+        return false;
+    }
+    if (now_unix - proof.signed_at_unix).abs() > CONNECT_PROOF_MAX_SKEW_SECS {
+        return false;
+    }
+    let Ok(nonce_vec) = URL_SAFE_NO_PAD.decode(proof.nonce_b64.trim()) else {
+        return false;
+    };
+    let Ok(nonce): Result<[u8; 32], _> = nonce_vec.try_into() else {
+        return false;
+    };
+    if nonce != *expected_nonce {
+        return false;
+    }
+    let Ok(sig_vec) = URL_SAFE_NO_PAD.decode(proof.signature_b64.trim()) else {
+        return false;
+    };
+    let Ok(sig): Result<[u8; 64], _> = sig_vec.try_into() else {
+        return false;
+    };
+    compute_crypto::verify_connect_proof(
+        signing_key,
+        &proof.account_id,
+        &proof.device_id,
+        &nonce,
+        proof.signed_at_unix,
+        &sig,
+    )
+    .is_ok()
+}
+
+async fn handle_client_message(
+    state: &HubState,
+    sink: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    device_id: &str,
+    role: compute_contracts::DeviceRole,
+    msg: NodeClientMessage,
+) {
+    match msg {
+        NodeClientMessage::Authenticate { .. } => {
+            let _ = send_msg(
+                sink,
+                &NodeServerMessage::Error {
+                    error: ApiError::new("invalid_message", "Already authenticated."),
+                },
+            )
+            .await;
+        }
+        NodeClientMessage::Pong { .. } => {}
+        NodeClientMessage::Heartbeat {
+            capabilities,
+            active_budget,
+            active_leases,
+        } => {
+            if let Ok(status) = db::update_node_heartbeat(
+                &state.pool,
+                device_id,
+                role,
+                &capabilities,
+                active_budget,
+            )
+            .await
+                && status == NodeStatus::Ready
+            {
+                let live_ids = state.live_nodes.connected_device_ids();
+                let _ = db::activate_waiting_shards(&state.pool, &live_ids).await;
+                state.notify_scheduler();
+            }
+            if let Ok((renewed, superseded)) = db::renew_leases(
+                &state.pool,
+                device_id,
+                &active_leases,
+                state.config.lease_ttl_secs,
+            )
+            .await
+            {
+                for (lease_ref, expires_at_unix_ms) in renewed {
+                    let _ = send_msg(
+                        sink,
+                        &NodeServerMessage::LeaseRenewAck {
+                            job_id: lease_ref.job_id,
+                            shard_id: lease_ref.shard_id,
+                            lease_id: lease_ref.lease_id,
+                            expires_at_unix_ms,
+                        },
+                    )
+                    .await;
+                }
+                for stale in superseded {
+                    send_lease_superseded(sink, stale).await;
+                }
+            }
+        }
+        NodeClientMessage::LeaseAck {
+            job_id,
+            shard_id,
+            lease_id,
+        } => {
+            let lease_ref = ActiveLeaseRef {
+                job_id,
+                shard_id,
+                lease_id,
+            };
+            if let Ok((renewed, superseded)) = db::renew_leases(
+                &state.pool,
+                device_id,
+                std::slice::from_ref(&lease_ref),
+                state.config.lease_ttl_secs,
+            )
+            .await
+            {
+                for (r, exp) in renewed {
+                    let _ = send_msg(
+                        sink,
+                        &NodeServerMessage::LeaseRenewAck {
+                            job_id: r.job_id,
+                            shard_id: r.shard_id,
+                            lease_id: r.lease_id,
+                            expires_at_unix_ms: exp,
+                        },
+                    )
+                    .await;
+                }
+                for s in superseded {
+                    send_lease_superseded(sink, s).await;
+                }
+            }
+        }
+        NodeClientMessage::ShardProgress {
+            job_id,
+            shard_id,
+            lease_id,
+            state: next_state,
+        } => match db::update_shard_progress(
+            &state.pool,
+            device_id,
+            &job_id,
+            &shard_id,
+            lease_id,
+            next_state,
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(HubError::LeaseSuperseded { .. }) => {
+                send_lease_superseded(
+                    sink,
+                    ActiveLeaseRef {
+                        job_id,
+                        shard_id,
+                        lease_id,
+                    },
+                )
+                .await;
+            }
+            Err(err) => {
+                let _ = send_msg(
+                    sink,
+                    &NodeServerMessage::Error {
+                        error: ApiError::new("invalid_request", err.to_string()),
+                    },
+                )
+                .await;
+            }
+        },
+        NodeClientMessage::LogFrame {
+            job_id,
+            shard_id,
+            lease_id,
+            seq,
+            sealed_frame_b64,
+        } => {
+            if let Err(HubError::LeaseSuperseded { .. }) = db::append_log_frame(
+                &state.pool,
+                device_id,
+                &job_id,
+                &shard_id,
+                lease_id,
+                seq,
+                &sealed_frame_b64,
+            )
+            .await
+            {
+                send_lease_superseded(
+                    sink,
+                    ActiveLeaseRef {
+                        job_id,
+                        shard_id,
+                        lease_id,
+                    },
+                )
+                .await;
+            }
+        }
+        NodeClientMessage::ShardCompleted {
+            job_id,
+            shard_id,
+            lease_id,
+            output_digest,
+            duration_ms,
+        } => match db::complete_shard(
+            &state.pool,
+            device_id,
+            &job_id,
+            &shard_id,
+            lease_id,
+            output_digest,
+            duration_ms,
+        )
+        .await
+        {
+            Ok(()) => state.notify_scheduler(),
+            Err(HubError::LeaseSuperseded { .. }) => {
+                send_lease_superseded(
+                    sink,
+                    ActiveLeaseRef {
+                        job_id,
+                        shard_id,
+                        lease_id,
+                    },
+                )
+                .await;
+            }
+            Err(err) => {
+                let _ = send_msg(
+                    sink,
+                    &NodeServerMessage::Error {
+                        error: ApiError::new("invalid_request", err.to_string()),
+                    },
+                )
+                .await;
+            }
+        },
+        NodeClientMessage::ShardFailed {
+            job_id,
+            shard_id,
+            lease_id,
+            failure_kind,
+            exit_code,
+            message: _,
+        } => match db::fail_shard(
+            &state.pool,
+            device_id,
+            &job_id,
+            &shard_id,
+            lease_id,
+            failure_kind,
+            exit_code,
+        )
+        .await
+        {
+            Ok(cancel_targets) => {
+                state.live_nodes.send_cancellations(&cancel_targets);
+                state.notify_scheduler();
+            }
+            Err(HubError::LeaseSuperseded { .. }) => {
+                send_lease_superseded(
+                    sink,
+                    ActiveLeaseRef {
+                        job_id,
+                        shard_id,
+                        lease_id,
+                    },
+                )
+                .await;
+            }
+            Err(err) => {
+                let _ = send_msg(
+                    sink,
+                    &NodeServerMessage::Error {
+                        error: ApiError::new("invalid_request", err.to_string()),
+                    },
+                )
+                .await;
+            }
+        },
+    }
+}
+
+async fn send_lease_superseded(
+    sink: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    lease: ActiveLeaseRef,
+) {
+    let _ = send_msg(
+        sink,
+        &NodeServerMessage::LeaseRevoked {
+            job_id: lease.job_id,
+            shard_id: lease.shard_id,
+            lease_id: lease.lease_id,
+            reason: "lease_superseded".to_owned(),
+        },
+    )
+    .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_nodes_enforces_128_connections_per_account_cap() {
+        let registry = LiveNodes::new();
+        let mut receivers = Vec::new();
+        for i in 0..MAX_WS_PER_ACCOUNT {
+            let (_id, rx) = registry
+                .register("acct-1", &format!("dev-{i}"))
+                .expect("within 128 cap");
+            receivers.push(rx);
+        }
+        assert!(registry.register("acct-1", "dev-128").is_err());
+
+        // Reconnecting an existing device_id replaces its slot cleanly without exceeding cap.
+        let (cid, _rx) = registry
+            .register("acct-1", "dev-0")
+            .expect("existing device reconnect");
+        assert!(registry.unregister("dev-0", cid));
+        let (_cid2, _rx2) = registry
+            .register("acct-1", "dev-128")
+            .expect("slot freed by unregister");
+
+        // Independent account still has its own 128 budget.
+        assert!(registry.register("acct-2", "other-0").is_ok());
+    }
+}

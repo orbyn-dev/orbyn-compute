@@ -1,5 +1,7 @@
 # orbyn-compute
 
+Read [docs/architecture.md](docs/architecture.md) before changing behaviour. Its rules are the contract; change it in the same commit as any change to them.
+
 Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
 
 ## Platforms

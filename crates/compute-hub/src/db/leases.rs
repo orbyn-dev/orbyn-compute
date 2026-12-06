@@ -6,7 +6,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use compute_contracts::{
     ActiveLeaseRef, CasDigest, JobSpec, LeaseGrant, RetryPolicy, ShardConstraints,
-    ShardFailureKind, ShardSpec, ShardState, WrappedKeyEnvelope,
+    ShardFailureKind, ShardOutputRef, ShardSpec, ShardState, WrappedKeyEnvelope,
 };
 use compute_core::scheduler::{node_can_ever_match, select_node};
 use sqlx::{PgPool, Postgres, Transaction};
@@ -14,7 +14,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 use super::{
     ActiveCancelTarget, apply_failure_policy_in_tx, list_account_nodes, parse_failure_policy,
     parse_job_kind, parse_priority, parse_retry_policy, parse_shard_state,
-    recompute_job_state_in_tx, shard_state_str,
+    recompute_job_state_in_tx, resolve_ready_action_cache_hits_in_tx, shard_state_str,
 };
 use crate::error::HubError;
 
@@ -25,6 +25,27 @@ pub struct ReadyShardCandidate {
     pub shard: ShardSpec,
     pub sealed_manifest: String,
     pub wrapped_keys: Vec<WrappedKeyEnvelope>,
+    pub has_parents: bool,
+}
+
+/// Active resource usage currently held by leased shards on a device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResourceReservation {
+    pub cpu_cores: u32,
+    pub memory_bytes: u64,
+    pub vram_bytes: u64,
+    pub storage_bytes: u64,
+}
+
+/// Direct completed parent shard row used to augment cache affinity and stage `.orbyn-deps/`.
+#[derive(Clone, Debug)]
+pub struct ParentOutputRow {
+    pub parent_shard_id: String,
+    pub output_digest: CasDigest,
+    pub cache_hit: bool,
+    pub cached_from_job_id: Option<String>,
+    pub cached_submitter_device_id: Option<String>,
+    pub cached_wrapped_keys: Vec<WrappedKeyEnvelope>,
 }
 
 /// Outcome of sweeping expired leases or waiting-node deadlines.
@@ -55,6 +76,9 @@ struct ReadyRow {
     constraints_json: serde_json::Value,
     estimated_ms: i64,
     max_attempts: i32,
+    use_action_cache: bool,
+    action_key_hash: String,
+    has_parents: bool,
 }
 
 /// Loads up to `limit` queued shards whose dependencies are satisfied, ordered by strict
@@ -69,7 +93,11 @@ pub async fn load_ready_candidates(
                 j.manifest_digest_json, j.sealed_manifest, j.wrapped_keys_json,
                 j.wrapped_key_recipients,
                 s.shard_id, s.shard_index, s.shard_key_hash, s.constraints_json,
-                s.estimated_ms, s.max_attempts
+                s.estimated_ms, s.max_attempts, s.use_action_cache, s.action_key_hash,
+                EXISTS(
+                    SELECT 1 FROM shard_edges e
+                    WHERE e.job_id = s.job_id AND e.child_shard_id = s.shard_id
+                ) AS has_parents
          FROM shards s
          JOIN jobs j ON j.id = s.job_id
          WHERE s.state = 'queued' AND s.deps_remaining_count = 0
@@ -124,12 +152,15 @@ pub async fn load_ready_candidates(
             estimated_ms: u64::try_from(row.estimated_ms).unwrap_or(0),
             max_attempts: u32::try_from(row.max_attempts).unwrap_or(2),
             constraints,
+            use_action_cache: row.use_action_cache,
+            action_key_hash: row.action_key_hash,
         };
         out.push(ReadyShardCandidate {
             job,
             shard,
             sealed_manifest: row.sealed_manifest,
             wrapped_keys,
+            has_parents: row.has_parents,
         });
     }
     Ok(out)
@@ -499,7 +530,7 @@ pub async fn complete_shard(
         .transpose()
         .map_err(|e| HubError::Internal(e.to_string()))?;
 
-    let meta: (String, String, String) = sqlx::query_as(
+    let meta: (String, String, String, serde_json::Value, bool, String) = sqlx::query_as(
         "UPDATE shards s
          SET state = 'completed',
              lease_id = NULL,
@@ -507,11 +538,12 @@ pub async fn complete_shard(
              exit_code = 0
          FROM jobs j
          WHERE s.job_id = $1 AND s.shard_id = $2 AND j.id = s.job_id
-         RETURNING j.account_id, s.shard_key_hash, j.id",
+         RETURNING j.account_id, s.shard_key_hash, j.submitter_device_id,
+                   j.wrapped_keys_json, s.use_action_cache, s.action_key_hash",
     )
     .bind(job_id)
     .bind(shard_id)
-    .bind(digest_json)
+    .bind(&digest_json)
     .fetch_one(&mut *tx)
     .await?;
 
@@ -530,6 +562,33 @@ pub async fn complete_shard(
     .execute(&mut *tx)
     .await?;
 
+    // Populate action_cache on deterministic completion when opted in.
+    if meta.4 && !meta.5.is_empty() {
+        sqlx::query(
+            "INSERT INTO action_cache (
+                 account_id, action_key_hash, source_job_id, source_submitter_device_id,
+                 source_wrapped_keys_json, output_digest_json, exit_code, created_at, expires_at
+             )
+             VALUES ($1, $2, $3, $4, $5, $6, 0, now(), now() + interval '7 days')
+             ON CONFLICT (account_id, action_key_hash) DO UPDATE
+             SET source_job_id = EXCLUDED.source_job_id,
+                 source_submitter_device_id = EXCLUDED.source_submitter_device_id,
+                 source_wrapped_keys_json = EXCLUDED.source_wrapped_keys_json,
+                 output_digest_json = EXCLUDED.output_digest_json,
+                 exit_code = EXCLUDED.exit_code,
+                 created_at = now(),
+                 expires_at = EXCLUDED.expires_at",
+        )
+        .bind(&meta.0)
+        .bind(&meta.5)
+        .bind(job_id)
+        .bind(&meta.2)
+        .bind(&meta.3)
+        .bind(&digest_json)
+        .execute(&mut *tx)
+        .await?;
+    }
+
     // Update EMA duration statistics when shard_key_hash is non-empty.
     if !meta.1.is_empty() {
         let dur_i64 = i64::try_from(duration_ms).unwrap_or(i64::MAX);
@@ -547,7 +606,7 @@ pub async fn complete_shard(
         .await?;
     }
 
-    recompute_job_state_in_tx(&mut tx, job_id).await?;
+    resolve_ready_action_cache_hits_in_tx(&mut tx, &meta.0, job_id).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -886,4 +945,164 @@ pub async fn sweep_expired_leases(
     }
 
     Ok(outcome)
+}
+
+#[derive(sqlx::FromRow)]
+struct ParentOutputDbRow {
+    parent_shard_id: String,
+    output_digest_json: serde_json::Value,
+    cache_hit: bool,
+    cached_from_job_id: Option<String>,
+    cached_submitter_device_id: Option<String>,
+    cached_wrapped_keys_json: Option<serde_json::Value>,
+}
+
+/// Fetches direct completed parent shards (with non-null output digests) for `(job_id, shard_id)`.
+pub async fn fetch_completed_parent_rows(
+    pool: &PgPool,
+    job_id: &str,
+    shard_id: &str,
+) -> Result<Vec<ParentOutputRow>, HubError> {
+    let rows: Vec<ParentOutputDbRow> = sqlx::query_as(
+        "SELECT p.shard_id AS parent_shard_id,
+                p.output_digest_json,
+                p.cache_hit,
+                p.cached_from_job_id,
+                p.cached_submitter_device_id,
+                p.cached_wrapped_keys_json
+         FROM shard_edges e
+         JOIN shards p ON p.job_id = e.job_id AND p.shard_id = e.parent_shard_id
+         WHERE e.job_id = $1
+           AND e.child_shard_id = $2
+           AND p.state = 'completed'
+           AND p.output_digest_json IS NOT NULL
+         ORDER BY p.shard_index ASC, p.shard_id ASC",
+    )
+    .bind(job_id)
+    .bind(shard_id)
+    .fetch_all(pool)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let output_digest: CasDigest = serde_json::from_value(row.output_digest_json)
+            .map_err(|e| HubError::Internal(format!("invalid parent output_digest_json: {e}")))?;
+        let cached_wrapped_keys: Vec<WrappedKeyEnvelope> = row
+            .cached_wrapped_keys_json
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| HubError::Internal(format!("invalid cached_wrapped_keys_json: {e}")))?
+            .unwrap_or_default();
+        out.push(ParentOutputRow {
+            parent_shard_id: row.parent_shard_id,
+            output_digest,
+            cache_hit: row.cache_hit,
+            cached_from_job_id: row.cached_from_job_id,
+            cached_submitter_device_id: row.cached_submitter_device_id,
+            cached_wrapped_keys,
+        });
+    }
+    Ok(out)
+}
+
+/// Builds [`ShardOutputRef`] entries for `target_device_id`; cache-hit parents include ONLY
+/// the single [`WrappedKeyEnvelope`] matching `target_device_id`.
+pub fn map_parent_output_refs(
+    rows: &[ParentOutputRow],
+    target_device_id: &str,
+) -> Result<Vec<ShardOutputRef>, HubError> {
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        if row.cache_hit {
+            let source_job_id = row.cached_from_job_id.clone().ok_or_else(|| {
+                HubError::Internal(format!(
+                    "cache-hit parent `{}` missing cached_from_job_id",
+                    row.parent_shard_id
+                ))
+            })?;
+            let source_submitter_device_id =
+                row.cached_submitter_device_id.clone().ok_or_else(|| {
+                    HubError::Internal(format!(
+                        "cache-hit parent `{}` missing cached_submitter_device_id",
+                        row.parent_shard_id
+                    ))
+                })?;
+            let single_key = row
+                .cached_wrapped_keys
+                .iter()
+                .find(|k| k.device_id == target_device_id)
+                .cloned()
+                .ok_or_else(|| {
+                    HubError::Internal(format!(
+                        "cache-hit parent `{}` missing wrapped key for target device `{target_device_id}`",
+                        row.parent_shard_id
+                    ))
+                })?;
+            out.push(ShardOutputRef {
+                parent_shard_id: row.parent_shard_id.clone(),
+                output_digest: row.output_digest.clone(),
+                source_job_id: Some(source_job_id),
+                source_submitter_device_id: Some(source_submitter_device_id),
+                source_wrapped_key: Some(single_key),
+            });
+        } else {
+            out.push(ShardOutputRef {
+                parent_shard_id: row.parent_shard_id.clone(),
+                output_digest: row.output_digest.clone(),
+                source_job_id: None,
+                source_submitter_device_id: None,
+                source_wrapped_key: None,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Loads direct completed parent outputs for `(job_id, shard_id)` scoped to `target_device_id`.
+pub async fn load_parent_outputs(
+    pool: &PgPool,
+    job_id: &str,
+    shard_id: &str,
+    target_device_id: &str,
+) -> Result<Vec<ShardOutputRef>, HubError> {
+    let rows = fetch_completed_parent_rows(pool, job_id, shard_id).await?;
+    map_parent_output_refs(&rows, target_device_id)
+}
+
+/// Sums active leased shard constraints per `assigned_device_id` for `account_id`.
+pub async fn load_active_shard_reservations(
+    pool: &PgPool,
+    account_id: &str,
+) -> Result<HashMap<String, ResourceReservation>, HubError> {
+    let rows: Vec<(String, serde_json::Value)> = sqlx::query_as(
+        "SELECT s.assigned_device_id, s.constraints_json
+         FROM shards s
+         JOIN jobs j ON j.id = s.job_id
+         WHERE j.account_id = $1
+           AND s.assigned_device_id IS NOT NULL
+           AND s.state IN ('leased', 'staging', 'running', 'uploading')",
+    )
+    .bind(account_id)
+    .fetch_all(pool)
+    .await?;
+
+    let mut usage: HashMap<String, ResourceReservation> = HashMap::new();
+    for (device_id, constraints_json) in rows {
+        let c: ShardConstraints = serde_json::from_value(constraints_json)
+            .map_err(|e| HubError::Internal(format!("invalid constraints_json: {e}")))?;
+        let entry = usage.entry(device_id).or_default();
+        entry.cpu_cores = entry.cpu_cores.saturating_add(c.min_cpu_cores);
+        entry.memory_bytes = entry.memory_bytes.saturating_add(c.min_ram_bytes);
+        entry.vram_bytes = entry.vram_bytes.saturating_add(c.min_vram_bytes);
+        entry.storage_bytes = entry.storage_bytes.saturating_add(c.min_storage_bytes);
+    }
+    Ok(usage)
+}
+
+/// Deletes expired rows from `action_cache`.
+pub async fn sweep_expired_action_cache(pool: &PgPool) -> Result<u64, HubError> {
+    let res = sqlx::query("DELETE FROM action_cache WHERE expires_at <= now()")
+        .execute(pool)
+        .await?;
+    Ok(res.rows_affected())
 }

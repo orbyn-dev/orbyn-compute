@@ -29,18 +29,69 @@ pub async fn schedule_once(state: &HubState) -> Result<u64, HubError> {
     let mut nodes_by_account: HashMap<String, Vec<RegisteredNode>> = HashMap::new();
     let mut granted = 0u64;
 
-    for candidate in candidates {
+    for mut candidate in candidates {
         let nodes = match nodes_by_account.get_mut(&candidate.job.account_id) {
             Some(list) => list,
             None => {
                 let mut loaded =
                     db::list_account_nodes(&state.pool, &candidate.job.account_id).await?;
                 loaded.retain(|n| live_ids.contains(&n.device_id));
+                let reservations =
+                    db::load_active_shard_reservations(&state.pool, &candidate.job.account_id)
+                        .await?;
+                for node in &mut loaded {
+                    if let Some(used) = reservations.get(&node.device_id) {
+                        node.budget.free_cpu_cores = node
+                            .budget
+                            .free_cpu_cores
+                            .min(node.budget.max_cpu_cores.saturating_sub(used.cpu_cores));
+                        node.budget.free_memory_bytes = node.budget.free_memory_bytes.min(
+                            node.budget
+                                .max_memory_bytes
+                                .saturating_sub(used.memory_bytes),
+                        );
+                        node.budget.free_vram_bytes = node
+                            .budget
+                            .free_vram_bytes
+                            .min(node.budget.max_vram_bytes.saturating_sub(used.vram_bytes));
+                        node.budget.free_storage_bytes = node.budget.free_storage_bytes.min(
+                            node.budget
+                                .max_storage_bytes
+                                .saturating_sub(used.storage_bytes),
+                        );
+                    }
+                }
                 nodes_by_account.insert(candidate.job.account_id.clone(), loaded);
                 nodes_by_account
                     .get_mut(&candidate.job.account_id)
                     .ok_or_else(|| HubError::Internal("missing cached nodes".into()))?
             }
+        };
+
+        let parent_rows = if candidate.has_parents {
+            let rows = db::fetch_completed_parent_rows(
+                &state.pool,
+                &candidate.job.job_id,
+                &candidate.shard.shard_id,
+            )
+            .await?;
+            for row in &rows {
+                if !candidate
+                    .shard
+                    .constraints
+                    .cache_affinity_digests
+                    .contains(&row.output_digest.blake3_hex)
+                {
+                    candidate
+                        .shard
+                        .constraints
+                        .cache_affinity_digests
+                        .push(row.output_digest.blake3_hex.clone());
+                }
+            }
+            rows
+        } else {
+            Vec::new()
         };
 
         let Some(selection) = select_node(&candidate.job, &candidate.shard, nodes) else {
@@ -54,6 +105,12 @@ pub async fn schedule_once(state: &HubState) -> Result<u64, HubError> {
             .cloned()
         else {
             continue;
+        };
+
+        let parent_outputs = if parent_rows.is_empty() {
+            Vec::new()
+        } else {
+            db::map_parent_output_refs(&parent_rows, &selection.device_id)?
         };
 
         let Some(lease) = db::grant_lease_for_ready_shard(
@@ -97,6 +154,7 @@ pub async fn schedule_once(state: &HubState) -> Result<u64, HubError> {
             shard: Box::new(candidate.shard),
             wrapped_key: Box::new(wrapped_key),
             sealed_manifest_b64: candidate.sealed_manifest,
+            parent_outputs,
         };
         if state.live_nodes.send_to(&selection.device_id, assign_msg) {
             granted += 1;
@@ -107,7 +165,7 @@ pub async fn schedule_once(state: &HubState) -> Result<u64, HubError> {
 }
 
 /// Runs one maintenance sweep: waiting-shard activation, waiting-deadline timeout,
-/// lease expiry (respecting 45s Hub startup grace), and expired CAS cleanup.
+/// lease expiry (respecting 45s Hub startup grace), and expired CAS / Action Cache cleanup.
 pub async fn sweep_once(state: &HubState) -> Result<(), HubError> {
     let live_ids = state.live_nodes.connected_device_ids();
     let activated = db::activate_waiting_shards(&state.pool, &live_ids).await?;
@@ -126,6 +184,7 @@ pub async fn sweep_once(state: &HubState) -> Result<(), HubError> {
         .send_cancellations(&lease_outcome.cancel_targets);
 
     let _ = state.cas.sweep_expired(&state.pool).await?;
+    let _ = db::sweep_expired_action_cache(&state.pool).await?;
 
     if activated > 0 || lease_outcome.requeued_count > 0 {
         state.notify_scheduler();

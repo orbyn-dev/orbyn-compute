@@ -184,6 +184,7 @@ mod tests {
                 signature: "c2ln".into(),
             }),
             sealed_manifest_b64: "bWFuaWZlc3Q".into(),
+            parent_outputs: Vec::new(),
         };
         let server_json = serde_json::to_string(&server_msg).expect("serialize server msg");
         let parsed_server: NodeServerMessage =
@@ -244,12 +245,83 @@ mod tests {
             "assigned_device_id",
             "output_digest",
             "exit_code",
+            "cache_hit",
+            "cached_from_job_id",
+            "cached_submitter_device_id",
+            "cached_wrapped_keys",
         ] {
             assert!(
                 !shard_obj.contains_key(key),
                 "key `{key}` should be omitted"
             );
         }
+        let roundtrip_default_view: ShardStatusView =
+            serde_json::from_value(shard_view_val).expect("roundtrip default shard view");
+        assert_eq!(roundtrip_default_view, ShardStatusView::default());
+        let hit_view = ShardStatusView {
+            cache_hit: true,
+            ..ShardStatusView::default()
+        };
+        let hit_view_val = serde_json::to_value(&hit_view).expect("serialize hit view");
+        assert_eq!(
+            hit_view_val.get("cache_hit"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            serde_json::from_value::<ShardStatusView>(hit_view_val).expect("roundtrip hit view"),
+            hit_view
+        );
+
+        let shard_spec_val = serde_json::to_value(ShardSpec::default()).expect("shard spec");
+        let shard_spec_obj = shard_spec_val.as_object().expect("object");
+        for key in ["use_action_cache", "action_key_hash"] {
+            assert!(
+                !shard_spec_obj.contains_key(key),
+                "key `{key}` should be omitted"
+            );
+        }
+        let roundtrip_default_spec: ShardSpec =
+            serde_json::from_value(shard_spec_val).expect("roundtrip default shard spec");
+        assert_eq!(roundtrip_default_spec, ShardSpec::default());
+        let cached_spec = ShardSpec {
+            use_action_cache: true,
+            action_key_hash: "abc123".into(),
+            ..ShardSpec::default()
+        };
+        let cached_spec_val = serde_json::to_value(&cached_spec).expect("serialize cached spec");
+        assert_eq!(
+            cached_spec_val.get("use_action_cache"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            cached_spec_val.get("action_key_hash"),
+            Some(&serde_json::json!("abc123"))
+        );
+        assert_eq!(
+            serde_json::from_value::<ShardSpec>(cached_spec_val).expect("roundtrip cached spec"),
+            cached_spec
+        );
+
+        let output_ref_val = serde_json::to_value(ShardOutputRef::default()).expect("output ref");
+        let output_ref_obj = output_ref_val.as_object().expect("object");
+        for key in [
+            "source_job_id",
+            "source_submitter_device_id",
+            "source_wrapped_key",
+        ] {
+            assert!(
+                !output_ref_obj.contains_key(key),
+                "key `{key}` should be omitted"
+            );
+        }
+
+        let job_summary_val = serde_json::to_value(JobSummaryView::default()).expect("job summary");
+        assert!(
+            !job_summary_val
+                .as_object()
+                .expect("object")
+                .contains_key("completed_at")
+        );
 
         let job_status_val =
             serde_json::to_value(JobStatusResponse::default()).expect("job status");

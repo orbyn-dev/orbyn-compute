@@ -4,20 +4,25 @@ mod jobs;
 mod leases;
 mod nodes;
 
-pub use jobs::{cancel_job, get_job_logs, get_job_status, submit_job};
+pub use jobs::{cancel_job, get_job_logs, get_job_status, list_jobs, submit_job};
 pub use leases::{
-    LeaseSweepOutcome, activate_waiting_shards, append_log_frame, complete_shard, fail_shard,
-    grant_lease_for_ready_shard, load_ready_candidates, reattach_leases, renew_leases,
-    sweep_expired_leases, sweep_waiting_deadlines, update_shard_progress,
+    LeaseSweepOutcome, ParentOutputRow, ResourceReservation, activate_waiting_shards,
+    append_log_frame, complete_shard, fail_shard, fetch_completed_parent_rows,
+    grant_lease_for_ready_shard, load_active_shard_reservations, load_parent_outputs,
+    load_ready_candidates, map_parent_output_refs, reattach_leases, renew_leases,
+    sweep_expired_action_cache, sweep_expired_leases, sweep_waiting_deadlines,
+    update_shard_progress,
 };
 pub use nodes::{
     get_account_node, list_account_nodes, revoke_node_and_leases, set_node_budget,
     touch_node_session_checked, update_node_heartbeat, update_node_status, upsert_connected_node,
 };
 
+use std::collections::HashSet;
+
 use compute_contracts::{
-    DeviceRole, FailurePolicy, JobKind, JobPriority, JobState, NodeStatus, RetryPolicy, ShardEdge,
-    ShardSpec, ShardState,
+    CasDigest, DeviceRole, FailurePolicy, JobKind, JobPriority, JobState, NodeStatus, RetryPolicy,
+    ShardEdge, ShardSpec, ShardState, WrappedKeyEnvelope,
 };
 use compute_core::dag::DagPlan;
 use sqlx::{Postgres, Transaction};
@@ -384,4 +389,206 @@ pub(crate) async fn recompute_job_state_in_tx(
     .execute(&mut **tx)
     .await?;
     Ok(next)
+}
+
+/// Resolves ready `use_action_cache = true` shards for `job_id` in a fixed-point loop inside `tx`.
+///
+/// A cache entry hits only when:
+/// - `expires_at > now()`,
+/// - `source_wrapped_keys_json` contains envelopes covering `submitter_device_id` and every
+///   recipient in `wrapped_key_recipients`, and
+/// - when `output_digest_json` is non-null, its CAS manifest blob exists and is unexpired.
+pub async fn resolve_ready_action_cache_hits_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    account_id: &str,
+    job_id: &str,
+) -> Result<JobState, HubError> {
+    let job_meta: Option<(String, serde_json::Value)> = sqlx::query_as(
+        "SELECT submitter_device_id, wrapped_key_recipients
+         FROM jobs
+         WHERE id = $1 AND account_id = $2",
+    )
+    .bind(job_id)
+    .bind(account_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    let Some((submitter_device_id, recipients_json)) = job_meta else {
+        return Err(HubError::NotFound);
+    };
+    let recipients: Vec<String> = serde_json::from_value(recipients_json)
+        .map_err(|e| HubError::Internal(format!("invalid wrapped_key_recipients: {e}")))?;
+    let mut required_devices: HashSet<String> = recipients.into_iter().collect();
+    if !submitter_device_id.is_empty() {
+        required_devices.insert(submitter_device_id);
+    }
+
+    loop {
+        let ready_cached: Vec<(String, String)> = sqlx::query_as(
+            "SELECT shard_id, action_key_hash
+             FROM shards
+             WHERE job_id = $1
+               AND state IN ('queued', 'waiting_for_node')
+               AND deps_remaining_count = 0
+               AND use_action_cache = TRUE
+               AND action_key_hash <> ''
+             ORDER BY shard_index ASC, shard_id ASC
+             FOR UPDATE",
+        )
+        .bind(job_id)
+        .fetch_all(&mut **tx)
+        .await?;
+
+        let mut resolved_any = false;
+        for (shard_id, action_key_hash) in ready_cached {
+            let entry: Option<(
+                String,
+                String,
+                serde_json::Value,
+                Option<serde_json::Value>,
+                i32,
+            )> = sqlx::query_as(
+                "SELECT source_job_id, source_submitter_device_id, source_wrapped_keys_json,
+                        output_digest_json, exit_code
+                 FROM action_cache
+                 WHERE account_id = $1
+                   AND action_key_hash = $2
+                   AND expires_at > now()",
+            )
+            .bind(account_id)
+            .bind(&action_key_hash)
+            .fetch_optional(&mut **tx)
+            .await?;
+
+            let Some((
+                source_job_id,
+                source_submitter_device_id,
+                source_wrapped_keys_json,
+                output_digest_json,
+                exit_code,
+            )) = entry
+            else {
+                continue;
+            };
+            if exit_code != 0 {
+                continue;
+            }
+
+            let source_wrapped_keys: Vec<WrappedKeyEnvelope> =
+                serde_json::from_value(source_wrapped_keys_json.clone()).map_err(|e| {
+                    HubError::Internal(format!("invalid source_wrapped_keys_json: {e}"))
+                })?;
+            let covered_devices: HashSet<&str> = source_wrapped_keys
+                .iter()
+                .map(|k| k.device_id.as_str())
+                .collect();
+            if !required_devices
+                .iter()
+                .all(|req| covered_devices.contains(req.as_str()))
+            {
+                continue;
+            }
+
+            let output_digest: Option<CasDigest> = output_digest_json
+                .clone()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| {
+                    HubError::Internal(format!("invalid cached output_digest_json: {e}"))
+                })?;
+
+            if let Some(digest) = &output_digest {
+                let blob_alive: bool = sqlx::query_scalar(
+                    "SELECT (
+                         EXISTS(
+                             SELECT 1 FROM cas_scoped_objects
+                             WHERE account_id = $1
+                               AND scope_id = $2
+                               AND blake3_hash = $3
+                               AND expires_at > now()
+                         )
+                         OR EXISTS(
+                             SELECT 1 FROM cas_objects
+                             WHERE account_id = $1
+                               AND blake3_hash = $3
+                               AND expires_at > now()
+                         )
+                     )",
+                )
+                .bind(account_id)
+                .bind(&source_job_id)
+                .bind(&digest.blake3_hex)
+                .fetch_one(&mut **tx)
+                .await?;
+                if !blob_alive {
+                    continue;
+                }
+            }
+
+            sqlx::query(
+                "UPDATE shards
+                 SET state = 'completed',
+                     lease_id = NULL,
+                     assigned_device_id = NULL,
+                     output_digest_json = $3,
+                     exit_code = 0,
+                     cache_hit = TRUE,
+                     cached_from_job_id = $4,
+                     cached_submitter_device_id = $5,
+                     cached_wrapped_keys_json = $6
+                 WHERE job_id = $1 AND shard_id = $2",
+            )
+            .bind(job_id)
+            .bind(&shard_id)
+            .bind(&output_digest_json)
+            .bind(&source_job_id)
+            .bind(&source_submitter_device_id)
+            .bind(&source_wrapped_keys_json)
+            .execute(&mut **tx)
+            .await?;
+
+            sqlx::query(
+                "UPDATE shards c
+                 SET deps_remaining_count = GREATEST(0, c.deps_remaining_count - 1)
+                 FROM shard_edges e
+                 WHERE e.job_id = $1
+                   AND e.parent_shard_id = $2
+                   AND c.job_id = e.job_id
+                   AND c.shard_id = e.child_shard_id",
+            )
+            .bind(job_id)
+            .bind(&shard_id)
+            .execute(&mut **tx)
+            .await?;
+
+            if let Some(digest) = &output_digest {
+                sqlx::query(
+                    "UPDATE cas_scoped_objects
+                     SET expires_at = GREATEST(expires_at, now() + interval '7 days')
+                     WHERE account_id = $1 AND scope_id = $2",
+                )
+                .bind(account_id)
+                .bind(&source_job_id)
+                .execute(&mut **tx)
+                .await?;
+                sqlx::query(
+                    "UPDATE cas_objects
+                     SET expires_at = GREATEST(expires_at, now() + interval '7 days')
+                     WHERE account_id = $1 AND blake3_hash = $2",
+                )
+                .bind(account_id)
+                .bind(&digest.blake3_hex)
+                .execute(&mut **tx)
+                .await?;
+            }
+
+            resolved_any = true;
+        }
+
+        if !resolved_any {
+            break;
+        }
+    }
+
+    recompute_job_state_in_tx(tx, job_id).await
 }

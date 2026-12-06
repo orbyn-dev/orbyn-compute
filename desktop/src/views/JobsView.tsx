@@ -1,0 +1,380 @@
+import { useCallback, useEffect, useState } from "react";
+import { Icon } from "../components/Icon";
+import { bridge, type ComputeBridge } from "../lib/bridge";
+import { jobStateTone, shardStateTone, shortId, statusLabel } from "../lib/format";
+import type { DaemonStatusView, DecryptedLogEntry, JobStatusResponse } from "../lib/types";
+
+function isTerminalJob(state: JobStatusResponse["state"]): boolean {
+  return (
+    state === "completed" || state === "failed" || state === "cancelled" || state === "timed_out"
+  );
+}
+
+export function JobsView({
+  daemon,
+  bridgeApi = bridge,
+}: {
+  daemon: DaemonStatusView | null;
+  bridgeApi?: ComputeBridge;
+}) {
+  const [jobs, setJobs] = useState<JobStatusResponse[]>([]);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [lookupId, setLookupId] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const [logs, setLogs] = useState<DecryptedLogEntry[]>([]);
+  const [logCursor, setLogCursor] = useState<number | undefined>(undefined);
+  const [logsHasMore, setLogsHasMore] = useState(false);
+  const [logsLoading, setLogsLoading] = useState(false);
+  const [logsError, setLogsError] = useState<string | null>(null);
+  const [cancelling, setCancelling] = useState(false);
+
+  const loggedIn = Boolean(daemon?.auth.logged_in);
+
+  const refresh = useCallback(async () => {
+    if (!loggedIn) {
+      setJobs([]);
+      setSelectedId(null);
+      setError(null);
+      return;
+    }
+    setLoading(true);
+    setError(null);
+    try {
+      const list = await bridgeApi.listTrackedJobs();
+      setJobs(list);
+      setSelectedId((prev) => {
+        if (prev && list.some((j) => j.job_id === prev)) return prev;
+        return list[0]?.job_id ?? null;
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  }, [bridgeApi, loggedIn]);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  const selectedJob = jobs.find((j) => j.job_id === selectedId) ?? null;
+
+  const loadLogs = useCallback(
+    async (jobId: string, append: boolean, afterCursor?: number) => {
+      setLogsLoading(true);
+      setLogsError(null);
+      try {
+        const page = await bridgeApi.getJobLogs(jobId, append ? afterCursor : undefined);
+        setLogs((prev) => (append ? [...prev, ...page.entries] : page.entries));
+        setLogCursor(page.next_cursor ?? undefined);
+        setLogsHasMore(page.has_more);
+      } catch (err) {
+        setLogsError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setLogsLoading(false);
+      }
+    },
+    [bridgeApi],
+  );
+
+  useEffect(() => {
+    setLogs([]);
+    setLogCursor(undefined);
+    setLogsHasMore(false);
+    setLogsError(null);
+    if (selectedId && loggedIn) {
+      void loadLogs(selectedId, false);
+    }
+  }, [selectedId, loggedIn, loadLogs]);
+
+  const handleInspectLookup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const id = lookupId.trim();
+    if (!id) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const job = await bridgeApi.getJobStatus(id);
+      setJobs((prev) => [job, ...prev.filter((j) => j.job_id !== job.job_id)]);
+      setSelectedId(job.job_id);
+      setLookupId("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleCancel = async (jobId: string) => {
+    setCancelling(true);
+    setError(null);
+    try {
+      await bridgeApi.cancelJob(jobId);
+      const updated = await bridgeApi.getJobStatus(jobId);
+      setJobs((prev) => prev.map((j) => (j.job_id === jobId ? updated : j)));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCancelling(false);
+    }
+  };
+
+  return (
+    <>
+      <div className="ph">
+        <h1>Jobs &amp; Logs</h1>
+        <span className="sub">
+          {loggedIn ? `${jobs.length} tracked job${jobs.length === 1 ? "" : "s"}` : "Signed out"}
+        </span>
+        <div className="acts">
+          {loggedIn && (
+            <form
+              onSubmit={(e) => void handleInspectLookup(e)}
+              style={{ display: "flex", gap: "6px" }}
+            >
+              <input
+                aria-label="Inspect job ID"
+                className="field mono"
+                placeholder="job_..."
+                value={lookupId}
+                onChange={(e) => setLookupId(e.target.value)}
+                style={{ width: "180px", height: "30px" }}
+              />
+              <button type="submit" className="ghost" disabled={loading || !lookupId.trim()}>
+                Inspect
+              </button>
+            </form>
+          )}
+          <button
+            type="button"
+            className="ghost"
+            onClick={() => void refresh()}
+            disabled={!loggedIn || loading}
+          >
+            <Icon name="refresh" small />
+            {loading ? "Refreshing..." : "Refresh"}
+          </button>
+        </div>
+      </div>
+
+      {!loggedIn ? (
+        <div className="empty">
+          <h3>Sign in to inspect jobs and E2E logs</h3>
+          <p>
+            Authenticate with <span className="mono">orbyn-compute login</span> to query job state
+            from the Hub and decrypt log streams using local job keys.
+          </p>
+        </div>
+      ) : (
+        <>
+          {error && (
+            <div className="banner-wrap" style={{ paddingBottom: "10px" }}>
+              <div className="ask error" role="alert">
+                <span className="lab">
+                  <Icon name="alert" small />
+                  Error
+                </span>
+                <span className="msg">{error}</span>
+                <div className="acts">
+                  <button type="button" className="ghost" onClick={() => void refresh()}>
+                    Retry
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {jobs.length === 0 && !error ? (
+            <div className="empty">
+              <h4>No local job keys found</h4>
+              <p>
+                Jobs submitted from this machine via <span className="mono">orbyn-compute run</span>{" "}
+                or MCP store a local <span className="mono">JobKey</span> so only your devices can
+                decrypt their logs.
+              </p>
+            </div>
+          ) : (
+            <div className="split">
+              <div className="l" aria-label="Tracked jobs">
+                {jobs.map((job) => {
+                  const doneCount = job.shards.filter((s) => s.state === "completed").length;
+                  const tone = jobStateTone(job.state);
+                  return (
+                    <button
+                      key={job.job_id}
+                      type="button"
+                      className={`job-item ${selectedId === job.job_id ? "on" : ""}`}
+                      onClick={() => setSelectedId(job.job_id)}
+                    >
+                      <div className="job-item-top">
+                        <span className="mono">{shortId(job.job_id, 16)}</span>
+                        <span className={`pillx ${tone === "neutral" ? "" : tone}`}>
+                          {statusLabel(job.state)}
+                        </span>
+                      </div>
+                      <div
+                        className="t3"
+                        style={{ display: "flex", justifyContent: "space-between", fontSize: "11.5px" }}
+                      >
+                        <span>{statusLabel(job.kind)}</span>
+                        <span className="num">
+                          {doneCount}/{job.shards.length} shards
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="r">
+                {selectedJob ? (
+                  <>
+                    <div className="card">
+                      <div className="card-h">
+                        <div>
+                          <div className="mono" style={{ fontSize: "13px", fontWeight: 500 }}>
+                            {selectedJob.job_id}
+                          </div>
+                          <div className="t3" style={{ fontSize: "12px", marginTop: "2px" }}>
+                            {statusLabel(selectedJob.kind)} · {statusLabel(selectedJob.priority)} ·{" "}
+                            {statusLabel(selectedJob.retry_policy)} ·{" "}
+                            {statusLabel(selectedJob.failure_policy)}
+                          </div>
+                        </div>
+                        <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
+                          <span
+                            className={`pillx ${
+                              jobStateTone(selectedJob.state) === "neutral"
+                                ? ""
+                                : jobStateTone(selectedJob.state)
+                            }`}
+                          >
+                            {statusLabel(selectedJob.state)}
+                          </span>
+                          {!isTerminalJob(selectedJob.state) && (
+                            <button
+                              type="button"
+                              className="danger"
+                              disabled={cancelling}
+                              onClick={() => void handleCancel(selectedJob.job_id)}
+                            >
+                              <Icon name="stop" small />
+                              {cancelling ? "Cancelling..." : "Cancel Job"}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <div className="kv">
+                        <span>Created</span>
+                        <b className="mono">{selectedJob.created_at}</b>
+                      </div>
+                      {selectedJob.completed_at && (
+                        <div className="kv">
+                          <span>Completed</span>
+                          <b className="mono">{selectedJob.completed_at}</b>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="blk">
+                      <div className="bh">
+                        <b>Shards</b>
+                        <span>{selectedJob.shards.length} total</span>
+                      </div>
+                      <div className="tbl">
+                        <div className="tr tr-shards h">
+                          <span>Shard</span>
+                          <span>State</span>
+                          <span>Worker</span>
+                          <span>Attempt</span>
+                          <span>Exit</span>
+                        </div>
+                        {selectedJob.shards.map((shard) => {
+                          const sTone = shardStateTone(shard.state);
+                          return (
+                            <div className="tr tr-shards" key={shard.shard_id}>
+                              <span className="mono">{shard.shard_id}</span>
+                              <span>
+                                <span className={`pillx ${sTone === "neutral" ? "" : sTone}`}>
+                                  {statusLabel(shard.state)}
+                                </span>
+                              </span>
+                              <span className="mono t3">
+                                {shard.assigned_device_id
+                                  ? shortId(shard.assigned_device_id, 12)
+                                  : "—"}
+                              </span>
+                              <span className="mono">
+                                {shard.attempt}/{shard.max_attempts}
+                              </span>
+                              <span className="mono">
+                                {shard.exit_code !== undefined ? shard.exit_code : "—"}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="blk">
+                      <div className="bh">
+                        <b>Decrypted Output Logs</b>
+                        <div style={{ display: "flex", gap: "6px" }}>
+                          <button
+                            type="button"
+                            className="ghost"
+                            disabled={logsLoading}
+                            onClick={() => void loadLogs(selectedJob.job_id, false)}
+                          >
+                            <Icon name="refresh" small />
+                            {logsLoading ? "Decrypting..." : "Reload Logs"}
+                          </button>
+                          {logsHasMore && (
+                            <button
+                              type="button"
+                              className="ghost"
+                              disabled={logsLoading}
+                              onClick={() => void loadLogs(selectedJob.job_id, true, logCursor)}
+                            >
+                              Load More
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {logsError ? (
+                        <div className="ask" role="note">
+                          <span className="lab">
+                            <Icon name="lock" small />
+                            Encrypted
+                          </span>
+                          <span className="msg">{logsError}</span>
+                        </div>
+                      ) : logs.length === 0 ? (
+                        <pre className="term t3">
+                          {logsLoading ? "Decrypting sealed log frames..." : "No log frames emitted yet."}
+                        </pre>
+                      ) : (
+                        <pre className="term" aria-label="Decrypted logs">
+                          {logs
+                            .map((entry) => `[${entry.shard_id} #${entry.seq}] ${entry.text}`)
+                            .join("")}
+                        </pre>
+                      )}
+                    </div>
+                  </>
+                ) : (
+                  <div className="empty">
+                    <p>Select a job to inspect its shards and decrypted logs.</p>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </>
+      )}
+    </>
+  );
+}

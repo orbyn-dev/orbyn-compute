@@ -1,0 +1,176 @@
+/* Orbyn Compute design tokens across Light, Dark, and Dim themes. */
+
+:root,
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f6f6f6;
+  --main: #fff;
+  --raise: rgba(0, 0, 0, 0.035);
+  --sel: rgba(0, 0, 0, 0.065);
+  --line: rgba(0, 0, 0, 0.07);
+  --line2: rgba(0, 0, 0, 0.12);
+  --t1: rgba(0, 0, 0, 0.92);
+  --t2: rgba(0, 0, 0, 0.74);
+  --t3: rgba(0, 0, 0, 0.56);
+  --t4: rgba(0, 0, 0, 0.44);
+  --btn: #111;
+  --btnt: #fff;
+  --amber: #c2710a;
+  --amber-text: #9a5705;
+  --amber-bg: rgba(245, 158, 11, 0.07);
+  --amber-line: rgba(217, 119, 6, 0.32);
+  --red: #d42a2a;
+  --red-bg: rgba(239, 68, 68, 0.07);
+  --danger-bg: #d42a2a;
+  --danger-bg-hover: #b91c1c;
+  --on-red: #fff;
+  --sh-pop: 0 10px 30px rgba(0, 0, 0, 0.14), 0 0 0 1px var(--line2);
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #000;
+  --main: #0a0a0a;
+  --raise: rgba(255, 255, 255, 0.05);
+  --sel: rgba(255, 255, 255, 0.085);
+  --line: rgba(255, 255, 255, 0.075);
+  --line2: rgba(255, 255, 255, 0.14);
+  --t1: rgba(255, 255, 255, 0.94);
+  --t2: rgba(255, 255, 255, 0.74);
+  --t3: rgba(255, 255, 255, 0.56);
+  --t4: rgba(255, 255, 255, 0.42);
+  --btn: #fff;
+  --btnt: #000;
+  --amber: #fbbf24;
+  --amber-text: #fbbf24;
+  --amber-bg: rgba(245, 158, 11, 0.08);
+  --amber-line: rgba(251, 191, 36, 0.3);
+  --red: #f05252;
+  --red-bg: rgba(239, 68, 68, 0.1);
+  --danger-bg: #dc2626;
+  --danger-bg-hover: #c81e1e;
+  --on-red: #fff;
+  --sh-pop: 0 10px 30px rgba(0, 0, 0, 0.6), 0 0 0 1px var(--line2);
+}
+
+:root[data-theme="dim"] {
+  color-scheme: dark;
+  --bg: #101010;
+  --main: #161616;
+  --raise: rgba(255, 255, 255, 0.04);
+  --sel: rgba(255, 255, 255, 0.08);
+  --line: rgba(255, 255, 255, 0.08);
+  --line2: rgba(255, 255, 255, 0.14);
+  --t1: rgba(255, 255, 255, 0.92);
+  --t2: rgba(255, 255, 255, 0.78);
+  --t3: rgba(255, 255, 255, 0.62);
+  --t4: rgba(255, 255, 255, 0.48);
+  --btn: #f2f2f2;
+  --btnt: #101010;
+  --amber: hsl(40 78% 63%);
+  --amber-text: hsl(40 78% 63%);
+  --amber-bg: hsl(40 72% 50% / 0.1);
+  --amber-line: hsl(40 68% 54% / 0.32);
+  --red: hsl(4 82% 67%);
+  --red-bg: hsl(4 72% 54% / 0.14);
+  --danger-bg: #c93a33;
+  --danger-bg-hover: #b8322b;
+  --on-red: #fff;
+  --sh-pop: 0 10px 30px rgba(0, 0, 0, 0.6), 0 0 0 1px var(--line2);
+}
+
+:root {
+  --sans: "Geist Variable", "Geist", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
+  --fw-regular: 400;
+  --fw-medium: 500;
+  --lh-body: 1.45;
+  --ls-title: -0.015em;
+  --ls-heading: -0.02em;
+
+  --fs-10-5: 10.5px;
+  --fs-11: 11px;
+  --fs-11-5: 11.5px;
+  --fs-12: 12px;
+  --fs-12-5: 12.5px;
+  --fs-13: 13px;
+  --fs-13-5: 13.5px;
+  --fs-14: 14px;
+  --fs-15: 15px;
+  --fs-16: 16px;
+  --fs-18: 18px;
+  --fs-20: 20px;
+  --fs-22: 22px;
+
+  --r-2: 2px;
+  --r-3: 3px;
+  --r-5: 5px;
+  --r-6: 6px;
+  --r-7: 7px;
+  --r-8: 8px;
+  --r-9: 9px;
+  --r-10: 10px;
+  --r-12: 12px;
+  --r-14: 14px;
+  --r-16: 16px;
+  --r-pill: 999px;
+  --r-round: 50%;
+
+  --bw: 1px;
+  --bw-1-6: 1.6px;
+  --bw-2: 2px;
+
+  --sp-1: 1px;
+  --sp-2: 2px;
+  --sp-4: 4px;
+  --sp-5: 5px;
+  --sp-6: 6px;
+  --sp-7: 7px;
+  --sp-8: 8px;
+  --sp-9: 9px;
+  --sp-10: 10px;
+  --sp-11: 11px;
+  --sp-12: 12px;
+  --sp-13: 13px;
+  --sp-14: 14px;
+  --sp-15: 15px;
+  --sp-16: 16px;
+  --sp-18: 18px;
+  --sp-20: 20px;
+  --sp-22: 22px;
+  --sp-24: 24px;
+  --sp-26: 26px;
+  --sp-28: 28px;
+  --sp-29: 29px;
+  --sp-30: 30px;
+  --sp-32: 32px;
+  --sp-36: 36px;
+  --sp-38: 38px;
+  --sp-40: 40px;
+  --sp-44: 44px;
+  --sp-52: 52px;
+  --sp-56: 56px;
+  --sp-64: 64px;
+  --sp-224: 224px;
+  --sp-260: 260px;
+  --sp-340: 340px;
+  --sp-520: 520px;
+  --sp-640: 640px;
+
+  --m-fast: 150ms;
+  --m-base: 200ms;
+  --m-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --m-io: cubic-bezier(0.4, 0, 0.2, 1);
+  --spin: 0.9s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-property: opacity, color, background-color, border-color, box-shadow, fill, stroke !important;
+    transition-duration: var(--m-fast) !important;
+    transition-delay: 0s !important;
+    transition-timing-function: var(--m-io) !important;
+  }
+}

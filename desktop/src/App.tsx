@@ -1,0 +1,229 @@
+import { useCallback, useEffect, useState } from "react";
+import { Icon, type IconName } from "./components/Icon";
+import { endBoot } from "./lib/bootSplash";
+import { bridge, type ComputeBridge } from "./lib/bridge";
+import { roleLabel, statusLabel } from "./lib/format";
+import {
+  chooseTheme,
+  readDarkTheme,
+  readStoredChoice,
+  setDarkTheme,
+  watchSystemTheme,
+  type DarkTheme,
+  type ThemeChoice,
+} from "./lib/theme";
+import type { DaemonStatusView } from "./lib/types";
+import { AccountView } from "./views/AccountView";
+import { FleetView } from "./views/FleetView";
+import { JobsView } from "./views/JobsView";
+import { MachineView } from "./views/MachineView";
+
+export type NavTab = "fleet" | "machine" | "jobs" | "account";
+
+const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: IconName }> = [
+  { id: "fleet", label: "Fleet", icon: "cpu" },
+  { id: "machine", label: "This Machine", icon: "laptop" },
+  { id: "jobs", label: "Jobs & Logs", icon: "term" },
+  { id: "account", label: "Account & MCP", icon: "user" },
+];
+
+export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
+  const [tab, setTab] = useState<NavTab>("machine");
+  const [daemon, setDaemon] = useState<DaemonStatusView | null>(null);
+  const [daemonError, setDaemonError] = useState<string | null>(null);
+  const [themeChoice, setThemeChoice] = useState<ThemeChoice>(() => readStoredChoice());
+  const [darkTheme, setDarkThemeState] = useState<DarkTheme>(() => readDarkTheme());
+
+  const refreshDaemon = useCallback(async () => {
+    try {
+      const next = await bridgeApi.getDaemonStatus();
+      setDaemon(next);
+      setDaemonError(null);
+    } catch (err) {
+      setDaemonError(err instanceof Error ? err.message : String(err));
+    }
+  }, [bridgeApi]);
+
+  useEffect(() => {
+    void refreshDaemon().finally(() => {
+      requestAnimationFrame(() => requestAnimationFrame(endBoot));
+    });
+  }, [refreshDaemon]);
+
+  useEffect(() => {
+    const stopWatch = watchSystemTheme();
+    let stopEvent: (() => void) | undefined;
+    let active = true;
+
+    void bridgeApi.onPolicyUpdated(() => {
+      if (active) {
+        void refreshDaemon();
+      }
+    }).then((unlisten) => {
+      if (active) {
+        stopEvent = unlisten;
+      } else {
+        unlisten();
+      }
+    });
+
+    return () => {
+      active = false;
+      stopWatch();
+      stopEvent?.();
+    };
+  }, [bridgeApi, refreshDaemon]);
+
+  const handleThemeChange = (choice: ThemeChoice) => {
+    chooseTheme(choice);
+    setThemeChoice(choice);
+  };
+
+  const handleDarkThemeChange = (dark: DarkTheme) => {
+    setDarkTheme(dark);
+    setDarkThemeState(dark);
+  };
+
+  const dotClass = !daemon?.running
+    ? ""
+    : daemon.status === "revoked"
+      ? "red"
+      : daemon.sharing_enabled
+        ? "on"
+        : "amber";
+
+  const statusText = !daemon
+    ? "Checking daemon..."
+    : !daemon.running
+      ? "Daemon offline"
+      : daemon.sharing_enabled
+        ? "Sharing on"
+        : daemon.role === "client"
+          ? "Client-only"
+          : statusLabel(daemon.status);
+
+  return (
+    <div className="app">
+      <aside className="side" aria-label="Primary navigation">
+        <div className="side-brand" data-tauri-drag-region="">
+          <svg className="brand-mark" viewBox="0 0 512 512" aria-hidden="true">
+            <circle
+              cx="256"
+              cy="256"
+              r="140"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="36"
+            />
+            <circle cx="256" cy="116" r="34" fill="currentColor" />
+            <circle cx="377" cy="326" r="34" fill="currentColor" />
+            <circle cx="135" cy="326" r="34" fill="currentColor" />
+          </svg>
+          <span>Orbyn Compute</span>
+        </div>
+
+        <nav className="side-nav">
+          {NAV_ITEMS.map((item) => {
+            const active = tab === item.id;
+            const hasWarning = item.id === "machine" && Boolean(daemon?.cache.disk_pressure);
+            const badge =
+              item.id === "machine" && daemon
+                ? hasWarning
+                  ? "!"
+                  : roleLabel(daemon.role)
+                : null;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                className={`nav ${active ? "on" : ""}`}
+                aria-current={active ? "page" : undefined}
+                onClick={() => setTab(item.id)}
+              >
+                <Icon name={item.icon} />
+                <span className="lbl">{item.label}</span>
+                {badge && (
+                  <span className={`n ${hasWarning ? "amber" : ""}`}>
+                    {badge}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="side-foot">
+          <div className="side-status">
+            <span className={`dot ${dotClass}`} />
+            <div className="meta">
+              <b>{statusText}</b>
+              <small>
+                {daemon?.auth.logged_in
+                  ? daemon.auth.device_name ?? "Signed in"
+                  : "Not signed in"}
+              </small>
+            </div>
+          </div>
+        </div>
+      </aside>
+
+      <main className="sheet">
+        {daemon && !daemon.running && (
+          <div className="banner-wrap">
+            <div className="ask" role="status">
+              <span className="lab">
+                <Icon name="cloudoff" small />
+                Daemon offline
+              </span>
+              <span className="msg">
+                Local daemon IPC is unreachable. Showing local policy &amp; cache snapshot; start
+                with <span className="mono">orbyn-compute node start</span>.
+              </span>
+              <div className="acts">
+                <button type="button" className="ghost" onClick={() => void refreshDaemon()}>
+                  Reconnect
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {daemonError && (
+          <div className="banner-wrap">
+            <div className="ask error" role="alert">
+              <span className="lab">
+                <Icon name="alert" small />
+                IPC error
+              </span>
+              <span className="msg">{daemonError}</span>
+              <div className="acts">
+                <button type="button" className="ghost" onClick={() => void refreshDaemon()}>
+                  Retry
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {tab === "fleet" && <FleetView daemon={daemon} bridgeApi={bridgeApi} />}
+        {tab === "machine" && (
+          <MachineView daemon={daemon} onDaemonChange={setDaemon} bridgeApi={bridgeApi} />
+        )}
+        {tab === "jobs" && <JobsView daemon={daemon} bridgeApi={bridgeApi} />}
+        {tab === "account" && (
+          <AccountView
+            daemon={daemon}
+            themeChoice={themeChoice}
+            darkTheme={darkTheme}
+            onThemeChange={handleThemeChange}
+            onDarkThemeChange={handleDarkThemeChange}
+            onRefreshDaemon={refreshDaemon}
+            bridgeApi={bridgeApi}
+          />
+        )}
+      </main>
+    </div>
+  );
+}
+
+export default App;

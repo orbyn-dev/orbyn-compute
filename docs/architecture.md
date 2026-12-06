@@ -350,6 +350,7 @@ stateDiagram-v2
 - `node-policy.toml` carries `schema_version = 1` with explicit forward-migration errors if an older binary encounters a newer policy schema.
 - Postgres schema uses sequential forward-only SQLx migrations (`migrations/0001_...` through `0006_pairing_codes.sql`).
 - CI enforces `ts-rs` TypeScript binding parity between `compute-contracts` and `desktop/`.
+- **Desktop embedded daemon & Docker Hub deployment (Unit 15):** `compute_node::daemon` provides a reusable in-process daemon runner (`start_or_attach_node_daemon` / `start_node_daemon_exclusive`) with `identity.json` live-reload signaling and clean cancellation. `Orbyn Compute.app` spawns it at startup (attaching without interference if an external CLI or OS-service daemon already owns the IPC endpoint), stays resident in the menu-bar tray on window close, and cleanly shuts down the embedded daemon on Quit. Self-hosted deployments run `Dockerfile` (`node:22-alpine` + `rust:1-bookworm` + non-root `debian:bookworm-slim` runtime on port `19090` serving `COMPUTE_WEB_DIST_DIR`) via `compose.yaml` (or `compose.yaml` + `compose.local.yaml` for host `orbyn-engine`).
 
 ## 9. Security and privacy
 

@@ -14,8 +14,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use clap::Parser;
 use compute_contracts::{
     DeviceRole, FailurePolicy, JobKind, JobPriority, JobSpec, JobState, LocalIpcRequest,
-    LocalIpcResponse, NodeBudget, NodeControlAction, NodeStatus, RegisteredNode, RetryPolicy,
-    ScopedWorkerCert, ShardConstraints, ShardEdge, ShardSpec,
+    LocalIpcResponse, NodeBudget, NodeControlAction, RegisteredNode, RetryPolicy, ScopedWorkerCert,
+    ShardConstraints, ShardEdge, ShardSpec,
 };
 use compute_core::dag::DagPlan;
 use compute_core::policy::{normalize_mac_address, validate_quiet_hours};
@@ -23,9 +23,8 @@ use compute_core::workflows::{find_workload_preset, workload_presets};
 use compute_crypto::{DeviceKeys, DevicePublic, ManifestInputFile, sign_scoped_worker_cert};
 use compute_node::cache::CasStore;
 use compute_node::client::{
-    CasTransport, EngineAuthClient, FileKeyStore, FilePeerCache, HttpEngineClient, HubHttpClient,
-    KeyStore, ScopedHubCasClient, ScopedTrustedPeer, ScopedWorkerCredentialsFile,
-    StoredDeviceIdentity, redeem_pairing_code,
+    EngineAuthClient, FileKeyStore, FilePeerCache, HttpEngineClient, HubHttpClient, KeyStore,
+    ScopedTrustedPeer, ScopedWorkerCredentialsFile, redeem_pairing_code,
 };
 use compute_node::client_ops::{
     LoginDeviceRequest, SignUpDeviceRequest, SubmitEncryptedShardsParams, collect_sync_dir,
@@ -33,27 +32,21 @@ use compute_node::client_ops::{
     resend_account_verification, resolve_data_dir, scan_and_plan_test_run, signup_device,
     submit_encrypted_shards_with_clients, validate_scope_id, verify_account_email,
 };
-use compute_node::ipc::{DaemonState, send_ipc_request, serve_ipc};
+use compute_node::daemon::{NodeDaemonOptions, start_node_daemon_exclusive};
+use compute_node::ipc::send_ipc_request;
 use compute_node::lan::{
-    LanPeerClient, LanServer, LanServerState, decrypt_lan_logs, extract_verified_lan_outputs,
-    prepare_lan_job_request, validate_lan_endpoint,
+    LanPeerClient, decrypt_lan_logs, extract_verified_lan_outputs, prepare_lan_job_request,
 };
-use compute_node::platform::{
-    check_docker_available, default_config_dir, default_data_dir, default_ipc_endpoint,
-};
+use compute_node::platform::{default_config_dir, default_data_dir, default_ipc_endpoint};
 use compute_node::policy::{PolicyManager, validate_node_name};
-use compute_node::runner::{
-    ContainerRunner, PolicyRunner, ProcessRunner, SandboxRunner, validate_container_image,
-};
+use compute_node::runner::validate_container_image;
 use compute_node::service::{install_service, service_status, uninstall_service};
 use compute_node::shell::{RemoteShellEvent, open_remote_shell};
 use compute_node::worker::{
-    EncryptedShardCommand, EnginePeerResolver, PeerKeyResolver, StaticPeerResolver, WorkerConfig,
-    WorkerRuntime, decrypt_all_job_logs, download_and_verify_artifacts_with_keys,
-    new_workspace_scratch_dir,
+    EncryptedShardCommand, EnginePeerResolver, StaticPeerResolver, decrypt_all_job_logs,
+    download_and_verify_artifacts_with_keys,
 };
 use serde::Serialize;
-use tokio::sync::{RwLock, watch};
 use uuid::Uuid;
 
 use cli::{
@@ -442,177 +435,25 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 }
             }
             NodeSubcommand::Start(start_args) => {
-                let mgr =
-                    PolicyManager::load_or_init(policy_path.clone(), &data_dir.to_string_lossy())?;
-                let snap = mgr.snapshot().await;
-                let cache = CasStore::open(&snap.data_dir)?;
-                let keystore = Arc::new(FileKeyStore::new(&keystore_path));
-                let docker_available = check_docker_available().await;
-                let (shutdown_tx, shutdown_rx) = watch::channel(false);
-
-                let initial_status = if snap.role.can_share() && snap.sharing_enabled {
-                    NodeStatus::Ready
-                } else {
-                    NodeStatus::Paused
-                };
-                let runner: Arc<dyn SandboxRunner> = Arc::new(PolicyRunner::new(
-                    mgr.clone(),
-                    ContainerRunner::default(),
-                    ProcessRunner,
-                ));
-                let scratch_dir = new_workspace_scratch_dir();
-
-                struct WorkerStartAuth {
-                    identity: StoredDeviceIdentity,
-                    cas: Arc<dyn CasTransport>,
-                    peer_keys: Arc<dyn PeerKeyResolver>,
-                    scoped_cert: Option<ScopedWorkerCert>,
-                }
-
-                let start_auth = if let Some(cert_path) = &start_args.scoped_cert {
-                    let creds = ScopedWorkerCredentialsFile::load(cert_path)?;
-                    let worker_keys = Arc::new(creds.decode_keys()?);
-                    let mut peer_map = Vec::with_capacity(creds.trusted_peers.len());
-                    for tp in &creds.trusted_peers {
-                        if let Ok(raw) = B64.decode(tp.signing_key_b64.trim())
-                            && let Ok(signing) = <[u8; 32]>::try_from(raw.as_slice())
-                        {
-                            let agreement = B64
-                                .decode(tp.agreement_key_b64.trim())
-                                .ok()
-                                .and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok())
-                                .unwrap_or([0u8; 32]);
-                            peer_map
-                                .push((tp.device_id.clone(), DevicePublic { signing, agreement }));
-                        }
+                let handle = start_node_daemon_exclusive(NodeDaemonOptions {
+                    config_dir: config_dir.clone(),
+                    fallback_data_dir: data_dir.clone(),
+                    ipc_endpoint: ipc_endpoint.clone(),
+                    scoped_cert: start_args.scoped_cert,
+                    lan_listen: start_args.lan_listen,
+                    lan_advertise: start_args.lan_advertise,
+                    idle_after_secs: start_args.idle_after_secs,
+                    pause_on_battery: start_args.pause_on_battery,
+                    docker_available: None,
+                })
+                .await?;
+                tokio::select! {
+                    res = wait_for_shutdown_signal() => {
+                        res?;
                     }
-                    let resolver: Arc<dyn PeerKeyResolver> =
-                        Arc::new(StaticPeerResolver::from_public_keys(peer_map));
-                    let cas: Arc<dyn CasTransport> = Arc::new(ScopedHubCasClient::new(
-                        &creds.hub_url,
-                        &creds.cert.account_id,
-                        &creds.cert.worker_device_id,
-                        worker_keys,
-                    )?);
-                    let id = StoredDeviceIdentity {
-                        account_id: creds.cert.account_id.clone(),
-                        device_id: creds.cert.worker_device_id.clone(),
-                        device_name: creds.cert.worker_device_id.clone(),
-                        email: String::new(),
-                        engine_url: String::new(),
-                        hub_url: creds.hub_url.clone(),
-                        session_token: String::new(),
-                        device_keys_b64: creds.worker_keys_b64.clone(),
-                    };
-                    Some(WorkerStartAuth {
-                        identity: id,
-                        cas,
-                        peer_keys: resolver,
-                        scoped_cert: Some(creds.cert.clone()),
-                    })
-                } else if let Some(identity) = keystore.load()? {
-                    let hub: Arc<dyn CasTransport> = Arc::new(HubHttpClient::new(
-                        &identity.hub_url,
-                        &identity.session_token,
-                    )?);
-                    let engine = Arc::new(HttpEngineClient::new(&identity.engine_url)?);
-                    let resolver: Arc<dyn PeerKeyResolver> =
-                        Arc::new(EnginePeerResolver::new(engine, &identity)?);
-                    Some(WorkerStartAuth {
-                        identity,
-                        cas: hub,
-                        peer_keys: resolver,
-                        scoped_cert: None,
-                    })
-                } else {
-                    tracing::info!("daemon starting in local-only mode (not signed in)");
-                    None
-                };
-
-                let (lan_task, lan_endpoint) = if let (Some(lan_addr), Some(auth)) =
-                    (start_args.lan_listen, start_auth.as_ref())
-                {
-                    let validated_advertise = start_args
-                        .lan_advertise
-                        .as_deref()
-                        .map(validate_lan_endpoint)
-                        .transpose()?;
-                    let lan_state = LanServerState::new(
-                        auth.identity.clone(),
-                        mgr.clone(),
-                        cache.clone(),
-                        auth.peer_keys.clone(),
-                        runner.clone(),
-                        scratch_dir.clone(),
-                    );
-                    let server = LanServer::bind(lan_addr, lan_state).await?;
-                    let advertised = validated_advertise.unwrap_or_else(|| server.endpoint_url());
-                    let lan_rx = shutdown_rx.clone();
-                    let handle = tokio::spawn(async move {
-                        if let Err(err) = server.serve(lan_rx).await {
-                            tracing::error!(error = %err, "LAN server stopped with error");
-                        }
-                    });
-                    (Some(handle), Some(advertised))
-                } else {
-                    (None, None)
-                };
-
-                let worker = start_auth.map(|auth| {
-                    let cfg = WorkerConfig {
-                        docker_available,
-                        idle_after_secs: start_args.idle_after_secs,
-                        pause_on_battery: start_args.pause_on_battery,
-                        lan_endpoint,
-                        scoped_cert: auth.scoped_cert,
-                        ..WorkerConfig::default()
-                    };
-                    WorkerRuntime::new(
-                        auth.identity,
-                        mgr.clone(),
-                        cache.clone(),
-                        auth.cas,
-                        auth.peer_keys,
-                        runner,
-                        cfg,
-                        scratch_dir,
-                    )
-                });
-
-                let state = DaemonState {
-                    policy: mgr,
-                    cache,
-                    keystore,
-                    node_status: Arc::new(RwLock::new(initial_status)),
-                    docker_available,
-                    shutdown_tx: shutdown_tx.clone(),
-                    worker: worker.clone(),
-                };
-
-                let ipc_ep = ipc_endpoint.clone();
-                let ipc_rx = shutdown_rx.clone();
-                let ipc_task = tokio::spawn(async move {
-                    if let Err(err) = serve_ipc(&ipc_ep, state, ipc_rx).await {
-                        tracing::error!(error = %err, "IPC server stopped with error");
-                    }
-                });
-
-                let worker_task = worker.map(|w| {
-                    let wrx = shutdown_rx.clone();
-                    tokio::spawn(async move {
-                        let _ = w.run_forever(wrx).await;
-                    })
-                });
-
-                wait_for_shutdown_signal().await?;
-                let _ = shutdown_tx.send(true);
-                let _ = ipc_task.await;
-                if let Some(lt) = lan_task {
-                    let _ = lt.await;
+                    _ = handle.wait_until_stopped() => {}
                 }
-                if let Some(wt) = worker_task {
-                    let _ = wt.await;
-                }
+                handle.shutdown().await;
             }
             NodeSubcommand::Pause => {
                 let resp = send_ipc_request(

@@ -761,6 +761,14 @@ impl WorkerRuntime {
         self.shells.close_all();
     }
 
+    async fn wait_for_watch_true(shutdown: &mut watch::Receiver<bool>) {
+        while !*shutdown.borrow() {
+            if shutdown.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
     /// Runs the outbound WebSocket connection loop with jittered exponential backoff (`1s..60s`)
     /// until `shutdown` signals `true`.
     pub async fn run_forever(&self, mut shutdown: watch::Receiver<bool>) -> Result<(), NodeError> {
@@ -783,7 +791,11 @@ impl WorkerRuntime {
                 req.headers_mut().insert("Authorization", auth_header);
             }
 
-            match tokio_tungstenite::connect_async(req).await {
+            let connect_res = tokio::select! {
+                res = tokio_tungstenite::connect_async(req) => res,
+                _ = Self::wait_for_watch_true(&mut shutdown) => return Ok(()),
+            };
+            match connect_res {
                 Ok((ws_stream, _)) => {
                     attempt = 0;
                     if let Err(err) = self.run_ws_stream(ws_stream, shutdown.clone()).await {
@@ -807,11 +819,7 @@ impl WorkerRuntime {
             attempt = attempt.saturating_add(1);
             tokio::select! {
                 _ = tokio::time::sleep(delay) => {}
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
-                        return Ok(());
-                    }
-                }
+                _ = Self::wait_for_watch_true(&mut shutdown) => return Ok(()),
             }
         }
     }
@@ -3998,7 +4006,8 @@ mod tests {
             node_status: Arc::new(AsyncRwLock::new(NodeStatus::Ready)),
             docker_available: false,
             shutdown_tx,
-            worker: Some(runtime),
+            worker: Arc::new(AsyncRwLock::new(Some(runtime))),
+            identity_reload: None,
         };
 
         let resp = handle_ipc_request(LocalIpcRequest::GetDaemonStatus, &state).await;

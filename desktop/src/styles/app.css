@@ -195,6 +195,10 @@ button {
   color: var(--amber-text);
 }
 
+.nav.bottom {
+  margin-top: auto;
+}
+
 .side-foot {
   margin-top: auto;
   padding-top: var(--sp-10);
@@ -304,6 +308,38 @@ button {
   gap: var(--sp-6);
   align-self: center;
   flex-wrap: wrap;
+}
+
+.tabs2 {
+  display: flex;
+  gap: var(--sp-2);
+  padding: 0 var(--sp-28) var(--sp-8);
+  border-bottom: var(--bw) solid var(--line);
+  flex: none;
+}
+
+.tab2 {
+  height: var(--sp-30);
+  padding: 0 var(--sp-12);
+  border: 0;
+  border-radius: var(--r-8);
+  display: inline-flex;
+  align-items: center;
+  background: transparent;
+  color: var(--t3);
+  font-size: var(--fs-12-5);
+  transition: background-color var(--m-fast) var(--m-io), color var(--m-fast) var(--m-io);
+}
+
+.tab2:hover {
+  background: var(--raise);
+  color: var(--t1);
+}
+
+.tab2.on {
+  background: var(--sel);
+  color: var(--t1);
+  font-weight: var(--fw-medium);
 }
 
 .pad {

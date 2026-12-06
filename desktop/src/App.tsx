@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Icon, type IconName } from "./components/Icon";
 import { endBoot } from "./lib/bootSplash";
-import { bridge, type ComputeBridge } from "./lib/bridge";
+import { bridge, isTauriRuntime, type ComputeBridge } from "./lib/bridge";
 import { roleLabel, statusLabel } from "./lib/format";
 import {
   chooseTheme,
@@ -13,19 +13,24 @@ import {
   type ThemeChoice,
 } from "./lib/theme";
 import type { DaemonStatusView } from "./lib/types";
-import { AccountView } from "./views/AccountView";
 import { FleetView } from "./views/FleetView";
 import { JobsView } from "./views/JobsView";
 import { MachineView } from "./views/MachineView";
+import { SettingsView } from "./views/SettingsView";
 
-export type NavTab = "fleet" | "machine" | "jobs" | "account";
+export type NavTab = "fleet" | "machine" | "jobs" | "settings";
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: IconName }> = [
   { id: "fleet", label: "Fleet", icon: "cpu" },
   { id: "machine", label: "This Machine", icon: "laptop" },
   { id: "jobs", label: "Jobs & Logs", icon: "term" },
-  { id: "account", label: "Account & MCP", icon: "user" },
 ];
+
+const SETTINGS_ITEM: { id: NavTab; label: string; icon: IconName } = {
+  id: "settings",
+  label: "Settings",
+  icon: "gear",
+};
 
 export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
   const [tab, setTab] = useState<NavTab>("machine");
@@ -92,10 +97,14 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
         ? "on"
         : "amber";
 
+  const browserPreview = !isTauriRuntime();
+
   const statusText = !daemon
     ? "Checking daemon..."
     : !daemon.running
-      ? "Daemon offline"
+      ? browserPreview
+        ? "Daemon offline (browser preview)"
+        : "Daemon offline"
       : daemon.sharing_enabled
         ? "Sharing on"
         : daemon.role === "client"
@@ -150,6 +159,15 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
               </button>
             );
           })}
+          <button
+            type="button"
+            className={`nav bottom ${tab === SETTINGS_ITEM.id ? "on" : ""}`}
+            aria-current={tab === SETTINGS_ITEM.id ? "page" : undefined}
+            onClick={() => setTab(SETTINGS_ITEM.id)}
+          >
+            <Icon name={SETTINGS_ITEM.icon} />
+            <span className="lbl">{SETTINGS_ITEM.label}</span>
+          </button>
         </nav>
 
         <div className="side-foot">
@@ -173,11 +191,13 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
             <div className="ask" role="status">
               <span className="lab">
                 <Icon name="cloudoff" small />
-                Daemon offline
+                {browserPreview ? "Daemon offline (browser preview)" : "Daemon offline"}
               </span>
               <span className="msg">
-                Local daemon IPC is unreachable. Showing local policy &amp; cache snapshot; start
-                with <span className="mono">orbyn-compute node start</span>.
+                {browserPreview
+                  ? "Local daemon IPC is unreachable in browser preview. Showing offline client snapshot; launch the Tauri desktop app or run "
+                  : "Local daemon IPC is unreachable. Showing local policy & cache snapshot; start with "}
+                <span className="mono">orbyn-compute node start</span>.
               </span>
               <div className="acts">
                 <button type="button" className="ghost" onClick={() => void refreshDaemon()}>
@@ -210,8 +230,8 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
           <MachineView daemon={daemon} onDaemonChange={setDaemon} bridgeApi={bridgeApi} />
         )}
         {tab === "jobs" && <JobsView daemon={daemon} bridgeApi={bridgeApi} />}
-        {tab === "account" && (
-          <AccountView
+        {tab === "settings" && (
+          <SettingsView
             daemon={daemon}
             themeChoice={themeChoice}
             darkTheme={darkTheme}

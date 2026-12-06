@@ -70,12 +70,13 @@ describe("theme switching across Light, Dark, Dim, and System", () => {
     unwatch();
   });
 
-  it("switches Light, Dark, Dim, and System from Account & MCP view", async () => {
+  it("switches Light, Dark, Dim, and System from Settings -> Appearance", async () => {
     mockMatchMedia(true);
     const bridgeApi = makeMockBridge();
     render(<App bridgeApi={bridgeApi} />);
 
-    await userEvent.click(screen.getByRole("button", { name: /Account & MCP/i }));
+    await userEvent.click(screen.getByRole("button", { name: /^Settings$/i }));
+    await userEvent.click(screen.getByRole("tab", { name: "Appearance" }));
 
     const themeGroup = screen.getByRole("group", { name: "Theme" });
     await userEvent.click(within(themeGroup).getByRole("button", { name: "Light" }));

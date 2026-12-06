@@ -80,6 +80,11 @@ export const ICONS = {
     { t: "circle", cx: "15", cy: "7", r: "2" },
     { t: "circle", cx: "9", cy: "17", r: "2" },
   ],
+  gear: [
+    { t: "path", d: "M4 7h9M17 7h3M4 17h3M11 17h9" },
+    { t: "circle", cx: "15", cy: "7", r: "2" },
+    { t: "circle", cx: "9", cy: "17", r: "2" },
+  ],
   sun: [
     { t: "circle", cx: "12", cy: "12", r: "3.8" },
     {

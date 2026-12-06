@@ -38,10 +38,106 @@ export function isTauriRuntime(
   return "__TAURI_INTERNALS__" in target;
 }
 
+const PREVIEW_GIB = 1024 ** 3;
+
+export function previewDaemonStatus(): DaemonStatusView {
+  return {
+    running: false,
+    role: "client",
+    status: "offline",
+    sharing_enabled: false,
+    ceiling: {
+      schema_version: 1,
+      max_cpu_cores: 1,
+      max_cpu_percent: 50,
+      max_memory_bytes: 2 * PREVIEW_GIB,
+      gpu_enabled: false,
+      max_vram_bytes: 0,
+      max_storage_bytes: 20 * PREVIEW_GIB,
+      min_free_disk_bytes: 15 * PREVIEW_GIB,
+      max_job_scratch_bytes: 10 * PREVIEW_GIB,
+      allowed_politeness_modes: ["idle_only", "shared"],
+      max_sandbox: "container",
+      allow_bridge_network: false,
+      max_job_timeout_secs: 1800,
+    },
+    active_budget: {
+      sharing_enabled: false,
+      politeness_mode: "idle_only",
+      max_cpu_cores: 1,
+      max_cpu_percent: 50,
+      max_memory_bytes: 2 * PREVIEW_GIB,
+      gpu_enabled: false,
+      max_vram_bytes: 0,
+      max_storage_bytes: 20 * PREVIEW_GIB,
+      max_job_scratch_bytes: 10 * PREVIEW_GIB,
+      sandbox: "container",
+      allow_bridge_network: false,
+      max_job_timeout_secs: 1800,
+      free_cpu_cores: 0,
+      free_memory_bytes: 0,
+      free_vram_bytes: 0,
+      free_storage_bytes: 0,
+    },
+    capabilities: {
+      os: "browser",
+      arch: "preview",
+      runtimes: [],
+      cpu_cores: 1,
+      total_memory_bytes: 2 * PREVIEW_GIB,
+      gpu_devices: [],
+      total_vram_bytes: 0,
+      on_battery: false,
+      user_idle: false,
+      disk_pressure: false,
+      has_container_runtime: false,
+      warm_cas_digests: [],
+    },
+    cache: {
+      data_dir: "~/.local/share/orbyn-compute",
+      used_bytes: 0,
+      max_storage_bytes: 20 * PREVIEW_GIB,
+      host_free_bytes: 0,
+      min_free_disk_bytes: 15 * PREVIEW_GIB,
+      blob_count: 0,
+      disk_pressure: false,
+    },
+    auth: {
+      logged_in: false,
+    },
+    active_leases: [],
+  };
+}
+
+export function standardMcpConfig(): McpConfigSnippet {
+  const command = "orbyn-compute";
+  const args = ["mcp"];
+  return {
+    command,
+    args,
+    json: JSON.stringify(
+      {
+        mcpServers: {
+          "orbyn-compute": {
+            command,
+            args,
+          },
+        },
+      },
+      null,
+      2,
+    ),
+  };
+}
+
 export const bridge: ComputeBridge = {
-  showWindow: (background) => invoke<void>("show_window", { background }),
+  showWindow: async (background) => {
+    if (!isTauriRuntime()) return;
+    await invoke<void>("show_window", { background });
+  },
   openLink: (url) => invoke<void>("open_link", { url }),
-  getDaemonStatus: () => invoke<DaemonStatusView>("get_daemon_status"),
+  getDaemonStatus: async () =>
+    isTauriRuntime() ? invoke<DaemonStatusView>("get_daemon_status") : previewDaemonStatus(),
   setSharing: (enabled) => invoke<NodePolicyFile>("set_sharing", { enabled }),
   updateBudget: (budget) => invoke<NodePolicyFile>("update_budget", { budget }),
   controlLocalNode: (action) => invoke<NodePolicyFile>("control_local_node", { action }),
@@ -56,7 +152,8 @@ export const bridge: ComputeBridge = {
   getJobStatus: (jobId) => invoke<JobStatusResponse>("get_job_status", { jobId }),
   getJobLogs: (jobId, after) => invoke<DecryptedLogsPage>("get_job_logs", { jobId, after }),
   cancelJob: (jobId) => invoke<void>("cancel_job", { jobId }),
-  getMcpConfig: () => invoke<McpConfigSnippet>("get_mcp_config"),
+  getMcpConfig: async () =>
+    isTauriRuntime() ? invoke<McpConfigSnippet>("get_mcp_config") : standardMcpConfig(),
   onPolicyUpdated: async (cb) => {
     if (!isTauriRuntime()) {
       return () => undefined;

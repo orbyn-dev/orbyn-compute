@@ -1077,7 +1077,10 @@ export function JobsView({
                   placeholder='sh -c "echo hello && uname -a"'
                   value={runCommand}
                   disabled={runBusy}
-                  onChange={(e) => setRunCommand(e.target.value)}
+                  onChange={(e) => {
+                    setRunPresetId(null);
+                    setRunCommand(e.target.value);
+                  }}
                 />
                 <label className="modal-check">
                   <input
@@ -1102,7 +1105,10 @@ export function JobsView({
                   placeholder="alpine:3.20"
                   value={runImage}
                   disabled={runBusy}
-                  onChange={(e) => setRunImage(e.target.value)}
+                  onChange={(e) => {
+                    setRunPresetId(null);
+                    setRunImage(e.target.value);
+                  }}
                 />
                 <div className="preset-pills" aria-label="Container image presets">
                   {IMAGE_PRESETS.map((preset) => (
@@ -1111,7 +1117,10 @@ export function JobsView({
                       type="button"
                       className={`preset-pill mono${runImage.trim() === preset ? " on" : ""}`}
                       disabled={runBusy}
-                      onClick={() => setRunImage(preset)}
+                      onClick={() => {
+                        setRunPresetId(null);
+                        setRunImage(preset);
+                      }}
                     >
                       {preset}
                     </button>

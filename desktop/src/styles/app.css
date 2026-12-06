@@ -1163,7 +1163,7 @@ select.field.priority-select {
 }
 
 .modal-check-box {
-  height: var(--sp-30);
+  height: var(--sp-32);
   padding: 0 var(--sp-10);
   border: var(--bw) solid var(--line);
   border-radius: var(--r-8);

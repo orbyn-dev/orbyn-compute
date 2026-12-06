@@ -698,8 +698,13 @@ export function previewBridge(): ComputeBridge {
       if (cmd.length === 0) {
         throw new Error("Command cannot be empty");
       }
-      if (request.min_vram_gib !== undefined && (request.min_vram_gib < 0 || request.min_vram_gib > 1024)) {
-        throw new Error("min_vram_gib cannot exceed 1024 GiB");
+      if (
+        request.min_vram_gib !== undefined &&
+        (!Number.isInteger(request.min_vram_gib) ||
+          request.min_vram_gib < 0 ||
+          request.min_vram_gib > 1024)
+      ) {
+        throw new Error("min_vram_gib must be an integer between 0 and 1024 GiB");
       }
       const nextNum = String(demoJobSeq++).padStart(2, "0");
       const created: JobStatusResponse = {

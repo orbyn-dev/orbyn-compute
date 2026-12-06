@@ -1993,13 +1993,20 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     expect(vramInput).toBeDisabled();
 
     // Selecting PyTorch GPU enables Require GPU + 8 GiB VRAM + CUDA image.
-    await userEvent.click(within(presetGroup).getByRole("button", { name: "PyTorch GPU" }));
+    const pytorchPill = within(presetGroup).getByRole("button", { name: "PyTorch GPU" });
+    await userEvent.click(pytorchPill);
+    expect(pytorchPill).toHaveClass("on");
     expect(within(modal).getByLabelText("Container image")).toHaveValue(
       "pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime",
     );
     expect(gpuCheck).toBeChecked();
     expect(vramInput).toBeEnabled();
     expect(vramInput).toHaveValue(8);
+
+    // Manually editing command clears the highlighted preset pill without wiping GPU/image fields.
+    const cmdField = within(modal).getByLabelText("Job command");
+    await userEvent.type(cmdField, " ");
+    expect(pytorchPill).not.toHaveClass("on");
 
     // Submitting excessive VRAM (> 1024 GiB) shows inline error without closing.
     await userEvent.clear(vramInput);

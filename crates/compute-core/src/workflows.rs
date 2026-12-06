@@ -48,7 +48,7 @@ pub struct TestTarget {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CargoDiscovery {
     pub workspace_crates: Vec<TestTarget>,
-    pub has_root_package: bool,
+    pub root_package_name: Option<String>,
     pub root_weight_bytes: u64,
     pub integration_tests: Vec<TestTarget>,
 }
@@ -94,8 +94,42 @@ pub enum WorkflowPlanError {
     UnsupportedWorkspace,
     #[error("selected framework `{0}` found no runnable manifest or test files in workspace")]
     NoTargetsForFramework(&'static str),
-    #[error("container image cannot be empty or start with '-'")]
+    #[error(
+        "container image must be 1..=256 non-whitespace printable characters and cannot start with '-'"
+    )]
     InvalidImage,
+    #[error("unsafe test target `{0}` rejected")]
+    UnsafeTarget(String),
+}
+
+fn validate_container_image_name(image: &str) -> Result<(), WorkflowPlanError> {
+    if image.is_empty()
+        || image.len() > 256
+        || image.starts_with('-')
+        || image.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(WorkflowPlanError::InvalidImage);
+    }
+    Ok(())
+}
+
+fn validate_cargo_ident(raw: &str) -> Result<(), WorkflowPlanError> {
+    if raw.is_empty()
+        || raw.starts_with('-')
+        || raw
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\0')
+    {
+        return Err(WorkflowPlanError::UnsafeTarget(raw.to_owned()));
+    }
+    Ok(())
+}
+
+fn validate_test_file_path(raw: &str) -> Result<(), WorkflowPlanError> {
+    if raw.is_empty() || raw.starts_with('-') || raw.chars().any(|c| c.is_control() || c == '\0') {
+        return Err(WorkflowPlanError::UnsafeTarget(raw.to_owned()));
+    }
+    Ok(())
 }
 
 /// Inspects a parsed `package.json` string and returns true if `vitest` is declared in
@@ -252,12 +286,10 @@ pub fn plan_sharded_test_run(
         None => detect_test_framework(input)?,
     };
 
-    let image = match image_override.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(custom) => {
-            if custom.starts_with('-') {
-                return Err(WorkflowPlanError::InvalidImage);
-            }
-            custom.to_owned()
+    let image = match image_override.map(str::trim) {
+        Some(raw) => {
+            validate_container_image_name(raw)?;
+            raw.to_owned()
         }
         None => framework.default_image().to_owned(),
     };
@@ -269,7 +301,7 @@ pub fn plan_sharded_test_run(
             if !input.has_cargo_toml {
                 return Err(WorkflowPlanError::NoTargetsForFramework("cargo"));
             }
-            plan_cargo_shards(&input.cargo, max_shards, &image, use_action_cache)
+            plan_cargo_shards(&input.cargo, max_shards, &image, use_action_cache)?
         }
         TestFramework::Pytest => {
             if !input.has_pytest_config && input.pytest_files.is_empty() {
@@ -281,12 +313,12 @@ pub fn plan_sharded_test_run(
                 &image,
                 use_action_cache,
                 |files| {
-                    let mut cmd = vec!["pytest".to_owned()];
+                    let mut cmd = vec!["pytest".to_owned(), "--".to_owned()];
                     cmd.extend(files.iter().cloned());
                     cmd
                 },
                 || vec!["pytest".to_owned()],
-            )
+            )?
         }
         TestFramework::Vitest => {
             if !input.has_vitest_package_json && input.vitest_files.is_empty() {
@@ -298,12 +330,17 @@ pub fn plan_sharded_test_run(
                 &image,
                 use_action_cache,
                 |files| {
-                    let mut cmd = vec!["npx".to_owned(), "vitest".to_owned(), "run".to_owned()];
+                    let mut cmd = vec![
+                        "npx".to_owned(),
+                        "vitest".to_owned(),
+                        "run".to_owned(),
+                        "--".to_owned(),
+                    ];
                     cmd.extend(files.iter().cloned());
                     cmd
                 },
                 || vec!["npx".to_owned(), "vitest".to_owned(), "run".to_owned()],
-            )
+            )?
         }
     };
 
@@ -320,22 +357,26 @@ fn plan_cargo_shards(
     max_shards: usize,
     image: &str,
     use_action_cache: bool,
-) -> Vec<PlannedTestShard> {
+) -> Result<Vec<PlannedTestShard>, WorkflowPlanError> {
     if !cargo.workspace_crates.is_empty() {
-        let mut units: Vec<CargoUnit> = cargo
-            .workspace_crates
-            .iter()
-            .map(|c| CargoUnit::WorkspaceCrate {
+        let mut units: Vec<CargoUnit> = Vec::with_capacity(cargo.workspace_crates.len() + 1);
+        for c in &cargo.workspace_crates {
+            validate_cargo_ident(&c.label)?;
+            units.push(CargoUnit::WorkspaceCrate {
                 name: c.label.clone(),
                 weight: c.weight_bytes,
-            })
-            .collect();
-        if cargo.has_root_package && !cargo.workspace_crates.iter().any(|c| c.label == ".") {
-            units.push(CargoUnit::LibAndBins {
-                weight: cargo.root_weight_bytes.max(1024),
             });
         }
-        return pack_cargo_units(units, max_shards, image, use_action_cache);
+        if let Some(root_name) = &cargo.root_package_name {
+            validate_cargo_ident(root_name)?;
+            if !cargo.workspace_crates.iter().any(|c| &c.label == root_name) {
+                units.push(CargoUnit::WorkspaceCrate {
+                    name: root_name.clone(),
+                    weight: cargo.root_weight_bytes.max(1024),
+                });
+            }
+        }
+        return Ok(pack_cargo_units(units, max_shards, image, use_action_cache));
     }
 
     if max_shards > 1 && !cargo.integration_tests.is_empty() {
@@ -344,15 +385,16 @@ fn plan_cargo_shards(
             weight: cargo.root_weight_bytes.max(1024),
         });
         for t in &cargo.integration_tests {
+            validate_cargo_ident(&t.label)?;
             units.push(CargoUnit::IntegrationTest {
                 stem: t.label.clone(),
                 weight: t.weight_bytes.max(512),
             });
         }
-        return pack_cargo_units(units, max_shards, image, use_action_cache);
+        return Ok(pack_cargo_units(units, max_shards, image, use_action_cache));
     }
 
-    vec![PlannedTestShard {
+    Ok(vec![PlannedTestShard {
         shard_id: "shard-0".to_owned(),
         shard_index: 0,
         targets: vec!["all".to_owned()],
@@ -360,7 +402,7 @@ fn plan_cargo_shards(
         image: image.to_owned(),
         estimated_ms: estimate_ms(cargo.root_weight_bytes.max(4096)),
         use_action_cache,
-    }]
+    }])
 }
 
 fn pack_cargo_units(
@@ -433,13 +475,16 @@ fn plan_file_shards<F, D>(
     use_action_cache: bool,
     build_cmd: F,
     fallback_cmd: D,
-) -> Vec<PlannedTestShard>
+) -> Result<Vec<PlannedTestShard>, WorkflowPlanError>
 where
     F: Fn(&[String]) -> Vec<String>,
     D: Fn() -> Vec<String>,
 {
+    for f in files {
+        validate_test_file_path(&f.label)?;
+    }
     if files.is_empty() {
-        return vec![PlannedTestShard {
+        return Ok(vec![PlannedTestShard {
             shard_id: "shard-0".to_owned(),
             shard_index: 0,
             targets: vec!["all".to_owned()],
@@ -447,7 +492,7 @@ where
             image: image.to_owned(),
             estimated_ms: estimate_ms(4096),
             use_action_cache,
-        }];
+        }]);
     }
 
     let mut sorted = files.to_vec();
@@ -465,7 +510,8 @@ where
         bins[best_idx].1.push(item.label);
     }
 
-    bins.into_iter()
+    Ok(bins
+        .into_iter()
         .enumerate()
         .filter(|(_, (_, items))| !items.is_empty())
         .map(|(idx, (weight, mut items))| {
@@ -481,7 +527,7 @@ where
                 use_action_cache,
             }
         })
-        .collect()
+        .collect())
 }
 
 fn min_bin_index<T>(bins: &[(u64, Vec<T>)]) -> usize {
@@ -692,8 +738,8 @@ mod tests {
                     target("crate-c", 30_000),
                     target("crate-d", 20_000),
                 ],
-                has_root_package: false,
-                root_weight_bytes: 0,
+                root_package_name: Some("root-app".to_owned()),
+                root_weight_bytes: 5_000,
                 integration_tests: vec![],
             },
             ..TestDiscoveryInput::default()
@@ -703,7 +749,7 @@ mod tests {
         assert_eq!(plan.image, "rust:1.86-slim");
         assert!(plan.idempotent);
         assert_eq!(plan.shards.len(), 2);
-        // crate-a (100k) -> bin 0; crate-b + crate-c + crate-d (90k) -> bin 1.
+        // Root package is planned as `-p root-app` rather than mixing `--lib` with `-p`.
         assert_eq!(
             plan.shards[0].command,
             vec!["cargo", "test", "-p", "crate-a"]
@@ -711,8 +757,14 @@ mod tests {
         assert_eq!(
             plan.shards[1].command,
             vec![
-                "cargo", "test", "-p", "crate-b", "-p", "crate-c", "-p", "crate-d",
+                "cargo", "test", "-p", "crate-b", "-p", "crate-c", "-p", "crate-d", "-p",
+                "root-app",
             ]
+        );
+        assert!(
+            plan.shards
+                .iter()
+                .all(|s| !s.command.contains(&"--lib".to_owned()))
         );
         assert!(plan.shards.iter().all(|s| s.use_action_cache));
 
@@ -729,10 +781,13 @@ mod tests {
             plan_sharded_test_run(Some(TestFramework::Pytest), &pytest_in, 2, None, false)
                 .expect("pytest plan");
         assert_eq!(py_plan.shards.len(), 2);
-        assert_eq!(py_plan.shards[0].command, vec!["pytest", "tests/test_a.py"]);
+        assert_eq!(
+            py_plan.shards[0].command,
+            vec!["pytest", "--", "tests/test_a.py"]
+        );
         assert_eq!(
             py_plan.shards[1].command,
-            vec!["pytest", "tests/test_b.py", "tests/test_c.py"]
+            vec!["pytest", "--", "tests/test_b.py", "tests/test_c.py"]
         );
         assert!(py_plan.shards.iter().all(|s| !s.use_action_cache));
 
@@ -751,7 +806,50 @@ mod tests {
         assert_eq!(vi_plan.shards.len(), 2);
         assert_eq!(
             vi_plan.shards[0].command,
-            vec!["npx", "vitest", "run", "src/a.test.ts"]
+            vec!["npx", "vitest", "run", "--", "src/a.test.ts"]
+        );
+    }
+
+    #[test]
+    fn rejects_flag_injection_in_targets_and_invalid_images() {
+        let bad_pytest = TestDiscoveryInput {
+            has_pytest_config: true,
+            pytest_files: vec![target("--k=evil", 1000)],
+            ..TestDiscoveryInput::default()
+        };
+        assert_eq!(
+            plan_sharded_test_run(Some(TestFramework::Pytest), &bad_pytest, 2, None, true),
+            Err(WorkflowPlanError::UnsafeTarget("--k=evil".into()))
+        );
+
+        let bad_cargo = TestDiscoveryInput {
+            has_cargo_toml: true,
+            cargo: CargoDiscovery {
+                workspace_crates: vec![target("-p", 1000)],
+                ..CargoDiscovery::default()
+            },
+            ..TestDiscoveryInput::default()
+        };
+        assert_eq!(
+            plan_sharded_test_run(Some(TestFramework::Cargo), &bad_cargo, 2, None, true),
+            Err(WorkflowPlanError::UnsafeTarget("-p".into()))
+        );
+
+        let ok_in = TestDiscoveryInput {
+            has_pytest_config: true,
+            ..TestDiscoveryInput::default()
+        };
+        for bad_img in ["", "-privileged", "bad image", "bad\nimg"] {
+            assert_eq!(
+                plan_sharded_test_run(None, &ok_in, 1, Some(bad_img), true),
+                Err(WorkflowPlanError::InvalidImage),
+                "{bad_img:?}"
+            );
+        }
+        let long_img = "a".repeat(257);
+        assert_eq!(
+            plan_sharded_test_run(None, &ok_in, 1, Some(&long_img), true),
+            Err(WorkflowPlanError::InvalidImage)
         );
     }
 

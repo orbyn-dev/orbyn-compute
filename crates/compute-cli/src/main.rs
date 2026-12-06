@@ -42,7 +42,9 @@ use compute_node::platform::{
     check_docker_available, default_config_dir, default_data_dir, default_ipc_endpoint,
 };
 use compute_node::policy::{PolicyManager, validate_node_name};
-use compute_node::runner::{ContainerRunner, PolicyRunner, ProcessRunner, SandboxRunner};
+use compute_node::runner::{
+    ContainerRunner, PolicyRunner, ProcessRunner, SandboxRunner, validate_container_image,
+};
 use compute_node::service::{install_service, service_status, uninstall_service};
 use compute_node::shell::{RemoteShellEvent, open_remote_shell};
 use compute_node::worker::{
@@ -855,8 +857,13 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             };
             let effective_image = args
                 .image
-                .clone()
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_owned)
                 .or_else(|| preset.map(|p| p.image.to_owned()));
+            if let Some(ref img) = effective_image {
+                validate_container_image(img)?;
+            }
             let placement = args.placement();
             let mut constraints = constraints_from_placement(&placement);
             if let Some(p) = preset {
@@ -939,13 +946,22 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             .await?;
         }
         Commands::Test(args) => {
-            let plan = scan_and_plan_test_run(
-                &args.dir,
-                args.framework.into_override(),
-                usize::from(args.shards),
-                args.image.as_deref(),
-                args.no_cache,
-            )?;
+            let scan_dir = args.dir.clone();
+            let framework_override = args.framework.into_override();
+            let shards_cap = usize::from(args.shards);
+            let image_override = args.image.clone();
+            let no_cache = args.no_cache;
+            let plan = tokio::task::spawn_blocking(move || {
+                scan_and_plan_test_run(
+                    &scan_dir,
+                    framework_override,
+                    shards_cap,
+                    image_override.as_deref(),
+                    no_cache,
+                )
+            })
+            .await
+            .map_err(|e| format!("test planner task failed: {e}"))??;
             if args.dry_run {
                 let human_rows = plan
                     .shards
@@ -1031,17 +1047,25 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
         }
         Commands::Watch(args) => {
-            let mut last_fp = compute_workspace_fingerprint(&args.dir)?;
+            let image = match args.image.as_deref() {
+                Some(raw) => {
+                    let trimmed = raw.trim().to_owned();
+                    validate_container_image(&trimmed)?;
+                    trimmed
+                }
+                None => "alpine:3.20".to_owned(),
+            };
+            let watch_dir = args.dir.clone();
+            let mut last_fp =
+                tokio::task::spawn_blocking(move || compute_workspace_fingerprint(&watch_dir))
+                    .await
+                    .map_err(|e| format!("workspace fingerprint task failed: {e}"))??;
             let debounce = std::time::Duration::from_millis(args.debounce_ms);
             let min_vram_bytes = args
                 .vram_gib
                 .map(|g| u64::from(g) * (1024 * 1024 * 1024))
                 .unwrap_or(0);
             let gpu_required = args.gpu || min_vram_bytes > 0;
-            let image = args
-                .image
-                .clone()
-                .unwrap_or_else(|| "alpine:3.20".to_owned());
 
             loop {
                 let shard = ShardSpec {
@@ -1063,7 +1087,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                         env: Vec::new(),
                     },
                 )]);
-                let (resp, job_key, hub) = submit_encrypted_job_with_local_config(
+                let submit_fut = submit_encrypted_job_with_local_config(
                     &keystore_path,
                     &policy_path,
                     &data_dir,
@@ -1079,16 +1103,29 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                         edges: Vec::new(),
                         shard_commands: cmds,
                     },
-                )
-                .await?;
+                );
+                let (resp, job_key, hub) = tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        eprintln!("[watch] stopped");
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    res = submit_fut => res?,
+                };
                 eprintln!(
                     "[watch] running job {} (fingerprint {})",
                     resp.job_id,
                     &last_fp[..12]
                 );
-                let status = stream_job_logs(json_mode, true, &hub, &resp.job_id, &job_key)
-                    .await?
-                    .ok_or("watch job ended without status")?;
+                let status = tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        let _ = hub.cancel_job(&resp.job_id).await;
+                        eprintln!("[watch] cancelled job {} and stopped", resp.job_id);
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    res = stream_job_logs(json_mode, true, &hub, &resp.job_id, &job_key) => {
+                        res?.ok_or("watch job ended without status")?
+                    }
+                };
                 if args.once {
                     if json_mode && let Ok(summary) = serde_json::to_string_pretty(&status) {
                         println!("{summary}");
@@ -1114,7 +1151,12 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                         }
                         _ = tokio::time::sleep(debounce) => {}
                     }
-                    let next_fp = compute_workspace_fingerprint(&args.dir)?;
+                    let poll_dir = args.dir.clone();
+                    let next_fp = tokio::task::spawn_blocking(move || {
+                        compute_workspace_fingerprint(&poll_dir)
+                    })
+                    .await
+                    .map_err(|e| format!("workspace fingerprint task failed: {e}"))??;
                     if next_fp != last_fp {
                         // Coalesce burst edits across one quiet debounce window before submitting.
                         let mut settled_fp = next_fp;
@@ -1126,7 +1168,12 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                                 }
                                 _ = tokio::time::sleep(debounce) => {}
                             }
-                            let probe = compute_workspace_fingerprint(&args.dir)?;
+                            let probe_dir = args.dir.clone();
+                            let probe = tokio::task::spawn_blocking(move || {
+                                compute_workspace_fingerprint(&probe_dir)
+                            })
+                            .await
+                            .map_err(|e| format!("workspace fingerprint task failed: {e}"))??;
                             if probe == settled_fp {
                                 break;
                             }

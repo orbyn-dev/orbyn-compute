@@ -1,13 +1,27 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { App } from "../App";
-import { AccountView } from "../views/AccountView";
+import { bridge, isTauriRuntime } from "../lib/bridge";
 import { FleetView } from "../views/FleetView";
 import { JobsView } from "../views/JobsView";
+import { SettingsView } from "../views/SettingsView";
 import { GIB, makeDaemonStatus, makeMockBridge } from "./fixtures";
 
-describe("FleetView, JobsView, AccountView, and offline handling", () => {
+describe("FleetView, JobsView, SettingsView, and offline handling", () => {
+  it("renders bottom-pinned Settings nav without Account & MCP", async () => {
+    const bridgeApi = makeMockBridge();
+    render(<App bridgeApi={bridgeApi} />);
+
+    expect(await screen.findByRole("button", { name: /^Fleet$/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /This Machine/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Jobs & Logs/i })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Account & MCP/i })).not.toBeInTheDocument();
+
+    const settingsBtn = screen.getByRole("button", { name: /^Settings$/i });
+    expect(settingsBtn).toHaveClass("nav", "bottom");
+  });
+
   it("renders App offline daemon banner when local daemon is stopped", async () => {
     const offline = makeDaemonStatus({
       running: false,
@@ -230,7 +244,7 @@ describe("FleetView, JobsView, AccountView, and offline handling", () => {
     expect(screen.queryByRole("button", { name: "Load More" })).not.toBeInTheDocument();
   });
 
-  it("handles AccountView signed-in, signed-out, logout, and MCP config copy", async () => {
+  it("handles SettingsView Account, Appearance, MCP, and About tabs", async () => {
     const writeText = vi.fn(async () => undefined);
     Object.defineProperty(navigator, "clipboard", {
       configurable: true,
@@ -240,44 +254,90 @@ describe("FleetView, JobsView, AccountView, and offline handling", () => {
     const signedOut = makeDaemonStatus({ auth: { logged_in: false } });
     const bridgeOut = makeMockBridge(signedOut);
     const onRefresh = vi.fn(async () => undefined);
+    const onThemeChange = vi.fn();
+    const onDarkThemeChange = vi.fn();
 
     const { rerender } = render(
-      <AccountView
+      <SettingsView
         daemon={signedOut}
         themeChoice="system"
         darkTheme="dark"
-        onThemeChange={vi.fn()}
-        onDarkThemeChange={vi.fn()}
+        onThemeChange={onThemeChange}
+        onDarkThemeChange={onDarkThemeChange}
         onRefreshDaemon={onRefresh}
         bridgeApi={bridgeOut}
       />,
     );
 
+    expect(screen.getByRole("heading", { name: "Settings" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Account" })).toHaveAttribute("aria-selected", "true");
     expect(screen.getByText(/Not signed in/i)).toBeInTheDocument();
-    expect(await screen.findByLabelText("MCP configuration JSON")).toHaveTextContent(
-      '"orbyn-compute"',
-    );
-
-    await userEvent.click(screen.getByRole("button", { name: "Copy JSON" }));
-    expect(writeText).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/orbyn-compute login/i)).toBeInTheDocument();
 
     const online = makeDaemonStatus();
     const bridgeOnline = makeMockBridge(online);
     rerender(
-      <AccountView
+      <SettingsView
         daemon={online}
         themeChoice="dark"
         darkTheme="dark"
-        onThemeChange={vi.fn()}
-        onDarkThemeChange={vi.fn()}
+        onThemeChange={onThemeChange}
+        onDarkThemeChange={onDarkThemeChange}
         onRefreshDaemon={onRefresh}
         bridgeApi={bridgeOnline}
       />,
     );
 
     expect(screen.getByText("mac-studio")).toBeInTheDocument();
+    expect(screen.getByText(/Authenticated via Orbyn Engine/i)).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: /Sign Out & Forget Keys/i }));
     expect(bridgeOnline.logout).toHaveBeenCalledWith(true);
     expect(onRefresh).toHaveBeenCalled();
+
+    await userEvent.click(screen.getByRole("tab", { name: "Appearance" }));
+    await userEvent.click(
+      within(screen.getByRole("group", { name: "Theme" })).getByRole("button", { name: "Dim" }),
+    );
+    expect(onThemeChange).toHaveBeenCalledWith("dim");
+    await userEvent.click(
+      within(screen.getByRole("group", { name: "System dark palette" })).getByRole("button", {
+        name: "Dim",
+      }),
+    );
+    expect(onDarkThemeChange).toHaveBeenCalledWith("dim");
+
+    await userEvent.click(screen.getByRole("tab", { name: "MCP" }));
+    expect(await screen.findByLabelText("MCP configuration JSON")).toHaveTextContent(
+      '"orbyn-compute"',
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Copy JSON" }));
+    expect(writeText).toHaveBeenCalledTimes(1);
+
+    await userEvent.click(screen.getByRole("tab", { name: "About" }));
+    expect(screen.getByText("Orbyn Compute")).toBeInTheDocument();
+    expect(screen.getByText("0.1.0")).toBeInTheDocument();
+    expect(screen.getByText("MIT OR Apache-2.0")).toBeInTheDocument();
+    expect(screen.getByText(/Local-Only DeviceRole & Privacy/i)).toBeInTheDocument();
+  });
+
+  it("provides clean offline DaemonStatusView and MCP config in browser preview", async () => {
+    expect(isTauriRuntime()).toBe(false);
+
+    const status = await bridge.getDaemonStatus();
+    expect(status.running).toBe(false);
+    expect(status.role).toBe("client");
+    expect(status.status).toBe("offline");
+    expect(status.auth.logged_in).toBe(false);
+
+    const mcp = await bridge.getMcpConfig();
+    expect(mcp.command).toBe("orbyn-compute");
+    expect(mcp.args).toEqual(["mcp"]);
+    expect(mcp.json).toContain('"orbyn-compute"');
+
+    render(<App />);
+    expect(
+      (await screen.findAllByText(/Daemon offline \(browser preview\)/i)).length,
+    ).toBeGreaterThanOrEqual(1);
+    expect(screen.queryByText(/IPC error/i)).not.toBeInTheDocument();
   });
 });

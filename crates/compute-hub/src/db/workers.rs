@@ -51,7 +51,7 @@ pub async fn register_scoped_worker(
     let cert_json = serde_json::to_value(cert)
         .map_err(|e| HubError::Internal(format!("failed to serialize scoped cert: {e}")))?;
 
-    sqlx::query(
+    let res = sqlx::query(
         "INSERT INTO scoped_workers (
              worker_device_id, account_id, issuer_device_id,
              worker_signing_key_b64, worker_agreement_key_b64, issuer_signing_key_b64,
@@ -78,6 +78,9 @@ pub async fn register_scoped_worker(
     .bind(expires_at)
     .execute(pool)
     .await?;
+    if res.rows_affected() == 0 {
+        return Err(HubError::Unauthorized);
+    }
 
     Ok(ScopedWorkerView {
         worker_device_id: cert.worker_device_id.clone(),
@@ -85,6 +88,7 @@ pub async fn register_scoped_worker(
         scopes: cert.scopes.clone(),
         expires_at: expires_at.to_rfc3339_opts(SecondsFormat::Millis, true),
         revoked: false,
+        cert: Some(cert.clone()),
     })
 }
 
@@ -169,9 +173,10 @@ pub async fn list_scoped_workers(
         out.push(ScopedWorkerView {
             worker_device_id: r.worker_device_id,
             issuer_device_id: r.issuer_device_id,
-            scopes: cert.scopes,
+            scopes: cert.scopes.clone(),
             expires_at: r.expires_at.to_rfc3339_opts(SecondsFormat::Millis, true),
             revoked: r.revoked_at.is_some(),
+            cert: Some(cert),
         });
     }
     Ok(out)

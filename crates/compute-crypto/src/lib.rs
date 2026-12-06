@@ -45,6 +45,8 @@ pub const CONTEXT_SCOPED_WORKER_CERT_V1: &[u8] = b"orbyn/compute-scoped-worker-c
 pub const CONTEXT_LAN_AUTH_V1: &[u8] = b"orbyn/compute-lan/v1";
 /// Domain-separation context for `Authorization: OrbynScoped` CAS HTTP requests.
 pub const CONTEXT_SCOPED_HTTP_V1: &[u8] = b"orbyn/compute-scoped-http/v1";
+/// Domain-separation context for ephemeral X25519 + XChaCha20-Poly1305 LAN CAS chunk responses.
+pub const CONTEXT_LAN_CAS_V1: &str = "orbyn/compute-lan-cas/v1";
 
 /// Computes a canonical 64-character lowercase BLAKE3 hex action cache key.
 ///
@@ -822,6 +824,88 @@ pub fn verify_scoped_http_auth(
         .map_err(|_| CryptoError::Signature)
 }
 
+/// Canonical AAD for encrypted LAN CAS chunk responses:
+/// `(sender_device_id, recipient_device_id, blake3_hex, req_nonce)`.
+pub fn lan_cas_aad(
+    sender_device_id: &str,
+    recipient_device_id: &str,
+    blake3_hex: &str,
+    req_nonce: &str,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        32 + sender_device_id.len()
+            + recipient_device_id.len()
+            + blake3_hex.len()
+            + req_nonce.len(),
+    );
+    push_len_prefixed(&mut out, sender_device_id.as_bytes());
+    push_len_prefixed(&mut out, recipient_device_id.as_bytes());
+    push_len_prefixed(&mut out, blake3_hex.as_bytes());
+    push_len_prefixed(&mut out, req_nonce.as_bytes());
+    out
+}
+
+/// Seals a LAN CAS chunk response to `recipient_agreement_key` using ephemeral X25519 +
+/// HKDF-SHA256 + XChaCha20-Poly1305 (`ephemeral_x25519_pub (32B) || nonce (24B) || ciphertext`).
+pub fn seal_lan_cas_chunk(
+    recipient_agreement_key: &[u8; 32],
+    sender_device_id: &str,
+    recipient_device_id: &str,
+    blake3_hex: &str,
+    req_nonce: &str,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let ephemeral_secret = StaticSecret::from(random::<32>()?);
+    let ephemeral = PublicKey::from(&ephemeral_secret).to_bytes();
+    let shared = ephemeral_secret.diffie_hellman(&PublicKey::from(*recipient_agreement_key));
+    if !shared.was_contributory() {
+        return Err(CryptoError::InvalidKey);
+    }
+    let aead_key = derive_wrapping_key(
+        shared.as_bytes(),
+        &ephemeral,
+        recipient_agreement_key,
+        CONTEXT_LAN_CAS_V1,
+    )?;
+    let aad = lan_cas_aad(sender_device_id, recipient_device_id, blake3_hex, req_nonce);
+    let sealed = aead_key.seal(CONTEXT_LAN_CAS_V1, &aad, plaintext)?;
+    let mut out = Vec::with_capacity(32 + NONCE_LEN + sealed.ciphertext.len());
+    out.extend_from_slice(&ephemeral);
+    out.extend_from_slice(&sealed.to_bytes());
+    Ok(out)
+}
+
+/// Opens a sealed LAN CAS chunk response created by [`seal_lan_cas_chunk`].
+pub fn open_lan_cas_chunk(
+    recipient_keys: &DeviceKeys,
+    sender_device_id: &str,
+    recipient_device_id: &str,
+    blake3_hex: &str,
+    req_nonce: &str,
+    wire_bytes: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    if wire_bytes.len() < 32 + NONCE_LEN {
+        return Err(CryptoError::Open);
+    }
+    let (ephemeral_slice, sealed_slice) = wire_bytes.split_at(32);
+    let ephemeral: [u8; 32] = ephemeral_slice.try_into().map_err(|_| CryptoError::Open)?;
+    let sealed = SealedPayload::from_bytes(sealed_slice)?;
+    let shared = recipient_keys
+        .agreement
+        .diffie_hellman(&PublicKey::from(ephemeral));
+    if !shared.was_contributory() {
+        return Err(CryptoError::InvalidKey);
+    }
+    let aead_key = derive_wrapping_key(
+        shared.as_bytes(),
+        &ephemeral,
+        &recipient_keys.public().agreement,
+        CONTEXT_LAN_CAS_V1,
+    )?;
+    let aad = lan_cas_aad(sender_device_id, recipient_device_id, blake3_hex, req_nonce);
+    aead_key.open(CONTEXT_LAN_CAS_V1, &aad, &sealed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1221,6 +1305,61 @@ mod tests {
         assert_eq!(
             verify_scoped_http_auth(&pubk.signing, &tampered),
             Err(CryptoError::Signature)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn lan_cas_chunk_seal_and_open_enforces_aad_and_key_binding() -> R {
+        let recipient = DeviceKeys::generate()?;
+        let other = DeviceKeys::generate()?;
+        let plaintext = b"super-secret-lan-cas-plaintext-chunk";
+        let hash = blake3::hash(plaintext).to_hex().to_string();
+
+        let sealed = seal_lan_cas_chunk(
+            &recipient.public().agreement,
+            "sender-1",
+            "recip-1",
+            &hash,
+            "nonce-1",
+            plaintext,
+        )?;
+        assert!(
+            !sealed.windows(plaintext.len()).any(|w| w == plaintext),
+            "wire bytes must not expose plaintext"
+        );
+
+        let opened =
+            open_lan_cas_chunk(&recipient, "sender-1", "recip-1", &hash, "nonce-1", &sealed)?;
+        assert_eq!(opened, plaintext);
+
+        // Wrong recipient key, sender, recipient_id, hash, or req_nonce must fail AEAD open.
+        assert_eq!(
+            open_lan_cas_chunk(&other, "sender-1", "recip-1", &hash, "nonce-1", &sealed),
+            Err(CryptoError::Open)
+        );
+        assert_eq!(
+            open_lan_cas_chunk(&recipient, "sender-2", "recip-1", &hash, "nonce-1", &sealed),
+            Err(CryptoError::Open)
+        );
+        assert_eq!(
+            open_lan_cas_chunk(&recipient, "sender-1", "recip-2", &hash, "nonce-1", &sealed),
+            Err(CryptoError::Open)
+        );
+        assert_eq!(
+            open_lan_cas_chunk(
+                &recipient,
+                "sender-1",
+                "recip-1",
+                &"0".repeat(64),
+                "nonce-1",
+                &sealed
+            ),
+            Err(CryptoError::Open)
+        );
+        assert_eq!(
+            open_lan_cas_chunk(&recipient, "sender-1", "recip-1", &hash, "nonce-2", &sealed),
+            Err(CryptoError::Open)
         );
         Ok(())
     }

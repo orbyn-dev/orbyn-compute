@@ -409,11 +409,13 @@ impl FilePeerCache {
     }
 }
 
-/// Pinned trusted peer signing key entry bundled inside [`ScopedWorkerCredentialsFile`].
+/// Pinned trusted peer signing + agreement key entry bundled inside [`ScopedWorkerCredentialsFile`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScopedTrustedPeer {
     pub device_id: String,
     pub signing_key_b64: String,
+    #[serde(default)]
+    pub agreement_key_b64: String,
 }
 
 /// Portable credentials bundle written by `orbyn-compute worker issue-cert --out <file>`.

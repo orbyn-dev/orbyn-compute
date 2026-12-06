@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -20,8 +20,9 @@ use compute_contracts::{
     ApiError, CasDigest, DeviceRole, JobSpec, MerkleManifest, SealedLogFrameView, SubmitJobRequest,
 };
 use compute_crypto::{
-    DeviceKeys, DevicePublic, JobKey, MAX_CHUNK_BYTES, ManifestInputFile, SealedPayload,
-    sign_lan_request, verify_file_chunks, verify_lan_request,
+    CasIntegrityError, DeviceKeys, DevicePublic, JobKey, MAX_CHUNK_BYTES, ManifestInputFile,
+    SealedPayload, open_lan_cas_chunk, seal_lan_cas_chunk, sign_lan_request, verify_file_chunks,
+    verify_lan_request,
 };
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
@@ -42,6 +43,7 @@ use crate::worker::{
 
 /// Maximum body size for `POST /lan/v1/jobs/run` (16 MiB).
 pub const MAX_LAN_JOB_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_LAN_CAS_RESPONSE_BYTES: usize = MAX_CHUNK_BYTES + 1024;
 const MAX_LAN_AUTH_SKEW_SECS: i64 = 30;
 const NONCE_CACHE_TTL_SECS: i64 = 60;
 const MAX_NONCE_CACHE_ENTRIES: usize = 10_000;
@@ -79,6 +81,7 @@ pub struct LanRunJobResponse {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthenticatedLanPeer {
     pub device_id: String,
+    pub req_nonce: String,
 }
 
 #[derive(Default)]
@@ -349,11 +352,15 @@ async fn lan_auth_middleware(
         }
     }
 
-    parts.extensions.insert(AuthenticatedLanPeer { device_id });
+    parts.extensions.insert(AuthenticatedLanPeer {
+        device_id,
+        req_nonce: nonce.clone(),
+    });
     let rebuilt = Request::from_parts(parts, Body::from(body_bytes));
     let resp = next.run(rebuilt).await;
 
-    // Sign response mutually using server's DeviceKeys when keys decode cleanly.
+    // Sign response mutually using server's DeviceKeys when keys decode cleanly,
+    // binding the incoming request nonce into the response transcript.
     let (mut resp_parts, resp_body) = resp.into_parts();
     let Ok(resp_bytes) = axum::body::to_bytes(resp_body, MAX_LAN_JOB_BODY_BYTES).await else {
         return lan_error(
@@ -365,7 +372,7 @@ async fn lan_auth_middleware(
     if let Ok(keys) = state.identity.decode_keys() {
         let resp_hash = blake3::hash(&resp_bytes).to_hex().to_string();
         let resp_ts = now_unix_secs();
-        let resp_nonce = Uuid::new_v4().simple().to_string();
+        let resp_nonce = format!("{nonce}:{}", Uuid::new_v4().simple());
         let resp_sig = sign_lan_request(&keys, "RESP", &path, resp_ts, &resp_nonce, &resp_hash);
         if let Ok(v) = HeaderValue::from_str(&state.identity.device_id) {
             resp_parts.headers.insert(HDR_DEVICE_ID, v);
@@ -389,6 +396,7 @@ fn is_valid_blake3_hex(hash: &str) -> bool {
 
 async fn get_lan_cas_chunk(
     State(state): State<LanServerState>,
+    Extension(peer): Extension<AuthenticatedLanPeer>,
     AxumPath(hash): AxumPath<String>,
 ) -> Response {
     if !is_valid_blake3_hex(&hash) {
@@ -398,26 +406,54 @@ async fn get_lan_cas_chunk(
             "CAS digest must be 64 lowercase hexadecimal characters",
         );
     }
-    match state.cache.get_raw(&hash) {
-        Ok(bytes) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/octet-stream")],
-            bytes,
-        )
-            .into_response(),
+    let Ok(peer_agreement_key) = state.peer_keys.resolve_agreement_key(&peer.device_id).await
+    else {
+        return lan_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "peer X25519 agreement key unavailable",
+        );
+    };
+    let bytes = match state.cache.get_raw(&hash) {
+        Ok(bytes) => bytes,
         Err(NodeError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
-            lan_error(
+            return lan_error(
                 StatusCode::NOT_FOUND,
                 "not_found",
                 "CAS chunk not found locally",
-            )
+            );
         }
-        Err(_) => lan_error(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "CAS chunk not available",
-        ),
-    }
+        Err(_) => {
+            return lan_error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "CAS chunk not available",
+            );
+        }
+    };
+    let sealed = match seal_lan_cas_chunk(
+        &peer_agreement_key,
+        &state.identity.device_id,
+        &peer.device_id,
+        &hash,
+        &peer.req_nonce,
+        &bytes,
+    ) {
+        Ok(b) => b,
+        Err(_) => {
+            return lan_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "failed to encrypt LAN CAS chunk",
+            );
+        }
+    };
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/octet-stream")],
+        sealed,
+    )
+        .into_response()
 }
 
 async fn run_lan_job(
@@ -443,6 +479,13 @@ async fn run_lan_job(
             StatusCode::FORBIDDEN,
             "submitter_mismatch",
             "submitter_device_id does not match authenticated LAN peer",
+        );
+    }
+    if job.account_id != state.identity.account_id {
+        return lan_error(
+            StatusCode::FORBIDDEN,
+            "account_mismatch",
+            "job account_id does not match local node account",
         );
     }
     if job.shards.len() != 1 {
@@ -838,6 +881,54 @@ impl fmt::Debug for LanPeerClient {
     }
 }
 
+async fn read_bounded_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, NodeError> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(NodeError::Transport(format!(
+            "LAN response content-length {len} exceeds {max_bytes} byte cap"
+        )));
+    }
+    let cap = resp
+        .content_length()
+        .and_then(|n| usize::try_from(n).ok())
+        .map(|n| n.min(max_bytes))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| NodeError::Transport(e.to_string()))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(NodeError::Transport(format!(
+                "LAN response exceeded {max_bytes} byte cap"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+fn parse_lan_error(status: u16, body: &[u8]) -> NodeError {
+    if let Ok(api_err) = serde_json::from_slice::<ApiError>(body) {
+        NodeError::Server {
+            status,
+            code: api_err.code,
+            message: api_err.message,
+        }
+    } else {
+        NodeError::Server {
+            status,
+            code: "lan_error".into(),
+            message: String::from_utf8_lossy(body).into_owned(),
+        }
+    }
+}
+
 impl LanPeerClient {
     pub fn new(device_id: impl Into<String>, keys: DeviceKeys) -> Result<Self, NodeError> {
         let client = reqwest::Client::builder()
@@ -866,15 +957,44 @@ impl LanPeerClient {
         &self,
         headers: &reqwest::header::HeaderMap,
         path: &str,
+        sent_nonce: &str,
+        expected_peer_device_id: Option<&str>,
         body: &[u8],
     ) -> Result<(), NodeError> {
-        let Some(resolver) = &self.peer_keys else {
-            return Ok(());
-        };
         let peer_id = headers
             .get(HDR_DEVICE_ID)
             .and_then(|v| v.to_str().ok())
             .ok_or_else(|| NodeError::Auth("LAN response missing server device id".into()))?;
+        if let Some(expected) = expected_peer_device_id
+            && peer_id != expected
+        {
+            return Err(NodeError::Auth(format!(
+                "LAN response peer device_id mismatch: expected {expected}, got {peer_id}"
+            )));
+        }
+        let nonce = headers
+            .get(HDR_NONCE)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| NodeError::Auth("LAN response missing nonce".into()))?;
+        let Some((req_part, resp_part)) = nonce.split_once(':') else {
+            return Err(NodeError::Auth(
+                "LAN response nonce missing request nonce binding".into(),
+            ));
+        };
+        if req_part != sent_nonce || resp_part.is_empty() {
+            return Err(NodeError::Auth(
+                "LAN response nonce does not match sent request nonce".into(),
+            ));
+        }
+        let resolver = match &self.peer_keys {
+            Some(r) => r,
+            None if expected_peer_device_id.is_some() => {
+                return Err(NodeError::Auth(
+                    "LAN peer key resolver required to verify response".into(),
+                ));
+            }
+            None => return Ok(()),
+        };
         let ts: i64 = headers
             .get(HDR_TIMESTAMP)
             .and_then(|v| v.to_str().ok())
@@ -885,10 +1005,6 @@ impl LanPeerClient {
                 "LAN response timestamp outside 30s window".into(),
             ));
         }
-        let nonce = headers
-            .get(HDR_NONCE)
-            .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| NodeError::Auth("LAN response missing nonce".into()))?;
         let sig_b64 = headers
             .get(HDR_SIGNATURE)
             .and_then(|v| v.to_str().ok())
@@ -905,10 +1021,12 @@ impl LanPeerClient {
         Ok(())
     }
 
-    /// Fetches a raw CAS chunk directly from a trusted LAN peer.
-    pub async fn fetch_cas_chunk(
+    /// Fetches a peer-encrypted CAS chunk directly from a trusted LAN peer, verifies mutual
+    /// response auth pinned to `expected_peer_device_id`, decrypts it, and verifies `blake3_hex`.
+    pub async fn fetch_cas_chunk_verified(
         &self,
         lan_endpoint: &str,
+        expected_peer_device_id: &str,
         blake3_hex: &str,
     ) -> Result<Vec<u8>, NodeError> {
         if !is_valid_blake3_hex(blake3_hex) {
@@ -933,27 +1051,35 @@ impl LanPeerClient {
             .map_err(|e| NodeError::Transport(e.to_string()))?;
         let status = resp.status().as_u16();
         let resp_headers = resp.headers().clone();
-        let body = resp
-            .bytes()
-            .await
-            .map_err(|e| NodeError::Transport(e.to_string()))?;
+        let body = read_bounded_bytes(resp, MAX_LAN_CAS_RESPONSE_BYTES).await?;
         if !(200..300).contains(&status) {
-            if let Ok(api_err) = serde_json::from_slice::<ApiError>(&body) {
-                return Err(NodeError::Server {
-                    status,
-                    code: api_err.code,
-                    message: api_err.message,
-                });
-            }
-            return Err(NodeError::Server {
-                status,
-                code: "lan_error".into(),
-                message: String::from_utf8_lossy(&body).into_owned(),
-            });
+            return Err(parse_lan_error(status, &body));
         }
-        self.verify_response_auth(&resp_headers, &path, &body)
-            .await?;
-        Ok(body.to_vec())
+        self.verify_response_auth(
+            &resp_headers,
+            &path,
+            &nonce,
+            Some(expected_peer_device_id),
+            &body,
+        )
+        .await?;
+        let plaintext = open_lan_cas_chunk(
+            &self.keys,
+            expected_peer_device_id,
+            &self.device_id,
+            blake3_hex,
+            &nonce,
+            &body,
+        )?;
+        let actual = blake3::hash(&plaintext).to_hex().to_string();
+        if actual != blake3_hex {
+            return Err(CasIntegrityError::DigestMismatch {
+                expected: blake3_hex.to_owned(),
+                actual,
+            }
+            .into());
+        }
+        Ok(plaintext)
     }
 
     /// Submits and executes a single-shard E2E-encrypted job directly on a trusted LAN peer with zero Hub connectivity.
@@ -989,30 +1115,19 @@ impl LanPeerClient {
             .map_err(|e| NodeError::Transport(e.to_string()))?;
         let status = resp.status().as_u16();
         let resp_headers = resp.headers().clone();
-        let body = resp
-            .bytes()
-            .await
-            .map_err(|e| NodeError::Transport(e.to_string()))?;
-        if body.len() > MAX_LAN_JOB_BODY_BYTES {
-            return Err(NodeError::Transport(
-                "LAN response exceeded 16 MiB cap".into(),
-            ));
-        }
+        let body = read_bounded_bytes(resp, MAX_LAN_JOB_BODY_BYTES).await?;
         if !(200..300).contains(&status) {
-            if let Ok(api_err) = serde_json::from_slice::<ApiError>(&body) {
-                return Err(NodeError::Server {
-                    status,
-                    code: api_err.code,
-                    message: api_err.message,
-                });
-            }
-            return Err(NodeError::Server {
-                status,
-                code: "lan_error".into(),
-                message: String::from_utf8_lossy(&body).into_owned(),
-            });
+            return Err(parse_lan_error(status, &body));
         }
-        self.verify_response_auth(&resp_headers, path, &body)
+        let non_self_targets: Vec<&str> = req
+            .submit
+            .wrapped_keys
+            .iter()
+            .map(|w| w.device_id.as_str())
+            .filter(|id| *id != self.device_id)
+            .collect();
+        let expected_peer = (non_self_targets.len() == 1).then_some(non_self_targets[0]);
+        self.verify_response_auth(&resp_headers, path, &nonce, expected_peer, &body)
             .await?;
         Ok(serde_json::from_slice(&body)?)
     }
@@ -1169,100 +1284,6 @@ pub fn extract_verified_lan_outputs(
     Ok(written)
 }
 
-/// [`CasTransport`] wrapper that tries configured peer `lan_endpoint`s before falling back to Hub CAS.
-pub struct LanCasTransport {
-    inner: Arc<dyn CasTransport>,
-    lan_client: LanPeerClient,
-    lan_endpoints: Arc<RwLock<Vec<String>>>,
-}
-
-impl LanCasTransport {
-    pub fn new(
-        inner: Arc<dyn CasTransport>,
-        lan_client: LanPeerClient,
-        endpoints: Vec<String>,
-    ) -> Self {
-        Self {
-            inner,
-            lan_client,
-            lan_endpoints: Arc::new(RwLock::new(endpoints)),
-        }
-    }
-
-    pub fn set_endpoints(&self, endpoints: Vec<String>) {
-        if let Ok(mut guard) = self.lan_endpoints.write() {
-            *guard = endpoints;
-        }
-    }
-
-    fn snapshot_endpoints(&self) -> Vec<String> {
-        self.lan_endpoints
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default()
-    }
-}
-
-impl CasTransport for LanCasTransport {
-    fn missing_chunks<'a>(
-        &'a self,
-        digests: Vec<String>,
-    ) -> BoxFuture<'a, Result<Vec<String>, NodeError>> {
-        self.inner.missing_chunks(digests)
-    }
-
-    fn put_chunk<'a>(
-        &'a self,
-        blake3_hex: &'a str,
-        ciphertext: Vec<u8>,
-    ) -> BoxFuture<'a, Result<(), NodeError>> {
-        self.inner.put_chunk(blake3_hex, ciphertext)
-    }
-
-    fn get_chunk<'a>(&'a self, blake3_hex: &'a str) -> BoxFuture<'a, Result<Vec<u8>, NodeError>> {
-        Box::pin(async move {
-            for ep in self.snapshot_endpoints() {
-                if let Ok(bytes) = self.lan_client.fetch_cas_chunk(&ep, blake3_hex).await {
-                    return Ok(bytes);
-                }
-            }
-            self.inner.get_chunk(blake3_hex).await
-        })
-    }
-
-    fn missing_chunks_scoped<'a>(
-        &'a self,
-        scope: &'a str,
-        digests: Vec<String>,
-    ) -> BoxFuture<'a, Result<Vec<String>, NodeError>> {
-        self.inner.missing_chunks_scoped(scope, digests)
-    }
-
-    fn put_chunk_scoped<'a>(
-        &'a self,
-        scope: &'a str,
-        blake3_hex: &'a str,
-        ciphertext: Vec<u8>,
-    ) -> BoxFuture<'a, Result<(), NodeError>> {
-        self.inner.put_chunk_scoped(scope, blake3_hex, ciphertext)
-    }
-
-    fn get_chunk_scoped<'a>(
-        &'a self,
-        scope: &'a str,
-        blake3_hex: &'a str,
-    ) -> BoxFuture<'a, Result<Vec<u8>, NodeError>> {
-        Box::pin(async move {
-            for ep in self.snapshot_endpoints() {
-                if let Ok(bytes) = self.lan_client.fetch_cas_chunk(&ep, blake3_hex).await {
-                    return Ok(bytes);
-                }
-            }
-            self.inner.get_chunk_scoped(scope, blake3_hex).await
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1283,42 +1304,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lan_cas_transport_tries_lan_endpoint_before_hub_fallback() {
-        #[derive(Default)]
-        struct FallbackCas(Mutex<HashMap<String, Vec<u8>>>);
-        impl CasTransport for FallbackCas {
-            fn missing_chunks<'a>(
-                &'a self,
-                d: Vec<String>,
-            ) -> BoxFuture<'a, Result<Vec<String>, NodeError>> {
-                Box::pin(async move { Ok(d) })
-            }
-            fn put_chunk<'a>(
-                &'a self,
-                _: &'a str,
-                _: Vec<u8>,
-            ) -> BoxFuture<'a, Result<(), NodeError>> {
-                Box::pin(async { Ok(()) })
-            }
-            fn get_chunk<'a>(&'a self, h: &'a str) -> BoxFuture<'a, Result<Vec<u8>, NodeError>> {
-                Box::pin(async move {
-                    Ok(self
-                        .0
-                        .lock()
-                        .expect("lock")
-                        .get(h)
-                        .cloned()
-                        .unwrap_or_default())
-                })
-            }
-        }
-
+    async fn lan_cas_response_is_encrypted_on_wire_and_verified_by_client() {
         let dir = std::env::temp_dir().join(format!("orbyn-lan-cas-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("mkdir");
         let srv_keys = DeviceKeys::generate().expect("srv");
         let cli_keys = DeviceKeys::generate().expect("cli");
         let cache = CasStore::open(&dir).expect("cas");
-        let data = b"lan-direct-payload";
+        let data = b"super-secret-lan-direct-plaintext-payload-must-not-leak";
         let hash = blake3::hash(data).to_hex().to_string();
         cache
             .put_verified(&hash, data, 10 * 1024 * 1024)
@@ -1368,33 +1360,103 @@ mod tests {
             let _ = server.serve(rx).await;
         });
 
-        let fallback_hash = blake3::hash(b"hub-only").to_hex().to_string();
-        let hub_fallback = Arc::new(FallbackCas(Mutex::new(HashMap::from([(
-            fallback_hash.clone(),
-            b"from-hub".to_vec(),
-        )]))));
+        // Raw wire GET must return peer-encrypted ciphertext that does NOT contain plaintext.
+        let path = format!("/lan/v1/cas/{hash}");
+        let ts = now_unix_secs();
+        let nonce = Uuid::new_v4().simple().to_string();
+        let empty_hash = blake3::hash(&[]).to_hex().to_string();
+        let sig = sign_lan_request(&cli_keys, "GET", &path, ts, &nonce, &empty_hash);
+        let raw_resp = reqwest::Client::new()
+            .get(format!("{ep}{path}"))
+            .header(HDR_DEVICE_ID, "cli")
+            .header(HDR_TIMESTAMP, ts.to_string())
+            .header(HDR_NONCE, &nonce)
+            .header(HDR_SIGNATURE, B64.encode(sig))
+            .send()
+            .await
+            .expect("raw GET");
+        assert_eq!(raw_resp.status(), reqwest::StatusCode::OK);
+        let wire_bytes = raw_resp.bytes().await.expect("wire bytes");
+        assert!(
+            !wire_bytes.windows(data.len()).any(|w| w == data),
+            "LAN CAS wire response leaked plaintext!"
+        );
+
         let lan_client = LanPeerClient::new("cli", cli_keys)
             .expect("client")
             .with_peer_keys(resolver);
-        let transport = LanCasTransport::new(hub_fallback, lan_client, vec![ep]);
-
         assert_eq!(
-            transport
-                .get_chunk_scoped("job-1", &hash)
+            lan_client
+                .fetch_cas_chunk_verified(&ep, "srv", &hash)
                 .await
                 .expect("lan hit"),
             data
-        );
-        assert_eq!(
-            transport
-                .get_chunk_scoped("job-1", &fallback_hash)
-                .await
-                .expect("hub fallback"),
-            b"from-hub"
         );
 
         let _ = tx.send(true);
         let _ = task.await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn verify_response_auth_rejects_mismatched_nonce_or_peer_device_id() {
+        let srv_keys = DeviceKeys::generate().expect("srv");
+        let rogue_keys = DeviceKeys::generate().expect("rogue");
+        let cli_keys = DeviceKeys::generate().expect("cli");
+        let resolver = Arc::new(StaticPeerResolver::from_public_keys([
+            ("srv".into(), srv_keys.public()),
+            ("rogue".into(), rogue_keys.public()),
+            ("cli".into(), cli_keys.public()),
+        ]));
+        let client = LanPeerClient::new("cli", cli_keys)
+            .expect("client")
+            .with_peer_keys(resolver);
+
+        let path = "/lan/v1/jobs/run";
+        let body = b"{}";
+        let body_hash = blake3::hash(body).to_hex().to_string();
+        let ts = now_unix_secs();
+
+        // Signed with a different request nonce ("other-req:resp1") while client sent "sent-req"
+        let stale_nonce = "other-req:resp1";
+        let sig = sign_lan_request(&srv_keys, "RESP", path, ts, stale_nonce, &body_hash);
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(HDR_DEVICE_ID, "srv".parse().expect("hdr"));
+        headers.insert(HDR_TIMESTAMP, ts.to_string().parse().expect("hdr"));
+        headers.insert(HDR_NONCE, stale_nonce.parse().expect("hdr"));
+        headers.insert(HDR_SIGNATURE, B64.encode(sig).parse().expect("hdr"));
+
+        let err = client
+            .verify_response_auth(&headers, path, "sent-req", Some("srv"), body)
+            .await
+            .expect_err("wrong request nonce must fail");
+        assert!(matches!(err, NodeError::Auth(_)), "got {err:?}");
+
+        // Valid request nonce binding, but signed by "rogue" when "srv" is expected
+        let good_nonce = "sent-req:resp2";
+        let rogue_sig = sign_lan_request(&rogue_keys, "RESP", path, ts, good_nonce, &body_hash);
+        let mut rogue_headers = reqwest::header::HeaderMap::new();
+        rogue_headers.insert(HDR_DEVICE_ID, "rogue".parse().expect("hdr"));
+        rogue_headers.insert(HDR_TIMESTAMP, ts.to_string().parse().expect("hdr"));
+        rogue_headers.insert(HDR_NONCE, good_nonce.parse().expect("hdr"));
+        rogue_headers.insert(HDR_SIGNATURE, B64.encode(rogue_sig).parse().expect("hdr"));
+
+        let err = client
+            .verify_response_auth(&rogue_headers, path, "sent-req", Some("srv"), body)
+            .await
+            .expect_err("wrong peer device_id must fail");
+        assert!(matches!(err, NodeError::Auth(_)), "got {err:?}");
+
+        // Properly bound and pinned response passes
+        let srv_sig = sign_lan_request(&srv_keys, "RESP", path, ts, good_nonce, &body_hash);
+        let mut ok_headers = reqwest::header::HeaderMap::new();
+        ok_headers.insert(HDR_DEVICE_ID, "srv".parse().expect("hdr"));
+        ok_headers.insert(HDR_TIMESTAMP, ts.to_string().parse().expect("hdr"));
+        ok_headers.insert(HDR_NONCE, good_nonce.parse().expect("hdr"));
+        ok_headers.insert(HDR_SIGNATURE, B64.encode(srv_sig).parse().expect("hdr"));
+        client
+            .verify_response_auth(&ok_headers, path, "sent-req", Some("srv"), body)
+            .await
+            .expect("valid pinned bound response passes");
     }
 }

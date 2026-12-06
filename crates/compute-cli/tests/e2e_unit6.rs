@@ -1,5 +1,5 @@
 //! Unit 6 Postgres E2E integration tests covering:
-//! 1. `idle-only` OS preemption & requeue onto another ready peer without attempt penalty.
+//! 1. `idle-only` OS preemption mid-shard & requeue onto another ready peer (or penalty-free pre-execution requeue).
 //! 2. Optional LAN direct CAS chunk transfer & offline LAN fallback with zero Hub connectivity.
 //! 3. Scoped compute-only worker credential lifecycle, least-privilege isolation, and revocation.
 
@@ -24,7 +24,9 @@ use compute_crypto::{DeviceKeys, ManifestInputFile, sign_scoped_worker_cert};
 use compute_hub::{DeviceState, HubConfig, HubState, MockSessionVerifier, VerifiedSession};
 use compute_node::NodeError;
 use compute_node::cache::CasStore;
-use compute_node::client::{CasTransport, HubHttpClient, ScopedHubCasClient, StoredDeviceIdentity};
+use compute_node::client::{
+    CasTransport, EngineDeviceRecord, HubHttpClient, ScopedHubCasClient, StoredDeviceIdentity,
+};
 use compute_node::lan::{
     LanPeerClient, LanServer, LanServerState, decrypt_lan_logs, extract_verified_lan_outputs,
     prepare_lan_job_request,
@@ -37,7 +39,7 @@ use compute_node::runner::{
 };
 use compute_node::worker::{
     EncryptedShardCommand, StaticPeerResolver, WorkerConfig, WorkerRuntime, decrypt_all_job_logs,
-    download_and_verify_artifacts, prepare_and_upload_job,
+    download_and_verify_artifacts, prepare_and_upload_job, verified_scoped_recipients,
 };
 use sqlx::PgPool;
 use tokio::net::TcpListener;
@@ -626,14 +628,14 @@ async fn e2e_lan_direct_chunk_transfer_and_offline_fallback_without_hub() {
     .expect("lan client")
     .with_peer_keys(resolver.clone());
     let fetched = lan_client
-        .fetch_cas_chunk(&lan_ep, &direct_hash)
+        .fetch_cas_chunk_verified(&lan_ep, &worker_id, &direct_hash)
         .await
         .expect("fetch cas chunk over LAN");
     assert_eq!(fetched, direct_blob);
 
     let rogue_client = LanPeerClient::new(&rogue_id, rogue_keys).expect("rogue");
     let rogue_err = rogue_client
-        .fetch_cas_chunk(&lan_ep, &direct_hash)
+        .fetch_cas_chunk_verified(&lan_ep, &worker_id, &direct_hash)
         .await
         .expect_err("untrusted peer must get 401");
     assert!(matches!(rogue_err, NodeError::Server { status: 401, .. }));
@@ -998,10 +1000,43 @@ async fn e2e_scoped_worker_lifecycle_least_privilege_and_revocation() {
             env: Vec::new(),
         },
     )]);
-    let recipients = vec![
-        (scoped_id.clone(), scoped_keys.public()),
-        (trusted_id.clone(), trusted_keys.public()),
-    ];
+    let scoped_views = trusted_hub
+        .list_scoped_workers()
+        .await
+        .expect("list scoped workers");
+    assert!(
+        scoped_views
+            .iter()
+            .any(|v| v.worker_device_id == scoped_id && v.cert.is_some()),
+        "Hub list_scoped_workers must expose signed ScopedWorkerCert"
+    );
+    let engine_devices = vec![EngineDeviceRecord {
+        id: trusted_id.clone(),
+        name: "trusted-issuer".into(),
+        platform: "macos".into(),
+        app: Some("compute".into()),
+        state: "trusted".into(),
+        signing_key: B64.encode(trusted_keys.public().signing),
+        agreement_key: B64.encode(trusted_keys.public().agreement),
+        current: true,
+    }];
+    let check_now = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+    )
+    .unwrap_or(0);
+    let mut recipients = vec![(trusted_id.clone(), trusted_keys.public())];
+    recipients.extend(verified_scoped_recipients(
+        &engine_devices,
+        &scoped_views,
+        check_now,
+    ));
+    assert!(
+        recipients.iter().any(|(id, _)| id == &scoped_id),
+        "verified_scoped_recipients must discover and validate scoped worker cert"
+    );
     let (submit_req, job_key, _) =
         prepare_and_upload_job(&job, &trusted_keys, &recipients, &[], &cmds, &trusted_hub)
             .await

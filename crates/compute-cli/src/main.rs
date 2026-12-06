@@ -28,7 +28,7 @@ use compute_node::client::{
 use compute_node::ipc::{DaemonState, send_ipc_request, serve_ipc};
 use compute_node::lan::{
     LanPeerClient, LanServer, LanServerState, decrypt_lan_logs, extract_verified_lan_outputs,
-    prepare_lan_job_request,
+    prepare_lan_job_request, validate_lan_endpoint,
 };
 use compute_node::platform::{
     check_docker_available, default_config_dir, default_data_dir, default_ipc_endpoint,
@@ -40,6 +40,7 @@ use compute_node::worker::{
     EncryptedShardCommand, EnginePeerResolver, PeerKeyResolver, StaticPeerResolver, WorkerConfig,
     WorkerRuntime, decrypt_all_job_logs, download_and_verify_artifacts_with_keys,
     new_workspace_scratch_dir, prepare_and_upload_job, trusted_recipients_from_devices,
+    verified_scoped_recipients,
 };
 use serde::Serialize;
 use tokio::sync::{RwLock, watch};
@@ -340,13 +341,19 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     let mut peer_map = Vec::with_capacity(creds.trusted_peers.len());
                     for tp in &creds.trusted_peers {
                         if let Ok(raw) = B64.decode(tp.signing_key_b64.trim())
-                            && let Ok(key) = <[u8; 32]>::try_from(raw.as_slice())
+                            && let Ok(signing) = <[u8; 32]>::try_from(raw.as_slice())
                         {
-                            peer_map.push((tp.device_id.clone(), key));
+                            let agreement = B64
+                                .decode(tp.agreement_key_b64.trim())
+                                .ok()
+                                .and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok())
+                                .unwrap_or([0u8; 32]);
+                            peer_map
+                                .push((tp.device_id.clone(), DevicePublic { signing, agreement }));
                         }
                     }
                     let resolver: Arc<dyn PeerKeyResolver> =
-                        Arc::new(StaticPeerResolver::new(peer_map));
+                        Arc::new(StaticPeerResolver::from_public_keys(peer_map));
                     let cas: Arc<dyn CasTransport> = Arc::new(ScopedHubCasClient::new(
                         &creds.hub_url,
                         &creds.cert.account_id,
@@ -391,6 +398,11 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 let (lan_task, lan_endpoint) = if let (Some(lan_addr), Some(auth)) =
                     (start_args.lan_listen, start_auth.as_ref())
                 {
+                    let validated_advertise = start_args
+                        .lan_advertise
+                        .as_deref()
+                        .map(validate_lan_endpoint)
+                        .transpose()?;
                     let lan_state = LanServerState::new(
                         auth.identity.clone(),
                         mgr.clone(),
@@ -400,10 +412,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                         scratch_dir.clone(),
                     );
                     let server = LanServer::bind(lan_addr, lan_state).await?;
-                    let advertised = start_args
-                        .lan_advertise
-                        .clone()
-                        .unwrap_or_else(|| server.endpoint_url());
+                    let advertised = validated_advertise.unwrap_or_else(|| server.endpoint_url());
                     let lan_rx = shutdown_rx.clone();
                     let handle = tokio::spawn(async move {
                         if let Err(err) = server.serve(lan_rx).await {
@@ -1021,6 +1030,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 let mut trusted_peers = vec![ScopedTrustedPeer {
                     device_id: identity.device_id.clone(),
                     signing_key_b64: B64.encode(issuer_keys.public().signing),
+                    agreement_key_b64: B64.encode(issuer_keys.public().agreement),
                 }];
                 if let Ok(engine) = HttpEngineClient::new(&identity.engine_url)
                     && let Ok(devices) = engine.list_devices(&identity.session_token).await
@@ -1032,6 +1042,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                             trusted_peers.push(ScopedTrustedPeer {
                                 device_id: dev.id,
                                 signing_key_b64: dev.signing_key,
+                                agreement_key_b64: dev.agreement_key,
                             });
                         }
                     }
@@ -1231,7 +1242,25 @@ async fn submit_cli_job(
             .join("known-peers.json"),
     )
     .save_from_engine_devices(&devices);
-    let recipients = trusted_recipients_from_devices(&devices, &identity.device_id, keys.public());
+    let hub = HubHttpClient::new(&identity.hub_url, &identity.session_token)?;
+    let mut recipients =
+        trusted_recipients_from_devices(&devices, &identity.device_id, keys.public());
+    if let Ok(scoped_workers) = hub.list_scoped_workers().await {
+        let now_unix = i64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+        )
+        .unwrap_or(0);
+        for (worker_id, worker_pub) in
+            verified_scoped_recipients(&devices, &scoped_workers, now_unix)
+        {
+            if !recipients.iter().any(|(id, _)| id == &worker_id) {
+                recipients.push((worker_id, worker_pub));
+            }
+        }
+    }
 
     let mut synced: Vec<(String, bool, Vec<u8>)> = Vec::new();
     if let Some(sync_dir) = sync_root {
@@ -1262,7 +1291,6 @@ async fn submit_cli_job(
         ..JobSpec::default()
     };
 
-    let hub = HubHttpClient::new(&identity.hub_url, &identity.session_token)?;
     let (submit_req, job_key, _) =
         prepare_and_upload_job(&job, &keys, &recipients, &input_refs, &cmds, &hub).await?;
     let resp = hub.submit_job(&submit_req).await?;

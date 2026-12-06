@@ -441,11 +441,20 @@ mod tests {
             scopes: vec!["compute:worker".into()],
             expires_at: "2026-12-07T00:00:00Z".into(),
             revoked: false,
+            cert: Some(cert),
         };
         let view_json = serde_json::to_string(&view).expect("serialize view");
         assert_eq!(
             serde_json::from_str::<ScopedWorkerView>(&view_json).expect("roundtrip view"),
             view
+        );
+        let default_view_val =
+            serde_json::to_value(ScopedWorkerView::default()).expect("default view");
+        assert!(
+            !default_view_val
+                .as_object()
+                .expect("object")
+                .contains_key("cert")
         );
     }
 }

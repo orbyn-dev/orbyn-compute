@@ -139,15 +139,12 @@ fn make_worker_policy(data_dir: &Path, cpu_cores: u32) -> NodePolicyFile {
 
 #[derive(Default)]
 struct DynamicPeerResolver {
-    keys: std::sync::RwLock<HashMap<String, [u8; 32]>>,
+    keys: std::sync::RwLock<HashMap<String, compute_crypto::DevicePublic>>,
 }
 
 impl DynamicPeerResolver {
     fn insert_public(&self, device_id: String, pub_keys: compute_crypto::DevicePublic) {
-        self.keys
-            .write()
-            .expect("lock")
-            .insert(device_id, pub_keys.signing);
+        self.keys.write().expect("lock").insert(device_id, pub_keys);
     }
 }
 
@@ -161,8 +158,22 @@ impl PeerKeyResolver for DynamicPeerResolver {
                 .read()
                 .expect("lock")
                 .get(submitter_device_id)
-                .copied()
+                .map(|pk| pk.signing)
                 .ok_or_else(|| NodeError::Auth(format!("unknown peer {submitter_device_id}")))
+        })
+    }
+
+    fn resolve_agreement_key<'a>(
+        &'a self,
+        device_id: &'a str,
+    ) -> BoxFuture<'a, Result<[u8; 32], NodeError>> {
+        Box::pin(async move {
+            self.keys
+                .read()
+                .expect("lock")
+                .get(device_id)
+                .map(|pk| pk.agreement)
+                .ok_or_else(|| NodeError::Auth(format!("unknown peer {device_id}")))
         })
     }
 }

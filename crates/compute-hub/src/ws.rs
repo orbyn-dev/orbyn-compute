@@ -303,12 +303,12 @@ async fn handle_socket(socket: WebSocket, state: HubState, upgrade_bearer: Optio
                 return;
             }
         };
-        if cert.worker_signing_key_b64 != row.worker_signing_key_b64 {
+        if cert != &row.cert || cert.worker_signing_key_b64 != row.worker_signing_key_b64 {
             close_with_error(
                 &mut sink,
                 1008,
                 "unauthorized",
-                "Scoped worker signing key mismatch.",
+                "Scoped worker certificate mismatch.",
             )
             .await;
             return;

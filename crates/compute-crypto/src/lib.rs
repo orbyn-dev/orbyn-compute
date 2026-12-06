@@ -32,6 +32,8 @@ pub const CONTEXT_MANIFEST_V1: &str = "orbyn/compute/manifest/v1";
 pub const CONTEXT_LOG_V1: &str = "orbyn/compute/log/v1";
 /// Domain-separation context for X25519 + HKDF-SHA256 + Ed25519 job key wrapping.
 pub const CONTEXT_WRAP_V1: &str = "orbyn/compute/wrap/v1";
+/// Domain-separation context for node WebSocket connect proofs.
+pub const CONNECT_CONTEXT: &str = "orbyn/compute-connect/v1";
 
 /// Errors raised during key generation, sealing, opening, signing, or key wrapping.
 /// Error strings never contain secret key material or plaintext.
@@ -522,6 +524,50 @@ pub fn unwrap_job_key(
     Ok(JobKey(key))
 }
 
+fn connect_proof_transcript(
+    account_id: &str,
+    device_id: &str,
+    nonce: &[u8; 32],
+    signed_at_unix: i64,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + account_id.len() + device_id.len() + 32 + 8);
+    push_len_prefixed(&mut out, account_id.as_bytes());
+    push_len_prefixed(&mut out, device_id.as_bytes());
+    out.extend_from_slice(nonce);
+    out.extend_from_slice(&signed_at_unix.to_be_bytes());
+    out
+}
+
+/// Signs a node WebSocket authentication challenge under [`CONNECT_CONTEXT`].
+pub fn sign_connect_proof(
+    keys: &DeviceKeys,
+    account_id: &str,
+    device_id: &str,
+    nonce: &[u8; 32],
+    signed_at_unix: i64,
+) -> Result<[u8; 64], CryptoError> {
+    let transcript = connect_proof_transcript(account_id, device_id, nonce, signed_at_unix);
+    Ok(keys.sign(CONNECT_CONTEXT, &transcript))
+}
+
+/// Verifies a node WebSocket authentication proof created by [`sign_connect_proof`].
+pub fn verify_connect_proof(
+    signing_key: &[u8; 32],
+    account_id: &str,
+    device_id: &str,
+    nonce: &[u8; 32],
+    signed_at_unix: i64,
+    signature: &[u8; 64],
+) -> Result<(), CryptoError> {
+    let key = VerifyingKey::from_bytes(signing_key).map_err(|_| CryptoError::InvalidKey)?;
+    let transcript = connect_proof_transcript(account_id, device_id, nonce, signed_at_unix);
+    key.verify_strict(
+        &bind_context(CONNECT_CONTEXT, &transcript),
+        &Signature::from_bytes(signature),
+    )
+    .map_err(|_| CryptoError::Signature)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -712,6 +758,59 @@ mod tests {
             ),
             Err(CryptoError::Signature)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn connect_proof_verifies_and_rejects_mismatches() -> R {
+        let keys = DeviceKeys::generate()?;
+        let pub_key = keys.public();
+        let nonce = [0x42u8; 32];
+        let ts = 1_700_000_000_i64;
+
+        let sig = sign_connect_proof(&keys, "acct-1", "dev-1", &nonce, ts)?;
+        verify_connect_proof(&pub_key.signing, "acct-1", "dev-1", &nonce, ts, &sig)?;
+
+        // Wrong nonce
+        let mut wrong_nonce = nonce;
+        wrong_nonce[0] ^= 1;
+        assert_eq!(
+            verify_connect_proof(&pub_key.signing, "acct-1", "dev-1", &wrong_nonce, ts, &sig),
+            Err(CryptoError::Signature)
+        );
+
+        // Wrong device_id
+        assert_eq!(
+            verify_connect_proof(&pub_key.signing, "acct-1", "dev-2", &nonce, ts, &sig),
+            Err(CryptoError::Signature)
+        );
+
+        // Wrong account_id
+        assert_eq!(
+            verify_connect_proof(&pub_key.signing, "acct-2", "dev-1", &nonce, ts, &sig),
+            Err(CryptoError::Signature)
+        );
+
+        // Length-prefix prevents boundary shift between account_id and device_id
+        let shifted_sig = sign_connect_proof(&keys, "ab", "c", &nonce, ts)?;
+        assert_eq!(
+            verify_connect_proof(&pub_key.signing, "a", "bc", &nonce, ts, &shifted_sig),
+            Err(CryptoError::Signature)
+        );
+
+        // Tampered timestamp
+        assert_eq!(
+            verify_connect_proof(&pub_key.signing, "acct-1", "dev-1", &nonce, ts + 1, &sig),
+            Err(CryptoError::Signature)
+        );
+
+        // Wrong signing key
+        let other = DeviceKeys::generate()?.public();
+        assert_eq!(
+            verify_connect_proof(&other.signing, "acct-1", "dev-1", &nonce, ts, &sig),
+            Err(CryptoError::Signature)
+        );
+
         Ok(())
     }
 }

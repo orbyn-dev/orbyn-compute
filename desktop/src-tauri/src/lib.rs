@@ -6,21 +6,27 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use compute_contracts::{
-    AuthStatusView, CacheStatusView, DaemonStatusView, DeviceRole, JobPriority, JobStatusResponse,
-    LocalIpcRequest, LocalIpcResponse, NodeBudget, NodeControlAction, NodeListResponse,
-    NodePolicyFile, NodeStatus, QueueStatusResponse,
+    AuthStatusView, CacheStatusView, CreatePairingCodeRequest, CreatePairingCodeResponse,
+    DaemonStatusView, DeviceRole, JobPriority, JobStatusResponse, LocalIpcRequest,
+    LocalIpcResponse, NodeBudget, NodeControlAction, NodeListResponse, NodePolicyFile, NodeStatus,
+    QueueStatusResponse,
 };
 use compute_crypto::JobKey;
 use compute_node::cache::CasStore;
 use compute_node::client::{FileKeyStore, HubHttpClient, KeyStore, StoredDeviceIdentity};
 use compute_node::client_ops::{
-    DownloadArtifactsResult, JobArtifactEntry, SubmitEncryptedJobRequest,
-    download_job_artifacts as save_job_artifacts, is_valid_scope_id,
+    AuthSummary, DownloadArtifactsResult, JobArtifactEntry, LoginDeviceRequest,
+    SubmitEncryptedJobRequest, download_job_artifacts as save_job_artifacts, is_valid_scope_id,
     list_job_artifacts as fetch_job_artifacts, load_saved_job_key as load_job_key_from_data_dir,
-    resolve_artifact_output_dir, scan_saved_job_ids as scan_job_ids_in_data_dir,
-    submit_encrypted_job, validate_scope_id, validate_single_job_request,
+    login_device, logout_device, resolve_artifact_output_dir,
+    scan_saved_job_ids as scan_job_ids_in_data_dir, submit_encrypted_job, validate_scope_id,
+    validate_single_job_request,
 };
 use compute_node::ipc::send_ipc_request;
+use compute_node::mcp_setup::{
+    McpClientStatus, configure_mcp_client as setup_mcp_client,
+    list_mcp_clients as inspect_mcp_clients, remove_mcp_client as uninstall_mcp_client,
+};
 use compute_node::platform::{
     clamp_budget_to_host, default_config_dir, default_data_dir, default_ipc_endpoint,
     probe_capabilities,
@@ -581,24 +587,69 @@ async fn prune_cache(target_free_bytes: Option<u64>) -> Result<PruneCacheResult,
 
 #[tauri::command]
 async fn logout(app: AppHandle, forget_keys: bool) -> Result<Option<String>, String> {
-    let endpoint = default_ipc_endpoint();
-    let result = match send_ipc_request(&endpoint, &LocalIpcRequest::Logout { forget_keys }).await {
-        Ok(LocalIpcResponse::Ok { message }) => Ok(message),
-        Ok(LocalIpcResponse::Error { error }) => Err(error.message),
-        Ok(other) => Err(format!("unexpected IPC response: {other:?}")),
-        Err(err) => {
-            if forget_keys {
-                FileKeyStore::new(keystore_path(&default_config_dir()))
-                    .clear()
-                    .map_err(|e| e.to_string())?;
-                Ok(Some("signed out locally".to_string()))
-            } else {
-                Err(err.to_string())
-            }
-        }
-    };
+    let result = logout_device(&default_config_dir(), &default_ipc_endpoint(), forget_keys)
+        .await
+        .map_err(|e| e.to_string());
     refresh_tray_status(&app).await;
     result
+}
+
+#[tauri::command]
+async fn sign_in_account(
+    app: AppHandle,
+    email: String,
+    password: String,
+    engine_url: String,
+    hub_url: String,
+    device_name: Option<String>,
+) -> Result<AuthSummary, String> {
+    let summary = login_device(
+        &default_config_dir(),
+        LoginDeviceRequest {
+            email,
+            password,
+            engine_url,
+            hub_url,
+            device_name,
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    refresh_tray_status(&app).await;
+    Ok(summary)
+}
+
+#[tauri::command]
+async fn sign_out_account(
+    app: AppHandle,
+    forget_keys: Option<bool>,
+) -> Result<Option<String>, String> {
+    let forget = forget_keys.unwrap_or(true);
+    let result = logout_device(&default_config_dir(), &default_ipc_endpoint(), forget)
+        .await
+        .map_err(|e| e.to_string());
+    refresh_tray_status(&app).await;
+    result
+}
+
+#[tauri::command]
+async fn create_pairing_code(
+    suggested_name: Option<String>,
+) -> Result<CreatePairingCodeResponse, String> {
+    let cfg = default_config_dir();
+    let identity = tokio::task::spawn_blocking(move || load_identity_required(&cfg))
+        .await
+        .map_err(|e| e.to_string())??;
+    let hub = HubHttpClient::new(&identity.hub_url, &identity.session_token)
+        .map_err(|e| e.to_string())?;
+    hub.create_pairing_code(&CreatePairingCodeRequest {
+        engine_url: identity.engine_url.clone(),
+        hub_url: identity.hub_url.clone(),
+        account_email: identity.email.clone(),
+        suggested_name,
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -825,6 +876,30 @@ fn get_mcp_config() -> McpConfigSnippet {
     }
 }
 
+#[tauri::command]
+async fn list_mcp_clients() -> Result<Vec<McpClientStatus>, String> {
+    tokio::task::spawn_blocking(inspect_mcp_clients)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn configure_mcp_client(client_id: String) -> Result<McpClientStatus, String> {
+    tokio::task::spawn_blocking(move || setup_mcp_client(&client_id))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn remove_mcp_client(client_id: String) -> Result<McpClientStatus, String> {
+    tokio::task::spawn_blocking(move || uninstall_mcp_client(&client_id))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
 fn app_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
     let menu = Menu::new(app)?;
 
@@ -1004,6 +1079,9 @@ pub fn run() {
             control_local_node,
             prune_cache,
             logout,
+            sign_in_account,
+            sign_out_account,
+            create_pairing_code,
             list_fleet_nodes,
             remote_control_node,
             remote_update_budget,
@@ -1021,6 +1099,9 @@ pub fn run() {
             get_service_status,
             set_start_on_login,
             get_mcp_config,
+            list_mcp_clients,
+            configure_mcp_client,
+            remove_mcp_client,
         ])
         .menu(app_menu)
         .setup(move |app| {
@@ -1647,5 +1728,25 @@ mod tests {
         );
 
         let _ = FileJobKeyStore::new(std::env::temp_dir());
+    }
+
+    #[tokio::test]
+    async fn unit9_mcp_commands_reject_unknown_client_and_list_clients() {
+        let clients = list_mcp_clients().await.expect("list mcp clients");
+        assert_eq!(clients.len(), 4);
+        assert!(clients.iter().any(|c| c.id == "claude_desktop"));
+        assert!(clients.iter().any(|c| c.id == "cursor"));
+        assert!(clients.iter().any(|c| c.id == "windsurf"));
+        assert!(clients.iter().any(|c| c.id == "antigravity"));
+
+        let bad_cfg = configure_mcp_client("not_a_real_client".into())
+            .await
+            .expect_err("unknown client must fail");
+        assert!(bad_cfg.contains("unsupported MCP client"), "{bad_cfg}");
+
+        let bad_rm = remove_mcp_client("not_a_real_client".into())
+            .await
+            .expect_err("unknown client remove must fail");
+        assert!(bad_rm.contains("unsupported MCP client"), "{bad_rm}");
     }
 }

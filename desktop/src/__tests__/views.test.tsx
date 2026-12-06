@@ -623,7 +623,7 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     expect(screen.getByText("mac-studio")).toBeInTheDocument();
     expect(screen.getByText(/Authenticated via Orbyn Engine/i)).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: /Sign Out & Forget Keys/i }));
-    expect(bridgeOnline.logout).toHaveBeenCalledWith(true);
+    expect(bridgeOnline.signOutAccount).toHaveBeenCalledWith(true);
     expect(onRefresh).toHaveBeenCalled();
     expect(screen.getByRole("status")).toHaveTextContent("signed out");
 
@@ -677,13 +677,107 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     expect(screen.getByText(/Local-Only DeviceRole & Privacy/i)).toBeInTheDocument();
 
     // Verify error banner also clears when switching categories.
-    vi.mocked(bridgeOnline.logout).mockRejectedValueOnce(new Error("keyring locked"));
+    vi.mocked(bridgeOnline.signOutAccount).mockRejectedValueOnce(new Error("keyring locked"));
     await userEvent.click(within(categories).getByRole("button", { name: "Account" }));
     await userEvent.click(screen.getByRole("button", { name: /Sign Out & Forget Keys/i }));
     expect(await screen.findByRole("alert")).toHaveTextContent("keyring locked");
 
     await userEvent.click(within(categories).getByRole("button", { name: "About" }));
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("supports Unit 9 in-app sign-in, 60s pairing code generation, and one-click MCP setup", async () => {
+    const writeText = vi.fn(async () => undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+
+    const signedOut = makeDaemonStatus({ auth: { logged_in: false } });
+    const bridgeOut = makeMockBridge(signedOut);
+    const onRefresh = vi.fn(async () => undefined);
+
+    const { rerender } = render(
+      <SettingsView
+        daemon={signedOut}
+        themeChoice="system"
+        darkTheme="dark"
+        onThemeChange={vi.fn()}
+        onDarkThemeChange={vi.fn()}
+        onRefreshDaemon={onRefresh}
+        bridgeApi={bridgeOut}
+      />,
+    );
+
+    // 1. Signed-out inline Sign In form invokes signInAccount and clears password input.
+    const emailInput = screen.getByLabelText("Email");
+    const passwordInput = screen.getByLabelText("Password");
+    const deviceInput = screen.getByLabelText("Device Name (optional)");
+    await userEvent.type(emailInput, "user@orbyn.dev");
+    await userEvent.type(passwordInput, "s3cret-passphrase");
+    await userEvent.type(deviceInput, "mac-studio");
+    await userEvent.click(screen.getByRole("button", { name: /^Sign In$/i }));
+
+    expect(bridgeOut.signInAccount).toHaveBeenCalledWith({
+      email: "user@orbyn.dev",
+      password: "s3cret-passphrase",
+      engine_url: "https://api.orbyn.dev",
+      hub_url: "https://compute.orbyn.dev",
+      device_name: "mac-studio",
+    });
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+    expect(passwordInput).toHaveValue("");
+    expect(await screen.findByRole("status")).toHaveTextContent("Signed in as user@orbyn.dev");
+
+    // 2. Signed-in view can generate a 60s pairing code with live countdown & copyable CLI command.
+    const online = makeDaemonStatus();
+    const bridgeOnline = makeMockBridge(online);
+    rerender(
+      <SettingsView
+        daemon={online}
+        themeChoice="system"
+        darkTheme="dark"
+        onThemeChange={vi.fn()}
+        onDarkThemeChange={vi.fn()}
+        onRefreshDaemon={onRefresh}
+        bridgeApi={bridgeOnline}
+      />,
+    );
+
+    await userEvent.type(screen.getByLabelText("Suggested Device Name (optional)"), "gpu-box");
+    await userEvent.click(screen.getByRole("button", { name: /Generate 60s Pairing Code/i }));
+    expect(bridgeOnline.createPairingCode).toHaveBeenCalledWith("gpu-box");
+    expect(await screen.findByLabelText("Pairing code")).toHaveTextContent("ABCD-2345");
+    expect(screen.getByLabelText("Pairing code countdown")).toHaveTextContent(/Expires in \d+s/);
+    expect(screen.getByLabelText("Pairing CLI command")).toHaveTextContent(
+      "orbyn-compute pair --code ABCD-2345 --hub https://compute.orbyn.dev",
+    );
+    await userEvent.click(screen.getByRole("button", { name: /Copy CLI Command/i }));
+    expect(writeText).toHaveBeenCalledWith(
+      "orbyn-compute pair --code ABCD-2345 --hub https://compute.orbyn.dev",
+    );
+
+    // 3. MCP & Agents lists all 4 clients and runs one-click Configure / Remove.
+    const categories = screen.getByLabelText("Settings categories");
+    await userEvent.click(within(categories).getByRole("button", { name: "MCP & Agents" }));
+    expect(await screen.findByText("Claude Desktop")).toBeInTheDocument();
+    expect(screen.getByText("Cursor")).toBeInTheDocument();
+    expect(screen.getByText("Windsurf")).toBeInTheDocument();
+    expect(screen.getByText("Antigravity")).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "Configure Claude Desktop" }));
+    expect(bridgeOnline.configureMcpClient).toHaveBeenCalledWith("claude_desktop");
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "Configured Orbyn Compute MCP for Claude Desktop",
+    );
+    expect(screen.getByRole("button", { name: "Remove Claude Desktop" })).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "Remove Cursor" }));
+    expect(bridgeOnline.removeMcpClient).toHaveBeenCalledWith("cursor");
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "Removed Orbyn Compute MCP from Cursor",
+    );
+    expect(screen.getByRole("button", { name: "Configure Cursor" })).toBeInTheDocument();
   });
 
   it("provides clean offline DaemonStatusView and MCP config in browser preview", async () => {

@@ -1,12 +1,15 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
+  AuthSummary,
+  CreatePairingCodeResponse,
   DaemonStatusView,
   DecryptedLogsPage,
   DownloadArtifactsResult,
   JobArtifactEntry,
   JobPriority,
   JobStatusResponse,
+  McpClientStatus,
   McpConfigSnippet,
   NodeBudget,
   NodeControlAction,
@@ -17,6 +20,7 @@ import type {
   RegisteredNode,
   RunJobRequest,
   ServiceStatusView,
+  SignInAccountRequest,
 } from "./types";
 
 export const POLICY_UPDATED_EVENT = "orbyn://policy-updated";
@@ -31,6 +35,9 @@ export interface ComputeBridge {
   controlLocalNode: (action: NodeControlAction) => Promise<NodePolicyFile>;
   pruneCache: (targetFreeBytes?: number) => Promise<PruneCacheResult>;
   logout: (forgetKeys: boolean) => Promise<string | null>;
+  signInAccount: (request: SignInAccountRequest) => Promise<AuthSummary>;
+  signOutAccount: (forgetKeys?: boolean) => Promise<string | null>;
+  createPairingCode: (suggestedName?: string) => Promise<CreatePairingCodeResponse>;
   listFleetNodes: () => Promise<NodeListResponse>;
   remoteControlNode: (deviceId: string, action: NodeControlAction) => Promise<void>;
   remoteUpdateBudget: (deviceId: string, budget: NodeBudget) => Promise<void>;
@@ -48,6 +55,9 @@ export interface ComputeBridge {
   getServiceStatus: () => Promise<ServiceStatusView>;
   setStartOnLogin: (enabled: boolean) => Promise<ServiceStatusView>;
   getMcpConfig: () => Promise<McpConfigSnippet>;
+  listMcpClients: () => Promise<McpClientStatus[]>;
+  configureMcpClient: (clientId: string) => Promise<McpClientStatus>;
+  removeMcpClient: (clientId: string) => Promise<McpClientStatus>;
   onPolicyUpdated: (cb: (policy: NodePolicyFile) => void) => Promise<() => void>;
 }
 
@@ -210,6 +220,7 @@ export function previewBridge(): ComputeBridge {
   let nodes = buildDemoFleetNodes(daemon);
   let queuePaused = false;
   let serviceInstalled = false;
+  let demoMcpClients: McpClientStatus[] = defaultMcpClients(true);
   let demoJobSeq = 4;
   const demoArtifactsByJob: Record<string, JobArtifactEntry[]> = {
     job_demo_00: [
@@ -423,7 +434,58 @@ export function previewBridge(): ComputeBridge {
       };
       return { reclaimed_bytes: reclaimed, cache: daemon.cache };
     },
-    logout: async () => "Signed out of demo preview.",
+    logout: async (forgetKeys) => {
+      if (forgetKeys) {
+        daemon = { ...daemon, auth: { logged_in: false } };
+      }
+      return "Signed out of demo preview.";
+    },
+    signInAccount: async (request) => {
+      const email = request.email.trim().toLowerCase();
+      if (!email.includes("@") || !request.password) {
+        throw new Error("Enter a valid email and password.");
+      }
+      const engineUrl = request.engine_url.trim().replace(/\/+$/, "");
+      const hubUrl = request.hub_url.trim().replace(/\/+$/, "");
+      const deviceName = request.device_name?.trim() || daemon.node_name || "mac-local";
+      const deviceId = "0cbda9ba-0176-4a3f-9d12-111122223333";
+      const accountId = "acct_demo_01";
+      daemon = {
+        ...daemon,
+        node_name: deviceName,
+        auth: {
+          logged_in: true,
+          account_id: accountId,
+          device_id: deviceId,
+          device_name: deviceName,
+          engine_url: engineUrl,
+          hub_url: hubUrl,
+        },
+      };
+      return {
+        account_id: accountId,
+        device_id: deviceId,
+        device_name: deviceName,
+        email,
+        engine_url: engineUrl,
+        hub_url: hubUrl,
+      };
+    },
+    signOutAccount: async (forgetKeys = true) => {
+      if (forgetKeys) {
+        daemon = { ...daemon, auth: { logged_in: false } };
+      }
+      return "Signed out of demo preview.";
+    },
+    createPairingCode: async (_suggestedName) => {
+      const hubUrl = daemon.auth.hub_url ?? "https://compute.orbyn.dev";
+      const code = "ORBY-7K9M";
+      return {
+        code,
+        expires_at_unix_ms: Date.now() + 60_000,
+        cli_command: `orbyn-compute pair --code ${code} --hub ${hubUrl}`,
+      };
+    },
     listFleetNodes: async () => ({ nodes: structuredClone(nodes) }),
     remoteControlNode: async (deviceId, action) => {
       const nextStatus = applyActionToStatus(action);
@@ -546,8 +608,87 @@ export function previewBridge(): ComputeBridge {
       };
     },
     getMcpConfig: async () => standardMcpConfig(),
+    listMcpClients: async () => structuredClone(demoMcpClients),
+    configureMcpClient: async (clientId) => {
+      let updated: McpClientStatus | undefined;
+      demoMcpClients = demoMcpClients.map((client) => {
+        if (client.id !== clientId) return client;
+        updated = {
+          ...client,
+          detected: true,
+          configured: true,
+          detail: `Configured in ${client.config_path}`,
+        };
+        return updated;
+      });
+      if (!updated) {
+        throw new Error(`Unsupported MCP client: ${clientId}`);
+      }
+      return structuredClone(updated);
+    },
+    removeMcpClient: async (clientId) => {
+      let updated: McpClientStatus | undefined;
+      demoMcpClients = demoMcpClients.map((client) => {
+        if (client.id !== clientId) return client;
+        updated = {
+          ...client,
+          configured: false,
+          detail: client.detected
+            ? `Detected (${client.config_path})`
+            : `Not detected (${client.config_path})`,
+        };
+        return updated;
+      });
+      if (!updated) {
+        throw new Error(`Unsupported MCP client: ${clientId}`);
+      }
+      return structuredClone(updated);
+    },
     onPolicyUpdated: async () => () => undefined,
   };
+}
+
+function defaultMcpClients(forDemo = false): McpClientStatus[] {
+  return [
+    {
+      id: "claude_desktop",
+      name: "Claude Desktop",
+      config_path: "~/Library/Application Support/Claude/claude_desktop_config.json",
+      detected: forDemo,
+      configured: false,
+      detail: forDemo
+        ? "Detected (~/Library/Application Support/Claude/claude_desktop_config.json)"
+        : "Launch the desktop app to inspect local config.",
+    },
+    {
+      id: "cursor",
+      name: "Cursor",
+      config_path: "~/.cursor/mcp.json",
+      detected: forDemo,
+      configured: forDemo,
+      detail: forDemo ? "Configured in ~/.cursor/mcp.json" : "Launch the desktop app to inspect local config.",
+    },
+    {
+      id: "windsurf",
+      name: "Windsurf",
+      config_path: "~/.codeium/windsurf/mcp_config.json",
+      detected: false,
+      configured: false,
+      detail: forDemo
+        ? "Not detected (~/.codeium/windsurf/mcp_config.json)"
+        : "Launch the desktop app to inspect local config.",
+    },
+    {
+      id: "antigravity",
+      name: "Antigravity",
+      config_path: "~/.gemini/antigravity/mcp_config.json",
+      detected: forDemo,
+      configured: false,
+      detail: forDemo
+        ? "Detected (~/.gemini/antigravity/mcp_config.json)"
+        : "Launch the desktop app to inspect local config.",
+    },
+  ];
 }
 
 let cachedDemoBridge: ComputeBridge | null = null;
@@ -684,6 +825,34 @@ export const bridge: ComputeBridge = {
       : invoke<PruneCacheResult>("prune_cache", { targetFreeBytes }),
   logout: (forgetKeys) =>
     isDemoPreview() ? demoBridge().logout(forgetKeys) : invoke<string | null>("logout", { forgetKeys }),
+  signInAccount: async (request) => {
+    if (isDemoPreview()) {
+      return demoBridge().signInAccount(request);
+    }
+    if (!isTauriRuntime()) {
+      throw new Error("Launch the desktop app to sign in.");
+    }
+    return invoke<AuthSummary>("sign_in_account", {
+      email: request.email,
+      password: request.password,
+      engineUrl: request.engine_url,
+      hubUrl: request.hub_url,
+      deviceName: request.device_name,
+    });
+  },
+  signOutAccount: (forgetKeys = true) =>
+    isDemoPreview()
+      ? demoBridge().signOutAccount(forgetKeys)
+      : invoke<string | null>("sign_out_account", { forgetKeys }),
+  createPairingCode: async (suggestedName) => {
+    if (isDemoPreview()) {
+      return demoBridge().createPairingCode(suggestedName);
+    }
+    if (!isTauriRuntime()) {
+      throw new Error("Launch the desktop app to generate pairing codes.");
+    }
+    return invoke<CreatePairingCodeResponse>("create_pairing_code", { suggestedName });
+  },
   listFleetNodes: () =>
     isDemoPreview() ? demoBridge().listFleetNodes() : invoke<NodeListResponse>("list_fleet_nodes"),
   remoteControlNode: (deviceId, action) =>
@@ -758,6 +927,30 @@ export const bridge: ComputeBridge = {
   },
   getMcpConfig: async () =>
     isTauriRuntime() ? invoke<McpConfigSnippet>("get_mcp_config") : standardMcpConfig(),
+  listMcpClients: async () =>
+    isTauriRuntime()
+      ? invoke<McpClientStatus[]>("list_mcp_clients")
+      : isDemoPreview()
+        ? demoBridge().listMcpClients()
+        : defaultMcpClients(false),
+  configureMcpClient: async (clientId) => {
+    if (isDemoPreview()) {
+      return demoBridge().configureMcpClient(clientId);
+    }
+    if (!isTauriRuntime()) {
+      throw new Error("Launch the desktop app to configure local agent MCP files.");
+    }
+    return invoke<McpClientStatus>("configure_mcp_client", { clientId });
+  },
+  removeMcpClient: async (clientId) => {
+    if (isDemoPreview()) {
+      return demoBridge().removeMcpClient(clientId);
+    }
+    if (!isTauriRuntime()) {
+      throw new Error("Launch the desktop app to modify local agent MCP files.");
+    }
+    return invoke<McpClientStatus>("remove_mcp_client", { clientId });
+  },
   onPolicyUpdated: async (cb) => {
     if (!isTauriRuntime()) {
       return () => undefined;

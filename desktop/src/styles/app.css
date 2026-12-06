@@ -1375,6 +1375,102 @@ select.field.priority-select {
   align-self: center;
 }
 
+.auth-form {
+  gap: var(--sp-12);
+}
+
+.auth-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-12);
+}
+
+.auth-form-grid label,
+.pair-name-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+  font-size: var(--fs-11-5);
+  color: var(--t2);
+  min-width: 0;
+}
+
+.auth-form-span {
+  grid-column: 1 / -1;
+}
+
+.auth-form-grid .field,
+.pair-name-field .field {
+  width: 100%;
+  height: var(--sp-32);
+  border: var(--bw) solid var(--line);
+  border-radius: var(--r-8);
+  padding: 0 var(--sp-10);
+  background: var(--main);
+  color: var(--t1);
+  font-size: var(--fs-12-5);
+}
+
+.auth-form-foot {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-10);
+  flex-wrap: wrap;
+}
+
+.pair-controls {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--sp-12);
+  flex-wrap: wrap;
+}
+
+.pair-name-field {
+  flex: 1 1 220px;
+}
+
+.pair-result {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-8);
+  padding-top: var(--sp-8);
+  border-top: var(--bw) solid var(--line);
+}
+
+.pair-code-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-10);
+  flex-wrap: wrap;
+}
+
+.pair-code-value {
+  font-size: var(--fs-16);
+  font-weight: var(--fw-medium);
+  letter-spacing: 0.08em;
+  color: var(--t1);
+  background: var(--main);
+  border: var(--bw) solid var(--line);
+  border-radius: var(--r-8);
+  padding: var(--sp-4) var(--sp-10);
+}
+
+.pair-code-head .ghost {
+  margin-left: auto;
+}
+
+.mcp-client-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-8);
+}
+
+.mcp-client-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .table-wrap {
   width: 100%;
   overflow-x: auto;

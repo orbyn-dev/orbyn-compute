@@ -1,6 +1,7 @@
 export type { ActiveLeaseRef } from "../../../crates/compute-contracts/bindings/ActiveLeaseRef";
 export type { AuthStatusView } from "../../../crates/compute-contracts/bindings/AuthStatusView";
 export type { CacheStatusView } from "../../../crates/compute-contracts/bindings/CacheStatusView";
+export type { CreatePairingCodeResponse } from "../../../crates/compute-contracts/bindings/CreatePairingCodeResponse";
 export type { DaemonStatusView } from "../../../crates/compute-contracts/bindings/DaemonStatusView";
 export type { DeviceRole } from "../../../crates/compute-contracts/bindings/DeviceRole";
 export type { JobKind } from "../../../crates/compute-contracts/bindings/JobKind";
@@ -75,5 +76,31 @@ export interface DownloadArtifactsResult {
 export interface ServiceStatusView {
   installed: boolean;
   platform: string;
+  detail: string;
+}
+
+export interface SignInAccountRequest {
+  email: string;
+  password: string;
+  engine_url: string;
+  hub_url: string;
+  device_name?: string;
+}
+
+export interface AuthSummary {
+  account_id: string;
+  device_id: string;
+  device_name: string;
+  email: string;
+  engine_url: string;
+  hub_url: string;
+}
+
+export interface McpClientStatus {
+  id: string;
+  name: string;
+  config_path: string;
+  detected: boolean;
+  configured: boolean;
   detail: string;
 }

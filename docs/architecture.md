@@ -226,7 +226,7 @@ stateDiagram-v2
 - Both fetch platform release tarball/zip + `SHA256SUMS`, verify SHA-256 locally before installing `orbyn-compute`, default `role = client` (no background sharing enabled unless the user configures `node` or `both`), and print next steps.
 
 **CLI commands (`--json` supported on all read/control commands):**
-- `orbyn-compute login` / `devices [approve <id> | remove <id>]` / `logout [--forget]`
+- `orbyn-compute login` / `pair --code <XXXX-XXXX> --hub <URL>` / `devices [approve <id> | remove <id>]` / `logout [--forget]`
 - `orbyn-compute node init --role node|both --mode dedicated|shared|idle-only --cpu <N|%> --ram <size> --storage <size> --min-free-disk <size> --sandbox container|process`
 - `orbyn-compute node limits show | set ...` (`--ceiling` required locally to raise hard caps)
 - `orbyn-compute share on|off`, `node start|pause|drain|rename <name>`, `service install|uninstall|status|logs`, `cache status|prune`
@@ -344,10 +344,10 @@ stateDiagram-v2
 
 ### `orbyn-compute` compatibility
 
-- All Hub HTTP/WS routes are versioned under `/v1/...`.
+- All Hub HTTP/WS routes are versioned under `/v1/...` (including authenticated `POST /v1/pairing/codes` and IP-rate-limited `POST /v1/pairing/redeem` backed by BLAKE3-hashed single-use rows in `migrations/0006_pairing_codes.sql`).
 - Wire structs use `#[serde(default)]` for additive fields and ignore unknown fields on read so older nodes and newer Hubs coexist cleanly during rolling updates.
 - `node-policy.toml` carries `schema_version = 1` with explicit forward-migration errors if an older binary encounters a newer policy schema.
-- Postgres schema uses sequential forward-only SQLx migrations (`migrations/0001_...`).
+- Postgres schema uses sequential forward-only SQLx migrations (`migrations/0001_...` through `0006_pairing_codes.sql`).
 - CI enforces `ts-rs` TypeScript binding parity between `compute-contracts` and `desktop/`.
 
 ## 9. Security and privacy

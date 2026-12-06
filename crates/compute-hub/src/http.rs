@@ -1,18 +1,24 @@
 //! Axum HTTP router and handlers for Compute Hub.
 
+use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
 use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State};
-use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequest, Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
 use compute_contracts::{
-    ApiError, CasMissingRequest, CasMissingResponse, DeviceRole, JobListResponse,
-    JobStatusResponse, LogsPageResponse, NodeControlAction, NodeListResponse, NodeServerMessage,
-    NodeStatus, QueueStatusResponse, RegisterScopedWorkerRequest, RemoteBudgetUpdateRequest,
-    RemoteNodeControlRequest, ScopedWorkerView, SubmitJobRequest, UpdateJobPriorityRequest,
+    ApiError, CasMissingRequest, CasMissingResponse, CreatePairingCodeRequest,
+    CreatePairingCodeResponse, DeviceRole, JobListResponse, JobStatusResponse, LogsPageResponse,
+    NodeControlAction, NodeListResponse, NodeServerMessage, NodeStatus, QueueStatusResponse,
+    RedeemPairingCodeRequest, RedeemPairingCodeResponse, RegisterScopedWorkerRequest,
+    RemoteBudgetUpdateRequest, RemoteNodeControlRequest, ScopedWorkerView, SubmitJobRequest,
+    UpdateJobPriorityRequest,
 };
 use compute_crypto::{MAX_CHUNK_BYTES, verify_scoped_worker_cert};
 use serde::Deserialize;
@@ -26,6 +32,58 @@ use crate::error::{HubError, api_error};
 use crate::ws;
 
 const JSON_BODY_LIMIT: usize = 256 * 1024; // 256 KiB
+const PAIRING_REDEEM_WINDOW: Duration = Duration::from_secs(60);
+const PAIRING_REDEEM_MAX_ATTEMPTS: usize = 10;
+const PAIRING_RATE_LIMIT_MAX_KEYS: usize = 4096;
+
+/// Per-client-IP sliding-window rate limiter protecting `POST /v1/pairing/redeem`.
+#[derive(Debug, Default)]
+pub struct PairingRateLimiter {
+    attempts: HashMap<String, VecDeque<Instant>>,
+}
+
+impl PairingRateLimiter {
+    /// Checks and records one attempt for `client_ip`. Returns `Ok(())` if allowed,
+    /// or `Err(retry_after_secs)` if the IP exceeded [`PAIRING_REDEEM_MAX_ATTEMPTS`].
+    pub fn check_and_record(&mut self, client_ip: &str, now: Instant) -> Result<(), u64> {
+        // Evict stale entries before checking capacity.
+        let cutoff = now.checked_sub(PAIRING_REDEEM_WINDOW).unwrap_or(now);
+        self.attempts.retain(|_, queue| {
+            while let Some(&front) = queue.front() {
+                if front < cutoff {
+                    queue.pop_front();
+                } else {
+                    break;
+                }
+            }
+            !queue.is_empty()
+        });
+
+        if !self.attempts.contains_key(client_ip)
+            && self.attempts.len() >= PAIRING_RATE_LIMIT_MAX_KEYS
+        {
+            return Err(PAIRING_REDEEM_WINDOW.as_secs().max(1));
+        }
+
+        let queue = self.attempts.entry(client_ip.to_owned()).or_default();
+        if queue.len() >= PAIRING_REDEEM_MAX_ATTEMPTS {
+            let retry_after = queue
+                .front()
+                .map(|oldest| {
+                    let elapsed = now.saturating_duration_since(*oldest);
+                    PAIRING_REDEEM_WINDOW
+                        .saturating_sub(elapsed)
+                        .as_secs()
+                        .max(1)
+                })
+                .unwrap_or(1);
+            return Err(retry_after);
+        }
+
+        queue.push_back(now);
+        Ok(())
+    }
+}
 
 /// Builds the complete HTTP + WebSocket Axum router for Compute Hub.
 pub fn router(state: HubState) -> Router {
@@ -58,6 +116,8 @@ pub fn router(state: HubState) -> Router {
         .route("/v1/nodes", get(list_nodes))
         .route("/v1/nodes/{id}/control", post(control_node))
         .route("/v1/nodes/{id}/budget", put(update_node_budget))
+        .route("/v1/pairing/codes", post(create_pairing_code))
+        .route("/v1/pairing/redeem", post(redeem_pairing_code))
         .route(
             "/v1/workers/scoped",
             get(list_scoped_workers).post(register_scoped_worker),
@@ -493,4 +553,58 @@ async fn get_cas_chunk(
         bytes,
     )
         .into_response())
+}
+
+fn extract_pairing_client_ip(
+    headers: &HeaderMap,
+    extensions: &axum::http::Extensions,
+    header_name: Option<&str>,
+) -> String {
+    if let Some(name) = header_name
+        && let Some(raw) = headers.get(name).and_then(|v| v.to_str().ok())
+        && let Some(first) = raw
+            .split(',')
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return first.to_owned();
+    }
+    if let Some(ci) = extensions.get::<ConnectInfo<SocketAddr>>() {
+        return ci.0.ip().to_string();
+    }
+    "unknown".to_owned()
+}
+
+async fn create_pairing_code(
+    State(state): State<HubState>,
+    AuthUser(session): AuthUser,
+    JsonBody(req): JsonBody<CreatePairingCodeRequest>,
+) -> Result<(StatusCode, Json<CreatePairingCodeResponse>), HubError> {
+    let created = db::create_pairing_code(&state.pool, &session.account_id, &req).await?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn redeem_pairing_code(
+    State(state): State<HubState>,
+    req: Request,
+) -> Result<Json<RedeemPairingCodeResponse>, HubError> {
+    let client_ip = extract_pairing_client_ip(
+        req.headers(),
+        req.extensions(),
+        state.config.client_ip_header.as_deref(),
+    );
+    {
+        let mut limiter = state
+            .pairing_rate_limiter
+            .lock()
+            .map_err(|_| HubError::Internal("pairing rate limiter poisoned".into()))?;
+        if let Err(retry_after_secs) = limiter.check_and_record(&client_ip, Instant::now()) {
+            return Err(HubError::RateLimited { retry_after_secs });
+        }
+    }
+
+    let JsonBody(body) = JsonBody::<RedeemPairingCodeRequest>::from_request(req, &state).await?;
+    let redeemed = db::redeem_pairing_code(&state.pool, &body.code).await?;
+    Ok(Json(redeemed))
 }

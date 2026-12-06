@@ -253,7 +253,7 @@ export function FleetView({
                     <col style={{ width: "106px" }} />
                     <col style={{ width: "134px" }} />
                     <col />
-                    <col style={{ width: "236px" }} />
+                    <col style={{ width: "248px" }} />
                   </colgroup>
                   <thead>
                     <tr>

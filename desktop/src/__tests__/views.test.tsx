@@ -489,46 +489,79 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
   it("resets sheet scroll position and transient view state when switching tabs", async () => {
     const online = makeDaemonStatus();
     const bridgeApi = makeMockBridge(online);
-    const scrollToSpy = vi.fn();
-    const { container } = render(<App bridgeApi={bridgeApi} />);
-
-    expect(
-      await screen.findByRole("heading", { level: 1, name: "This Machine" }),
-    ).toBeInTheDocument();
-
-    const sheet = container.querySelector("main.sheet");
-    expect(sheet).not.toBeNull();
-    Object.defineProperty(sheet!, "scrollTo", {
+    const originalScrollTo = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollTo");
+    const scrolledElements: HTMLElement[] = [];
+    const scrollToSpy = vi.fn(function (this: HTMLElement) {
+      scrolledElements.push(this);
+    });
+    Object.defineProperty(HTMLElement.prototype, "scrollTo", {
       configurable: true,
+      writable: true,
       value: scrollToSpy,
     });
-    scrollToSpy.mockClear();
 
-    await userEvent.click(screen.getByRole("button", { name: /^Settings$/i }));
-    expect(screen.getByRole("heading", { level: 1, name: "Settings" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { level: 2, name: "Account" })).toBeInTheDocument();
-    expect(scrollToSpy).toHaveBeenLastCalledWith({ top: 0 });
-    expect((sheet!.querySelector(":scope > .split > .r") as HTMLElement).scrollTop).toBe(0);
+    try {
+      const { container } = render(<App bridgeApi={bridgeApi} />);
 
-    // Enter a filter in Settings, switch to Jobs & Logs, then back to Settings to verify state resets.
-    const findInput = screen.getByLabelText("Find a setting");
-    await userEvent.type(findInput, "nonexistent");
-    expect(screen.getByText("No matching settings")).toBeInTheDocument();
+      expect(
+        await screen.findByRole("switch", { name: "Share local compute" }),
+      ).toBeInTheDocument();
 
-    await userEvent.click(screen.getByRole("button", { name: /Jobs & Logs/i }));
-    expect(await screen.findByRole("heading", { level: 1, name: "Jobs & Logs" })).toBeInTheDocument();
-    expect(scrollToSpy).toHaveBeenLastCalledWith({ top: 0 });
+      const sheet = container.querySelector("main.sheet");
+      expect(sheet).not.toBeNull();
+      expect(scrolledElements).toContain(sheet);
 
-    await userEvent.click(screen.getByRole("button", { name: /^Fleet$/i }));
-    expect(await screen.findByRole("heading", { level: 1, name: "Fleet" })).toBeInTheDocument();
-    expect(scrollToSpy).toHaveBeenLastCalledWith({ top: 0 });
-    expect((sheet!.querySelector(":scope > .pad") as HTMLElement).scrollTop).toBe(0);
+      scrollToSpy.mockClear();
+      scrolledElements.length = 0;
 
-    await userEvent.click(screen.getByRole("button", { name: /^Settings$/i }));
-    expect(screen.getByLabelText("Find a setting")).toHaveValue("");
-    expect(screen.queryByText("No matching settings")).not.toBeInTheDocument();
-    expect(scrollToSpy).toHaveBeenLastCalledWith({ top: 0 });
-    expect(scrollToSpy).toHaveBeenCalledTimes(4);
+      await userEvent.click(screen.getByRole("button", { name: /^Settings$/i }));
+      expect(screen.getByRole("heading", { level: 1, name: "Settings" })).toBeInTheDocument();
+      expect(screen.getByRole("heading", { level: 2, name: "Account" })).toBeInTheDocument();
+      expect(scrollToSpy).toHaveBeenCalledWith({ top: 0 });
+      expect(scrolledElements).toContain(sheet);
+      expect(scrolledElements).toContain(sheet!.querySelector(":scope > .split > .l"));
+      expect(scrolledElements).toContain(sheet!.querySelector(":scope > .split > .r"));
+
+      // Enter a filter in Settings, switch through tabs, then back to Settings to verify resets.
+      const findInput = screen.getByLabelText("Find a setting");
+      await userEvent.type(findInput, "nonexistent");
+      expect(screen.getByText("No matching settings")).toBeInTheDocument();
+
+      scrolledElements.length = 0;
+      await userEvent.click(screen.getByRole("button", { name: /Jobs & Logs/i }));
+      expect(await screen.findByRole("heading", { level: 1, name: "Jobs & Logs" })).toBeInTheDocument();
+      expect(scrollToSpy).toHaveBeenLastCalledWith({ top: 0 });
+      expect(scrolledElements).toContain(sheet);
+
+      scrolledElements.length = 0;
+      await userEvent.click(screen.getByRole("button", { name: /^Fleet$/i }));
+      expect(await screen.findByRole("heading", { level: 1, name: "Fleet" })).toBeInTheDocument();
+      expect(scrollToSpy).toHaveBeenLastCalledWith({ top: 0 });
+      expect(scrolledElements).toContain(sheet);
+      expect(scrolledElements).toContain(sheet!.querySelector(":scope > .pad"));
+
+      scrolledElements.length = 0;
+      await userEvent.click(screen.getByRole("button", { name: /This Machine/i }));
+      expect(await screen.findByRole("switch", { name: "Share local compute" })).toBeInTheDocument();
+      expect(scrollToSpy).toHaveBeenLastCalledWith({ top: 0 });
+      expect(scrolledElements).toContain(sheet);
+      expect(scrolledElements).toContain(sheet!.querySelector(":scope > .pad"));
+
+      scrolledElements.length = 0;
+      await userEvent.click(screen.getByRole("button", { name: /^Settings$/i }));
+      expect(screen.getByLabelText("Find a setting")).toHaveValue("");
+      expect(screen.queryByText("No matching settings")).not.toBeInTheDocument();
+      expect(scrollToSpy).toHaveBeenLastCalledWith({ top: 0 });
+      expect(scrolledElements).toContain(sheet);
+      expect(scrolledElements).toContain(sheet!.querySelector(":scope > .split > .l"));
+      expect(scrolledElements).toContain(sheet!.querySelector(":scope > .split > .r"));
+    } finally {
+      if (originalScrollTo) {
+        Object.defineProperty(HTMLElement.prototype, "scrollTo", originalScrollTo);
+      } else {
+        delete (HTMLElement.prototype as { scrollTo?: unknown }).scrollTo;
+      }
+    }
   });
 
   it("renders Engineering sidebar without brand/footer boxes, hides zero lease count, and shows status dot + active leases", async () => {

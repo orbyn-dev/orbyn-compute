@@ -970,6 +970,7 @@ input[type="range"].range {
 .split {
   display: grid;
   grid-template-columns: var(--sp-260) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   min-height: 0;
   flex: 1;
 }
@@ -1152,10 +1153,15 @@ input[type="range"].range {
   flex-wrap: wrap;
 }
 
-.inline-note {
+.budget-editor-foot .inline-note {
   margin-left: auto;
   font-size: var(--fs-11-5);
+}
+
+.inline-note {
+  font-size: var(--fs-12);
   color: var(--t3);
+  align-self: center;
 }
 
 .table-wrap {
@@ -1170,7 +1176,7 @@ input[type="range"].range {
 }
 
 .fleet-table {
-  min-width: 740px;
+  min-width: 760px;
 }
 
 .shards-table {

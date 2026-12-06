@@ -7,19 +7,29 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use clap::Parser;
 use compute_contracts::{
     DeviceRole, FailurePolicy, JobKind, JobPriority, JobSpec, JobState, LocalIpcRequest,
-    NodeBudget, NodeControlAction, NodeStatus, RetryPolicy, ShardConstraints, ShardEdge, ShardSpec,
+    NodeBudget, NodeControlAction, NodeStatus, RetryPolicy, ScopedWorkerCert, ShardConstraints,
+    ShardEdge, ShardSpec,
 };
 use compute_core::dag::DagPlan;
-use compute_crypto::ManifestInputFile;
+use compute_crypto::{DeviceKeys, DevicePublic, ManifestInputFile, sign_scoped_worker_cert};
 use compute_node::cache::CasStore;
 use compute_node::client::{
-    EngineAuthClient, FileJobKeyStore, FileKeyStore, HttpEngineClient, HubHttpClient, KeyStore,
+    CasTransport, EngineAuthClient, FileJobKeyStore, FileKeyStore, FilePeerCache, HttpEngineClient,
+    HubHttpClient, KeyStore, ScopedHubCasClient, ScopedTrustedPeer, ScopedWorkerCredentialsFile,
+    StoredDeviceIdentity,
 };
 use compute_node::ipc::{DaemonState, send_ipc_request, serve_ipc};
+use compute_node::lan::{
+    LanPeerClient, LanServer, LanServerState, decrypt_lan_logs, extract_verified_lan_outputs,
+    prepare_lan_job_request,
+};
 use compute_node::platform::{
     check_docker_available, default_config_dir, default_data_dir, default_ipc_endpoint,
 };
@@ -27,9 +37,9 @@ use compute_node::policy::PolicyManager;
 use compute_node::runner::{ContainerRunner, PolicyRunner, ProcessRunner, SandboxRunner};
 use compute_node::service::{install_service, service_status, uninstall_service};
 use compute_node::worker::{
-    EncryptedShardCommand, EnginePeerResolver, PeerKeyResolver, WorkerConfig, WorkerRuntime,
-    decrypt_all_job_logs, download_and_verify_artifacts_with_keys, new_workspace_scratch_dir,
-    prepare_and_upload_job, trusted_recipients_from_devices,
+    EncryptedShardCommand, EnginePeerResolver, PeerKeyResolver, StaticPeerResolver, WorkerConfig,
+    WorkerRuntime, decrypt_all_job_logs, download_and_verify_artifacts_with_keys,
+    new_workspace_scratch_dir, prepare_and_upload_job, trusted_recipients_from_devices,
 };
 use serde::Serialize;
 use tokio::sync::{RwLock, watch};
@@ -37,8 +47,8 @@ use uuid::Uuid;
 
 use cli::{
     Cli, Commands, DagSpecFile, DeviceAction, FanoutSpecFile, HubSubcommand, LimitsSubcommand,
-    McpAction, NodeSubcommand, ShareToggle, SpecShardInput, SubmitPlacementArgs, parse_byte_size,
-    parse_edge_arg, parse_shard_arg,
+    McpAction, NodeSubcommand, ShareToggle, SpecShardInput, SubmitPlacementArgs, WorkerSubcommand,
+    parse_byte_size, parse_edge_arg, parse_shard_arg,
 };
 
 #[tokio::main]
@@ -113,6 +123,8 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 DeviceAction::List => {
                     let engine = HttpEngineClient::new(&id.engine_url)?;
                     let devices = engine.list_devices(&id.session_token).await?;
+                    let _ = FilePeerCache::new(config_dir.join("known-peers.json"))
+                        .save_from_engine_devices(&devices);
                     print_output(
                         json_mode,
                         &devices,
@@ -294,7 +306,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     }
                 }
             }
-            NodeSubcommand::Start => {
+            NodeSubcommand::Start(start_args) => {
                 let mgr =
                     PolicyManager::load_or_init(policy_path.clone(), &data_dir.to_string_lossy())?;
                 let snap = mgr.snapshot().await;
@@ -308,37 +320,121 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 } else {
                     NodeStatus::Paused
                 };
-                let worker = if let Some(identity) = keystore.load()? {
-                    let hub = Arc::new(HubHttpClient::new(
+                let runner: Arc<dyn SandboxRunner> = Arc::new(PolicyRunner::new(
+                    mgr.clone(),
+                    ContainerRunner::default(),
+                    ProcessRunner,
+                ));
+                let scratch_dir = new_workspace_scratch_dir();
+
+                struct WorkerStartAuth {
+                    identity: StoredDeviceIdentity,
+                    cas: Arc<dyn CasTransport>,
+                    peer_keys: Arc<dyn PeerKeyResolver>,
+                    scoped_cert: Option<ScopedWorkerCert>,
+                }
+
+                let start_auth = if let Some(cert_path) = &start_args.scoped_cert {
+                    let creds = ScopedWorkerCredentialsFile::load(cert_path)?;
+                    let worker_keys = Arc::new(creds.decode_keys()?);
+                    let mut peer_map = Vec::with_capacity(creds.trusted_peers.len());
+                    for tp in &creds.trusted_peers {
+                        if let Ok(raw) = B64.decode(tp.signing_key_b64.trim())
+                            && let Ok(key) = <[u8; 32]>::try_from(raw.as_slice())
+                        {
+                            peer_map.push((tp.device_id.clone(), key));
+                        }
+                    }
+                    let resolver: Arc<dyn PeerKeyResolver> =
+                        Arc::new(StaticPeerResolver::new(peer_map));
+                    let cas: Arc<dyn CasTransport> = Arc::new(ScopedHubCasClient::new(
+                        &creds.hub_url,
+                        &creds.cert.account_id,
+                        &creds.cert.worker_device_id,
+                        worker_keys,
+                    )?);
+                    let id = StoredDeviceIdentity {
+                        account_id: creds.cert.account_id.clone(),
+                        device_id: creds.cert.worker_device_id.clone(),
+                        device_name: creds.cert.worker_device_id.clone(),
+                        email: String::new(),
+                        engine_url: String::new(),
+                        hub_url: creds.hub_url.clone(),
+                        session_token: String::new(),
+                        device_keys_b64: creds.worker_keys_b64.clone(),
+                    };
+                    Some(WorkerStartAuth {
+                        identity: id,
+                        cas,
+                        peer_keys: resolver,
+                        scoped_cert: Some(creds.cert.clone()),
+                    })
+                } else if let Some(identity) = keystore.load()? {
+                    let hub: Arc<dyn CasTransport> = Arc::new(HubHttpClient::new(
                         &identity.hub_url,
                         &identity.session_token,
                     )?);
                     let engine = Arc::new(HttpEngineClient::new(&identity.engine_url)?);
-                    let peer_keys: Arc<dyn PeerKeyResolver> =
+                    let resolver: Arc<dyn PeerKeyResolver> =
                         Arc::new(EnginePeerResolver::new(engine, &identity)?);
-                    let runner: Arc<dyn SandboxRunner> = Arc::new(PolicyRunner::new(
-                        mgr.clone(),
-                        ContainerRunner::default(),
-                        ProcessRunner,
-                    ));
-                    let cfg = WorkerConfig {
-                        docker_available,
-                        ..WorkerConfig::default()
-                    };
-                    Some(WorkerRuntime::new(
+                    Some(WorkerStartAuth {
                         identity,
-                        mgr.clone(),
-                        cache.clone(),
-                        hub,
-                        peer_keys,
-                        runner,
-                        cfg,
-                        new_workspace_scratch_dir(),
-                    ))
+                        cas: hub,
+                        peer_keys: resolver,
+                        scoped_cert: None,
+                    })
                 } else {
                     tracing::info!("daemon starting in local-only mode (not signed in)");
                     None
                 };
+
+                let (lan_task, lan_endpoint) = if let (Some(lan_addr), Some(auth)) =
+                    (start_args.lan_listen, start_auth.as_ref())
+                {
+                    let lan_state = LanServerState::new(
+                        auth.identity.clone(),
+                        mgr.clone(),
+                        cache.clone(),
+                        auth.peer_keys.clone(),
+                        runner.clone(),
+                        scratch_dir.clone(),
+                    );
+                    let server = LanServer::bind(lan_addr, lan_state).await?;
+                    let advertised = start_args
+                        .lan_advertise
+                        .clone()
+                        .unwrap_or_else(|| server.endpoint_url());
+                    let lan_rx = shutdown_rx.clone();
+                    let handle = tokio::spawn(async move {
+                        if let Err(err) = server.serve(lan_rx).await {
+                            tracing::error!(error = %err, "LAN server stopped with error");
+                        }
+                    });
+                    (Some(handle), Some(advertised))
+                } else {
+                    (None, None)
+                };
+
+                let worker = start_auth.map(|auth| {
+                    let cfg = WorkerConfig {
+                        docker_available,
+                        idle_after_secs: start_args.idle_after_secs,
+                        pause_on_battery: start_args.pause_on_battery,
+                        lan_endpoint,
+                        scoped_cert: auth.scoped_cert,
+                        ..WorkerConfig::default()
+                    };
+                    WorkerRuntime::new(
+                        auth.identity,
+                        mgr.clone(),
+                        cache.clone(),
+                        auth.cas,
+                        auth.peer_keys,
+                        runner,
+                        cfg,
+                        scratch_dir,
+                    )
+                });
 
                 let state = DaemonState {
                     policy: mgr,
@@ -368,6 +464,9 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 wait_for_shutdown_signal().await?;
                 let _ = shutdown_tx.send(true);
                 let _ = ipc_task.await;
+                if let Some(lt) = lan_task {
+                    let _ = lt.await;
+                }
                 if let Some(wt) = worker_task {
                     let _ = wt.await;
                 }
@@ -503,6 +602,40 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             );
         }
         Commands::Run(args) => {
+            if let (Some(lan_peer), Some(lan_peer_device)) =
+                (args.lan_peer.as_deref(), args.lan_peer_device.as_deref())
+            {
+                let placement = args.placement();
+                let shard = ShardSpec {
+                    shard_id: "shard-0".to_string(),
+                    shard_index: 0,
+                    use_action_cache: false,
+                    constraints: constraints_from_placement(&placement),
+                    ..ShardSpec::default()
+                };
+                let cmds = HashMap::from([(
+                    "shard-0".to_string(),
+                    EncryptedShardCommand {
+                        image: args.image.clone(),
+                        command: args.command.clone(),
+                        env: Vec::new(),
+                    },
+                )]);
+                run_offline_lan_job(
+                    json_mode,
+                    &keystore_path,
+                    &config_dir,
+                    lan_peer,
+                    lan_peer_device,
+                    args.lan_output.as_deref(),
+                    placement.sync.as_deref(),
+                    shard,
+                    cmds,
+                )
+                .await?;
+                return Ok(ExitCode::SUCCESS);
+            }
+
             let placement = args.placement();
             let shard_id = "shard-0".to_string();
             let shard = ShardSpec {
@@ -845,6 +978,108 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 })?;
             }
         },
+        Commands::Worker(worker_args) => match worker_args.action {
+            WorkerSubcommand::IssueCert {
+                name,
+                ttl_days,
+                out,
+            } => {
+                if ttl_days == 0 {
+                    return Err("--ttl-days must be at least 1".into());
+                }
+                let store = FileKeyStore::new(&keystore_path);
+                let identity = store
+                    .load()?
+                    .ok_or("not signed in; run `orbyn-compute login` first")?;
+                let issuer_keys = identity.decode_keys()?;
+                let worker_keys = DeviceKeys::generate()?;
+                let now_unix = i64::try_from(
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs(),
+                )
+                .unwrap_or(0);
+                let expires_at_unix = now_unix.saturating_add(i64::from(ttl_days) * 86_400);
+                let unsigned = ScopedWorkerCert {
+                    version: 1,
+                    account_id: identity.account_id.clone(),
+                    worker_device_id: name.clone(),
+                    worker_signing_key_b64: B64.encode(worker_keys.public().signing),
+                    worker_agreement_key_b64: B64.encode(worker_keys.public().agreement),
+                    issuer_device_id: identity.device_id.clone(),
+                    issuer_signing_key_b64: B64.encode(issuer_keys.public().signing),
+                    scopes: vec!["compute:worker".into()],
+                    issued_at_unix: now_unix,
+                    expires_at_unix,
+                    issuer_signature_b64: String::new(),
+                };
+                let cert = sign_scoped_worker_cert(&issuer_keys, &unsigned)?;
+                let hub = HubHttpClient::new(&identity.hub_url, &identity.session_token)?;
+                let view = hub.register_scoped_worker(&cert).await?;
+
+                let mut trusted_peers = vec![ScopedTrustedPeer {
+                    device_id: identity.device_id.clone(),
+                    signing_key_b64: B64.encode(issuer_keys.public().signing),
+                }];
+                if let Ok(engine) = HttpEngineClient::new(&identity.engine_url)
+                    && let Ok(devices) = engine.list_devices(&identity.session_token).await
+                {
+                    let _ = FilePeerCache::new(config_dir.join("known-peers.json"))
+                        .save_from_engine_devices(&devices);
+                    for dev in devices {
+                        if dev.state == "trusted" && dev.id != identity.device_id {
+                            trusted_peers.push(ScopedTrustedPeer {
+                                device_id: dev.id,
+                                signing_key_b64: dev.signing_key,
+                            });
+                        }
+                    }
+                }
+
+                let creds = ScopedWorkerCredentialsFile {
+                    hub_url: identity.hub_url.clone(),
+                    cert,
+                    worker_keys_b64: B64.encode(worker_keys.to_bytes().as_slice()),
+                    trusted_peers,
+                };
+                creds.save(&out)?;
+                print_output(
+                    json_mode,
+                    &serde_json::json!({
+                        "worker": view,
+                        "credentials_file": out,
+                    }),
+                    &format!(
+                        "issued and registered scoped worker `{}` (expires {}), wrote {}",
+                        view.worker_device_id,
+                        view.expires_at,
+                        out.display()
+                    ),
+                );
+            }
+            WorkerSubcommand::List => {
+                let hub = load_hub_client(&keystore_path)?;
+                let workers = hub.list_scoped_workers().await?;
+                print_output(
+                    json_mode,
+                    &workers,
+                    &format!("{} scoped worker(s) registered", workers.len()),
+                );
+            }
+            WorkerSubcommand::Revoke { worker_device_id } => {
+                let hub = load_hub_client(&keystore_path)?;
+                hub.revoke_scoped_worker(&worker_device_id).await?;
+                print_output(
+                    json_mode,
+                    &serde_json::json!({
+                        "worker_device_id": worker_device_id,
+                        "revoked": true,
+                    }),
+                    &format!("revoked scoped worker `{worker_device_id}`"),
+                );
+            }
+        },
         Commands::Mcp(args) => match args.action {
             Some(McpAction::PrintConfig) => {
                 println!("{}", compute_mcp::MCP_CLIENT_CONFIG_JSON);
@@ -989,6 +1224,13 @@ async fn submit_cli_job(
     let keys = identity.decode_keys()?;
     let engine = HttpEngineClient::new(&identity.engine_url)?;
     let devices = engine.list_devices(&identity.session_token).await?;
+    let _ = FilePeerCache::new(
+        keystore_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("known-peers.json"),
+    )
+    .save_from_engine_devices(&devices);
     let recipients = trusted_recipients_from_devices(&devices, &identity.device_id, keys.public());
 
     let mut synced: Vec<(String, bool, Vec<u8>)> = Vec::new();
@@ -1040,6 +1282,131 @@ fn load_hub_client(keystore_path: &Path) -> Result<HubHttpClient, Box<dyn std::e
         .load()?
         .ok_or("not signed in; run `orbyn-compute login` first")?;
     Ok(HubHttpClient::new(&id.hub_url, &id.session_token)?)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_offline_lan_job(
+    json_mode: bool,
+    keystore_path: &Path,
+    config_dir: &Path,
+    lan_peer: &str,
+    lan_peer_device: &str,
+    lan_output: Option<&Path>,
+    sync_root: Option<&Path>,
+    shard: ShardSpec,
+    cmds: HashMap<String, EncryptedShardCommand>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let store = FileKeyStore::new(keystore_path);
+    let identity = store
+        .load()?
+        .ok_or("not signed in; run `orbyn-compute login` first")?;
+    let keys = identity.decode_keys()?;
+
+    let peer_cache = FilePeerCache::new(config_dir.join("known-peers.json"));
+    let mut cached = peer_cache.load().unwrap_or_default();
+    if !cached.iter().any(|p| p.device_id == lan_peer_device)
+        && let Ok(engine) = HttpEngineClient::new(&identity.engine_url)
+        && let Ok(devices) = engine.list_devices(&identity.session_token).await
+    {
+        let _ = peer_cache.save_from_engine_devices(&devices);
+        cached = peer_cache.load().unwrap_or_default();
+    }
+
+    let peer = cached
+        .into_iter()
+        .find(|p| p.device_id == lan_peer_device)
+        .ok_or_else(|| {
+            format!(
+                "trusted peer `{lan_peer_device}` not found in known-peers cache; run `orbyn-compute devices` while online first"
+            )
+        })?;
+    let sig_vec = B64.decode(peer.signing_key_b64.trim())?;
+    let agr_vec = B64.decode(peer.agreement_key_b64.trim())?;
+    let peer_public = DevicePublic {
+        signing: sig_vec
+            .as_slice()
+            .try_into()
+            .map_err(|_| "invalid cached peer signing key")?,
+        agreement: agr_vec
+            .as_slice()
+            .try_into()
+            .map_err(|_| "invalid cached peer agreement key")?,
+    };
+
+    let mut synced: Vec<(String, bool, Vec<u8>)> = Vec::new();
+    if let Some(sync_dir) = sync_root {
+        collect_dir(sync_dir, sync_dir, &mut synced)?;
+    }
+    let input_refs: Vec<ManifestInputFile<'_>> = synced
+        .iter()
+        .map(|(path, exec, bytes)| ManifestInputFile {
+            path,
+            executable: *exec,
+            data: bytes,
+        })
+        .collect();
+
+    let job_id = format!("job_{}", Uuid::now_v7());
+    let job = JobSpec {
+        job_id: job_id.clone(),
+        account_id: identity.account_id.clone(),
+        submitter_device_id: identity.device_id.clone(),
+        kind: JobKind::Single,
+        priority: JobPriority::Interactive,
+        retry_policy: RetryPolicy::Idempotent,
+        failure_policy: FailurePolicy::FailFast,
+        queue_timeout_secs: 0,
+        shards: vec![shard],
+        ..JobSpec::default()
+    };
+
+    let (lan_req, job_key, _) = prepare_lan_job_request(
+        &job,
+        &keys,
+        lan_peer_device,
+        peer_public,
+        &input_refs,
+        &cmds,
+    )
+    .await?;
+
+    let resolver = Arc::new(StaticPeerResolver::from_public_keys([(
+        lan_peer_device.to_owned(),
+        peer_public,
+    )]));
+    let lan_client = LanPeerClient::new(&identity.device_id, keys)?.with_peer_keys(resolver);
+    let resp = lan_client.run_job_offline(lan_peer, &lan_req).await?;
+    let logs = decrypt_lan_logs(&job_id, &job_key, &resp.sealed_logs)?;
+    let files_written = if let Some(out_dir) = lan_output {
+        extract_verified_lan_outputs(&identity.account_id, &job_id, &job_key, &resp, out_dir)?
+    } else {
+        Vec::new()
+    };
+
+    if json_mode {
+        print_output(
+            true,
+            &serde_json::json!({
+                "job_id": job_id,
+                "lan_peer": lan_peer,
+                "exit_code": resp.exit_code,
+                "output_digest": resp.output_digest,
+                "logs": logs,
+                "files_written": files_written,
+            }),
+            "",
+        );
+    } else {
+        for entry in &logs {
+            print!("{}", entry.text);
+        }
+        let _ = std::io::stdout().flush();
+        println!(
+            "offline LAN job {job_id} on {lan_peer_device} exited with code {}",
+            resp.exit_code
+        );
+    }
+    Ok(())
 }
 
 async fn resolve_data_dir(policy_path: &Path, fallback_data_dir: &Path) -> PathBuf {

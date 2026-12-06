@@ -378,6 +378,6 @@ stateDiagram-v2
 | Question | Owner | Needed before |
 | --- | --- | --- |
 | Exact Hub ephemeral CAS retention TTL (proposed: 7 days) and global disk budget on the `orbyn.dev` host (proposed: 50 GiB)? | Anh | Unit 2 Hub deployment |
-| Should Unit 6 scoped compute-only node credentials be issued by a trusted device and verified by `compute-hub` alone, or wait for `orbyn-engine`'s planned connected-app grants? | Anh | Unit 6 |
+| Should Unit 6 scoped compute-only node credentials be issued by a trusted device and verified by `compute-hub` alone, or wait for `orbyn-engine`'s planned connected-app grants? | Anh | **Resolved (Unit 6):** Trusted devices issue Ed25519-signed `ScopedWorkerCert` credentials (`version = 1`, `scopes = ["compute:worker"]`) registered via `POST /v1/workers/scoped` and revoked via `DELETE /v1/workers/scoped/{id}`. `compute-hub` enforces `role = node` on WS connect and restricts HTTP access strictly to `/v1/cas/*` via `Authorization: OrbynScoped`, while `orbyn-engine` `/v1/zones` and Hub job/admin routes reject scoped worker credentials (`401`). |
 | On Linux servers, should rootless Podman and Docker both be supported in Unit 2, or Docker first with Podman in Unit 6? | Anh | Unit 2 |
 | Have the `orbyn-compute` frame set / brief in `orbyn-designs` been finalised so Unit 5 can reference exact artifact versions and frame IDs? | Anh | Unit 5 |

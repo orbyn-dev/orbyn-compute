@@ -5,17 +5,18 @@ use std::future::Future;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use compute_contracts::{
     ApiError, CasMissingRequest, CasMissingResponse, JobListResponse, JobStatusResponse,
-    LogsPageResponse, NodeBudget, NodeControlAction, NodeListResponse, RemoteBudgetUpdateRequest,
-    RemoteNodeControlRequest, SubmitJobRequest, SubmitJobResponse,
+    LogsPageResponse, NodeBudget, NodeControlAction, NodeListResponse, RegisterScopedWorkerRequest,
+    RemoteBudgetUpdateRequest, RemoteNodeControlRequest, ScopedWorkerCert, ScopedWorkerView,
+    SubmitJobRequest, SubmitJobResponse,
 };
-use compute_crypto::{DeviceKeys, JobKey};
+use compute_crypto::{DeviceKeys, JobKey, sign_scoped_http_auth};
 use opaque_argon2::{Algorithm, Argon2, Params, Version};
 use opaque_ke::ciphersuite::CipherSuite;
 use opaque_ke::{
@@ -339,6 +340,146 @@ impl FileJobKeyStore {
             .try_into()
             .map_err(|_| NodeError::Auth("stored job key must be 32 bytes".into()))?;
         Ok(Some(JobKey::from_bytes(arr)))
+    }
+}
+
+/// Trusted-peer public key snapshot cached locally (`known-peers.json`) for offline LAN fallback.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedPeerRecord {
+    pub device_id: String,
+    pub device_name: String,
+    pub signing_key_b64: String,
+    pub agreement_key_b64: String,
+}
+
+/// File-backed cache of trusted Engine device public keys for offline LAN direct execution.
+#[derive(Clone, Debug)]
+pub struct FilePeerCache {
+    path: PathBuf,
+}
+
+impl FilePeerCache {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    pub fn load(&self) -> Result<Vec<CachedPeerRecord>, NodeError> {
+        if !self.path.exists() {
+            return Ok(Vec::new());
+        }
+        let raw = std::fs::read_to_string(&self.path).map_err(|source| NodeError::Io {
+            context: "read known-peers.json",
+            source,
+        })?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    pub fn save_from_engine_devices(
+        &self,
+        devices: &[EngineDeviceRecord],
+    ) -> Result<(), NodeError> {
+        let records: Vec<CachedPeerRecord> = devices
+            .iter()
+            .filter(|d| d.state == "trusted")
+            .map(|d| CachedPeerRecord {
+                device_id: d.id.clone(),
+                device_name: d.name.clone(),
+                signing_key_b64: d.signing_key.clone(),
+                agreement_key_b64: d.agreement_key.clone(),
+            })
+            .collect();
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent).map_err(|source| NodeError::Io {
+                context: "create peer cache directory",
+                source,
+            })?;
+        }
+        let json = serde_json::to_vec_pretty(&records)?;
+        let tmp = self.path.with_extension("json.tmp");
+        std::fs::write(&tmp, &json).map_err(|source| NodeError::Io {
+            context: "write temporary known-peers.json",
+            source,
+        })?;
+        set_restrictive_file_permissions(&tmp)?;
+        std::fs::rename(&tmp, &self.path).map_err(|source| NodeError::Io {
+            context: "commit known-peers.json",
+            source,
+        })?;
+        Ok(())
+    }
+}
+
+/// Pinned trusted peer signing key entry bundled inside [`ScopedWorkerCredentialsFile`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopedTrustedPeer {
+    pub device_id: String,
+    pub signing_key_b64: String,
+}
+
+/// Portable credentials bundle written by `orbyn-compute worker issue-cert --out <file>`.
+/// Contains zero Engine bearer tokens; only the scoped worker cert, worker keys, and pinned peer keys.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct ScopedWorkerCredentialsFile {
+    pub hub_url: String,
+    #[zeroize(skip)]
+    pub cert: ScopedWorkerCert,
+    pub worker_keys_b64: String,
+    #[zeroize(skip)]
+    pub trusted_peers: Vec<ScopedTrustedPeer>,
+}
+
+impl fmt::Debug for ScopedWorkerCredentialsFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScopedWorkerCredentialsFile")
+            .field("hub_url", &self.hub_url)
+            .field("cert", &self.cert)
+            .field("worker_keys_b64", &"[redacted]")
+            .field("trusted_peers", &self.trusted_peers)
+            .finish()
+    }
+}
+
+impl ScopedWorkerCredentialsFile {
+    pub fn decode_keys(&self) -> Result<DeviceKeys, NodeError> {
+        let bytes = Zeroizing::new(
+            B64.decode(&self.worker_keys_b64)
+                .map_err(|_| NodeError::Auth("invalid scoped worker key encoding".into()))?,
+        );
+        Ok(DeviceKeys::from_bytes(&bytes)?)
+    }
+
+    pub fn load(path: &Path) -> Result<Self, NodeError> {
+        let raw =
+            Zeroizing::new(
+                std::fs::read_to_string(path).map_err(|source| NodeError::Io {
+                    context: "read scoped worker credentials",
+                    source,
+                })?,
+            );
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), NodeError> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|source| NodeError::Io {
+                context: "create scoped worker credentials dir",
+                source,
+            })?;
+        }
+        let json = Zeroizing::new(serde_json::to_vec_pretty(self)?);
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, json.as_slice()).map_err(|source| NodeError::Io {
+            context: "write temporary scoped worker credentials",
+            source,
+        })?;
+        set_restrictive_file_permissions(&tmp)?;
+        std::fs::rename(&tmp, path).map_err(|source| NodeError::Io {
+            context: "commit scoped worker credentials",
+            source,
+        })?;
+        Ok(())
     }
 }
 
@@ -784,6 +925,39 @@ impl HubHttpClient {
         Ok(())
     }
 
+    pub async fn register_scoped_worker(
+        &self,
+        cert: &ScopedWorkerCert,
+    ) -> Result<ScopedWorkerView, NodeError> {
+        self.post_json(
+            "/v1/workers/scoped",
+            &RegisterScopedWorkerRequest { cert: cert.clone() },
+        )
+        .await
+    }
+
+    pub async fn list_scoped_workers(&self) -> Result<Vec<ScopedWorkerView>, NodeError> {
+        self.get_json("/v1/workers/scoped").await
+    }
+
+    pub async fn revoke_scoped_worker(&self, worker_device_id: &str) -> Result<(), NodeError> {
+        let resp = self
+            .client
+            .delete(format!(
+                "{}/v1/workers/scoped/{worker_device_id}",
+                self.base
+            ))
+            .bearer_auth(self.bearer_token.as_str())
+            .send()
+            .await
+            .map_err(|e| NodeError::Transport(e.to_string()))?;
+        let (status, body) = read_bounded_response(resp).await?;
+        if !(200..300).contains(&status) {
+            return Err(map_server_error(status, &body));
+        }
+        Ok(())
+    }
+
     async fn get_json<R: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<R, NodeError> {
         let resp = self
             .client
@@ -931,6 +1105,182 @@ impl CasTransport for HubHttpClient {
         blake3_hex: &'a str,
     ) -> BoxFuture<'a, Result<Vec<u8>, NodeError>> {
         Box::pin(async move { self.get_cas_bytes(Some(scope), blake3_hex).await })
+    }
+}
+
+/// CAS-only Hub client authenticating exclusively with `Authorization: OrbynScoped <base64url(json)>`.
+#[derive(Clone)]
+pub struct ScopedHubCasClient {
+    client: reqwest::Client,
+    base: String,
+    account_id: String,
+    worker_device_id: String,
+    worker_keys: Arc<DeviceKeys>,
+}
+
+impl fmt::Debug for ScopedHubCasClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScopedHubCasClient")
+            .field("base", &self.base)
+            .field("account_id", &self.account_id)
+            .field("worker_device_id", &self.worker_device_id)
+            .field("worker_keys", &"DeviceKeys(..)")
+            .finish()
+    }
+}
+
+impl ScopedHubCasClient {
+    pub fn new(
+        base_url: &str,
+        account_id: impl Into<String>,
+        worker_device_id: impl Into<String>,
+        worker_keys: Arc<DeviceKeys>,
+    ) -> Result<Self, NodeError> {
+        let (client, base) = build_http_client(base_url)?;
+        Ok(Self {
+            client,
+            base,
+            account_id: account_id.into(),
+            worker_device_id: worker_device_id.into(),
+            worker_keys,
+        })
+    }
+
+    pub fn auth_header_value(&self, method: &str, path: &str) -> Result<String, NodeError> {
+        let ts = i64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+        )
+        .unwrap_or(0);
+        let nonce = Uuid::new_v4().simple().to_string();
+        let payload = sign_scoped_http_auth(
+            &self.worker_keys,
+            &self.worker_device_id,
+            &self.account_id,
+            ts,
+            &nonce,
+            method,
+            path,
+        );
+        let json = serde_json::to_vec(&payload)?;
+        Ok(format!("OrbynScoped {}", B64.encode(json)))
+    }
+
+    async fn send_put_cas(
+        &self,
+        scope: Option<&str>,
+        blake3_hex: &str,
+        ciphertext: Vec<u8>,
+    ) -> Result<(), NodeError> {
+        let path = HubHttpClient::cas_path(&format!("/v1/cas/{blake3_hex}"), scope)?;
+        let auth = self.auth_header_value("PUT", &path)?;
+        let resp = self
+            .client
+            .put(format!("{}{path}", self.base))
+            .header(reqwest::header::AUTHORIZATION, auth)
+            .body(ciphertext)
+            .send()
+            .await
+            .map_err(|e| NodeError::Transport(e.to_string()))?;
+        let (status, body) = read_bounded_response(resp).await?;
+        if !(200..300).contains(&status) {
+            return Err(map_server_error(status, &body));
+        }
+        Ok(())
+    }
+
+    async fn send_get_cas(
+        &self,
+        scope: Option<&str>,
+        blake3_hex: &str,
+    ) -> Result<Vec<u8>, NodeError> {
+        let path = HubHttpClient::cas_path(&format!("/v1/cas/{blake3_hex}"), scope)?;
+        let auth = self.auth_header_value("GET", &path)?;
+        let resp = self
+            .client
+            .get(format!("{}{path}", self.base))
+            .header(reqwest::header::AUTHORIZATION, auth)
+            .send()
+            .await
+            .map_err(|e| NodeError::Transport(e.to_string()))?;
+        let (status, body) = read_bounded_response(resp).await?;
+        if !(200..300).contains(&status) {
+            return Err(map_server_error(status, &body));
+        }
+        Ok(body)
+    }
+
+    async fn send_missing(
+        &self,
+        scope: Option<&str>,
+        digests: Vec<String>,
+    ) -> Result<Vec<String>, NodeError> {
+        let path = HubHttpClient::cas_path("/v1/cas/missing", scope)?;
+        let auth = self.auth_header_value("POST", &path)?;
+        let payload = serde_json::to_vec(&CasMissingRequest { digests })?;
+        let resp = self
+            .client
+            .post(format!("{}{path}", self.base))
+            .header(reqwest::header::AUTHORIZATION, auth)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(payload)
+            .send()
+            .await
+            .map_err(|e| NodeError::Transport(e.to_string()))?;
+        let (status, body) = read_bounded_response(resp).await?;
+        if !(200..300).contains(&status) {
+            return Err(map_server_error(status, &body));
+        }
+        let parsed: CasMissingResponse = serde_json::from_slice(&body)?;
+        Ok(parsed.missing)
+    }
+}
+
+impl CasTransport for ScopedHubCasClient {
+    fn missing_chunks<'a>(
+        &'a self,
+        digests: Vec<String>,
+    ) -> BoxFuture<'a, Result<Vec<String>, NodeError>> {
+        Box::pin(async move { self.send_missing(None, digests).await })
+    }
+
+    fn put_chunk<'a>(
+        &'a self,
+        blake3_hex: &'a str,
+        ciphertext: Vec<u8>,
+    ) -> BoxFuture<'a, Result<(), NodeError>> {
+        Box::pin(async move { self.send_put_cas(None, blake3_hex, ciphertext).await })
+    }
+
+    fn get_chunk<'a>(&'a self, blake3_hex: &'a str) -> BoxFuture<'a, Result<Vec<u8>, NodeError>> {
+        Box::pin(async move { self.send_get_cas(None, blake3_hex).await })
+    }
+
+    fn missing_chunks_scoped<'a>(
+        &'a self,
+        scope: &'a str,
+        digests: Vec<String>,
+    ) -> BoxFuture<'a, Result<Vec<String>, NodeError>> {
+        Box::pin(async move { self.send_missing(Some(scope), digests).await })
+    }
+
+    fn put_chunk_scoped<'a>(
+        &'a self,
+        scope: &'a str,
+        blake3_hex: &'a str,
+        ciphertext: Vec<u8>,
+    ) -> BoxFuture<'a, Result<(), NodeError>> {
+        Box::pin(async move { self.send_put_cas(Some(scope), blake3_hex, ciphertext).await })
+    }
+
+    fn get_chunk_scoped<'a>(
+        &'a self,
+        scope: &'a str,
+        blake3_hex: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<u8>, NodeError>> {
+        Box::pin(async move { self.send_get_cas(Some(scope), blake3_hex).await })
     }
 }
 

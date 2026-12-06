@@ -1,7 +1,9 @@
 //! Outbound Hub WebSocket worker loop, self-fencing watchdog, and E2E shard execution.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -10,8 +12,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use compute_contracts::{
     ActiveLeaseRef, CasDigest, DeviceRole, JobSpec, JobStatusResponse, LeaseGrant,
     LogsPageResponse, MerkleManifest, NodeBudget, NodeClientMessage, NodeConnectProof,
-    NodeControlAction, NodeServerMessage, ShardEdge, ShardFailureKind, ShardOutputRef, ShardSpec,
-    ShardState, SubmitJobRequest, WrappedKeyEnvelope,
+    NodeControlAction, NodeServerMessage, PolitenessMode, ScopedWorkerCert, ShardEdge,
+    ShardFailureKind, ShardOutputRef, ShardSpec, ShardState, SubmitJobRequest, WrappedKeyEnvelope,
 };
 use compute_core::dag::DagPlan;
 use compute_crypto::{
@@ -35,6 +37,7 @@ use crate::client::{
 use crate::error::NodeError;
 use crate::platform::{clamp_budget_to_host, probe_capabilities};
 use crate::policy::PolicyManager;
+use crate::politeness::{IdleProbe, OsIdleProbe};
 use crate::runner::{RunJobRequest, RunOutcome, SandboxRunner};
 
 const DEFAULT_HEARTBEAT_SECS: u64 = 10;
@@ -43,6 +46,8 @@ const DEFAULT_SELF_FENCE_MARGIN_SECS: u64 = 5;
 const DEFAULT_RECONNECT_MIN_SECS: u64 = 1;
 const DEFAULT_RECONNECT_MAX_SECS: u64 = 60;
 const DEFAULT_JOB_TIMEOUT_SECS: u64 = 1800;
+const DEFAULT_POLITENESS_POLL_SECS: u64 = 2;
+const DEFAULT_IDLE_AFTER_SECS: u64 = 300;
 const MAX_OUTGOING_QUEUE: usize = 4096;
 /// Default TTL for cached Engine trusted-device signing keys.
 pub const DEFAULT_PEER_KEY_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -444,15 +449,40 @@ pub async fn prepare_and_upload_job(
     ))
 }
 
-/// Configuration timers for the worker WebSocket loop and self-fencing watchdog.
-#[derive(Clone, Debug)]
+/// Configuration timers and optional politeness/LAN/scoped-worker settings for [`WorkerRuntime`].
+#[derive(Clone)]
 pub struct WorkerConfig {
     pub heartbeat_interval: Duration,
     pub ws_idle_timeout: Duration,
     pub self_fence_margin: Duration,
     pub reconnect_min: Duration,
     pub reconnect_max: Duration,
+    pub politeness_poll_interval: Duration,
+    pub idle_after_secs: u64,
+    pub pause_on_battery: bool,
     pub docker_available: bool,
+    pub idle_probe: Arc<dyn IdleProbe>,
+    pub lan_endpoint: Option<String>,
+    pub scoped_cert: Option<ScopedWorkerCert>,
+}
+
+impl fmt::Debug for WorkerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkerConfig")
+            .field("heartbeat_interval", &self.heartbeat_interval)
+            .field("ws_idle_timeout", &self.ws_idle_timeout)
+            .field("self_fence_margin", &self.self_fence_margin)
+            .field("reconnect_min", &self.reconnect_min)
+            .field("reconnect_max", &self.reconnect_max)
+            .field("politeness_poll_interval", &self.politeness_poll_interval)
+            .field("idle_after_secs", &self.idle_after_secs)
+            .field("pause_on_battery", &self.pause_on_battery)
+            .field("docker_available", &self.docker_available)
+            .field("idle_probe", &"IdleProbe(..)")
+            .field("lan_endpoint", &self.lan_endpoint)
+            .field("scoped_cert", &self.scoped_cert)
+            .finish()
+    }
 }
 
 impl Default for WorkerConfig {
@@ -463,7 +493,13 @@ impl Default for WorkerConfig {
             self_fence_margin: Duration::from_secs(DEFAULT_SELF_FENCE_MARGIN_SECS),
             reconnect_min: Duration::from_secs(DEFAULT_RECONNECT_MIN_SECS),
             reconnect_max: Duration::from_secs(DEFAULT_RECONNECT_MAX_SECS),
+            politeness_poll_interval: Duration::from_secs(DEFAULT_POLITENESS_POLL_SECS),
+            idle_after_secs: DEFAULT_IDLE_AFTER_SECS,
+            pause_on_battery: false,
             docker_available: false,
+            idle_probe: Arc::new(OsIdleProbe),
+            lan_endpoint: None,
+            scoped_cert: None,
         }
     }
 }
@@ -477,6 +513,7 @@ struct RunningLeaseHandle {
     storage_bytes: u64,
     deadline_tx: watch::Sender<u64>,
     cancel_tx: watch::Sender<bool>,
+    preempt_cancelled: Arc<AtomicBool>,
 }
 
 /// Long-lived worker daemon coordinating WebSocket sessions, self-fencing, and E2E shard runs.
@@ -493,6 +530,7 @@ pub struct WorkerRuntime {
     active_leases: Arc<Mutex<HashMap<(String, u64), RunningLeaseHandle>>>,
     outgoing: OutgoingQueue,
     heartbeat_wake: Arc<Notify>,
+    preempted: Arc<AtomicBool>,
 }
 
 impl WorkerRuntime {
@@ -519,7 +557,13 @@ impl WorkerRuntime {
             active_leases: Arc::new(Mutex::new(HashMap::new())),
             outgoing: OutgoingQueue::default(),
             heartbeat_wake: Arc::new(Notify::new()),
+            preempted: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Returns true if the worker is currently preempted by local politeness or battery policy.
+    pub fn is_preempted(&self) -> bool {
+        self.preempted.load(Ordering::SeqCst)
     }
 
     /// Wakes the WebSocket loop to emit an immediate `Heartbeat` with updated policy/leases.
@@ -542,10 +586,12 @@ impl WorkerRuntime {
                 .as_str()
                 .into_client_request()
                 .map_err(|e| NodeError::Transport(e.to_string()))?;
-            let auth_header = format!("Bearer {}", self.identity.session_token)
-                .parse()
-                .map_err(|_| NodeError::Auth("invalid session token characters".into()))?;
-            req.headers_mut().insert("Authorization", auth_header);
+            if self.config.scoped_cert.is_none() && !self.identity.session_token.trim().is_empty() {
+                let auth_header = format!("Bearer {}", self.identity.session_token)
+                    .parse()
+                    .map_err(|_| NodeError::Auth("invalid session token characters".into()))?;
+                req.headers_mut().insert("Authorization", auth_header);
+            }
 
             match tokio_tungstenite::connect_async(req).await {
                 Ok((ws_stream, _)) => {
@@ -647,6 +693,7 @@ impl WorkerRuntime {
                 signed_at_unix,
                 signature_b64: B64.encode(sig),
                 bearer_token: None,
+                scoped_cert: self.config.scoped_cert.clone(),
                 role,
                 capabilities: caps,
                 active_budget: budget,
@@ -690,6 +737,9 @@ impl WorkerRuntime {
         // 4. Steady-state bidirectional loop.
         let mut hb_tick = tokio::time::interval(self.config.heartbeat_interval);
         hb_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut politeness_tick = tokio::time::interval(self.config.politeness_poll_interval);
+        politeness_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        politeness_tick.tick().await;
         let mut last_rx = tokio::time::Instant::now();
 
         loop {
@@ -723,6 +773,9 @@ impl WorkerRuntime {
                 _ = hb_tick.tick() => {
                     self.send_heartbeat(&mut stream).await?;
                 }
+                _ = politeness_tick.tick() => {
+                    self.evaluate_politeness().await;
+                }
                 _ = self.heartbeat_wake.notified() => {
                     self.send_heartbeat(&mut stream).await?;
                 }
@@ -749,6 +802,46 @@ impl WorkerRuntime {
         }
     }
 
+    async fn sample_idle_probe(&self) -> (Option<u64>, bool) {
+        let probe = self.config.idle_probe.clone();
+        tokio::task::spawn_blocking(move || (probe.idle_secs(), probe.on_battery()))
+            .await
+            .unwrap_or((None, false))
+    }
+
+    async fn evaluate_politeness(&self) -> (bool, bool, bool) {
+        let snap = self.policy.snapshot().await;
+        let (idle_secs, on_battery) = self.sample_idle_probe().await;
+        let user_idle = idle_secs.is_some_and(|s| s >= self.config.idle_after_secs);
+        let should_preempt = snap.role.can_share()
+            && snap.sharing_enabled
+            && ((snap.active_budget.politeness_mode == PolitenessMode::IdleOnly && !user_idle)
+                || (self.config.pause_on_battery && on_battery));
+        let prev = self.preempted.swap(should_preempt, Ordering::SeqCst);
+        if should_preempt {
+            let newly_preempted = self.preempt_active_leases();
+            if !prev || newly_preempted {
+                self.trigger_heartbeat();
+            }
+        } else if prev {
+            self.trigger_heartbeat();
+        }
+        (should_preempt, user_idle, on_battery)
+    }
+
+    fn preempt_active_leases(&self) -> bool {
+        let mut newly_preempted = false;
+        if let Ok(guard) = self.active_leases.lock() {
+            for handle in guard.values() {
+                if !handle.preempt_cancelled.swap(true, Ordering::SeqCst) {
+                    newly_preempted = true;
+                }
+                let _ = handle.cancel_tx.send(true);
+            }
+        }
+        newly_preempted
+    }
+
     async fn probe_status_snapshot(
         &self,
     ) -> Result<
@@ -761,13 +854,36 @@ impl WorkerRuntime {
         NodeError,
     > {
         let snap = self.policy.snapshot().await;
+        let (idle_secs, on_battery) = self.sample_idle_probe().await;
+        let user_idle = idle_secs.is_some_and(|s| s >= self.config.idle_after_secs);
+        let should_preempt = snap.role.can_share()
+            && snap.sharing_enabled
+            && ((snap.active_budget.politeness_mode == PolitenessMode::IdleOnly && !user_idle)
+                || (self.config.pause_on_battery && on_battery));
+        self.preempted.store(should_preempt, Ordering::SeqCst);
+
         let disk_pressure = self.cache.disk_pressure(snap.ceiling.min_free_disk_bytes);
-        let caps = probe_capabilities(
+        let mut caps = probe_capabilities(
             self.config.docker_available,
             self.cache.warm_digests(),
             disk_pressure,
         );
+        caps.user_idle = user_idle;
+        caps.on_battery = on_battery;
+        caps.lan_endpoint = self.config.lan_endpoint.clone();
+
         let mut budget = clamp_budget_to_host(&snap.active_budget, &caps);
+        if should_preempt {
+            budget.sharing_enabled = false;
+        }
+        let effective_role = if self.config.scoped_cert.is_some() {
+            DeviceRole::Node
+        } else {
+            snap.role
+        };
+        if !effective_role.can_share() {
+            budget.sharing_enabled = false;
+        }
         let (active_leases, used_cpu, used_mem, used_vram, used_storage) = {
             let guard = self
                 .active_leases
@@ -791,7 +907,7 @@ impl WorkerRuntime {
         budget.free_memory_bytes = budget.free_memory_bytes.saturating_sub(used_mem);
         budget.free_vram_bytes = budget.free_vram_bytes.saturating_sub(used_vram);
         budget.free_storage_bytes = budget.free_storage_bytes.saturating_sub(used_storage);
-        Ok((snap.role, caps, budget, active_leases))
+        Ok((effective_role, caps, budget, active_leases))
     }
 
     async fn build_heartbeat_message(&self) -> Result<NodeClientMessage, NodeError> {
@@ -895,6 +1011,18 @@ impl WorkerRuntime {
                     });
                     return Ok(());
                 }
+                let (preempted_now, _, _) = self.evaluate_politeness().await;
+                if preempted_now {
+                    self.outgoing.push(NodeClientMessage::ShardFailed {
+                        job_id: lease.job_id,
+                        shard_id: lease.shard_id,
+                        lease_id: lease.lease_id,
+                        failure_kind: ShardFailureKind::NodePaused,
+                        exit_code: None,
+                        message: Some("preempted by local politeness policy".into()),
+                    });
+                    return Ok(());
+                }
                 if self.cache.disk_pressure(snap.ceiling.min_free_disk_bytes) {
                     self.outgoing.push(NodeClientMessage::ShardFailed {
                         job_id: lease.job_id,
@@ -934,6 +1062,7 @@ impl WorkerRuntime {
     ) {
         let (deadline_tx, mut deadline_rx) = watch::channel(lease.expires_at_unix_ms);
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        let preempt_cancelled = Arc::new(AtomicBool::new(false));
         let key = (lease.shard_id.clone(), lease.lease_id);
         let handle = RunningLeaseHandle {
             lease_ref: ActiveLeaseRef {
@@ -947,6 +1076,7 @@ impl WorkerRuntime {
             storage_bytes: shard.constraints.min_storage_bytes,
             deadline_tx,
             cancel_tx: cancel_tx.clone(),
+            preempt_cancelled: preempt_cancelled.clone(),
         };
         if let Ok(mut guard) = self.active_leases.lock() {
             guard.insert(key.clone(), handle);
@@ -1044,15 +1174,41 @@ impl WorkerRuntime {
                     }
                 }
                 Ok(LeaseExecutionOutcome::Cancelled) => {
-                    tracing::info!(
-                        job_id = %lease.job_id,
-                        shard_id = %lease.shard_id,
-                        lease_id = lease.lease_id,
-                        "shard execution cancelled or self-fenced; output discarded"
-                    );
+                    if preempt_cancelled.load(Ordering::SeqCst) {
+                        if let Ok(hb) = runtime.build_heartbeat_message().await {
+                            runtime.outgoing.push(hb);
+                        }
+                        runtime.outgoing.push(NodeClientMessage::ShardFailed {
+                            job_id: lease.job_id,
+                            shard_id: lease.shard_id,
+                            lease_id: lease.lease_id,
+                            failure_kind: ShardFailureKind::NodePaused,
+                            exit_code: None,
+                            message: Some("preempted by local politeness policy".into()),
+                        });
+                    } else {
+                        tracing::info!(
+                            job_id = %lease.job_id,
+                            shard_id = %lease.shard_id,
+                            lease_id = lease.lease_id,
+                            "shard execution cancelled or self-fenced; output discarded"
+                        );
+                    }
                 }
                 Err(err) => {
-                    if !*cancel_rx.borrow() {
+                    if preempt_cancelled.load(Ordering::SeqCst) && *cancel_rx.borrow() {
+                        if let Ok(hb) = runtime.build_heartbeat_message().await {
+                            runtime.outgoing.push(hb);
+                        }
+                        runtime.outgoing.push(NodeClientMessage::ShardFailed {
+                            job_id: lease.job_id,
+                            shard_id: lease.shard_id,
+                            lease_id: lease.lease_id,
+                            failure_kind: ShardFailureKind::NodePaused,
+                            exit_code: None,
+                            message: Some("preempted by local politeness policy".into()),
+                        });
+                    } else if !*cancel_rx.borrow() {
                         if let Ok(hb) = runtime.build_heartbeat_message().await {
                             runtime.outgoing.push(hb);
                         }
@@ -1908,7 +2064,7 @@ pub async fn unwrap_envelope(
     )?)
 }
 
-fn validate_single_segment(seg: &str) -> Result<(), NodeError> {
+pub(crate) fn validate_single_segment(seg: &str) -> Result<(), NodeError> {
     if seg.is_empty()
         || seg == "."
         || seg == ".."
@@ -1924,7 +2080,7 @@ fn validate_single_segment(seg: &str) -> Result<(), NodeError> {
     Ok(())
 }
 
-fn write_verified_entry(
+pub(crate) fn write_verified_entry(
     root: &Path,
     entry: &compute_contracts::MerkleEntry,
     chunk_bufs: Vec<Vec<u8>>,
@@ -1969,7 +2125,7 @@ fn safe_join(root: &Path, rel: &str) -> Result<PathBuf, NodeError> {
     Ok(out)
 }
 
-fn collect_workspace_files(
+pub(crate) fn collect_workspace_files(
     root: &Path,
     dir: &Path,
     out: &mut Vec<(String, bool, Vec<u8>)>,
@@ -2043,7 +2199,7 @@ fn jittered_backoff(min_delay: Duration, max_delay: Duration, attempt: u32) -> D
     base.mul_f64(0.8 + 0.4 * jitter).min(max_delay)
 }
 
-fn now_unix_secs() -> i64 {
+pub(crate) fn now_unix_secs() -> i64 {
     i64::try_from(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -3232,6 +3388,7 @@ mod tests {
                 storage_bytes: 0,
                 deadline_tx,
                 cancel_tx,
+                preempt_cancelled: Arc::new(AtomicBool::new(false)),
             },
         );
         runtime.reconcile_reattached_leases(&[]);
@@ -3364,6 +3521,7 @@ mod tests {
                 storage_bytes: 0,
                 deadline_tx,
                 cancel_tx,
+                preempt_cancelled: Arc::new(AtomicBool::new(false)),
             },
         );
 
@@ -3739,6 +3897,133 @@ mod tests {
                 .is_none(),
             "no workspace directory should be created for invalid IDs"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn politeness_idle_only_and_battery_preempt_and_resume_cleanly() {
+        use crate::politeness::MockIdleProbe;
+
+        let dir = std::env::temp_dir().join(format!("orbyn-polite-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let keys = DeviceKeys::generate().expect("keys");
+        let identity = StoredDeviceIdentity {
+            account_id: "acct-1".into(),
+            device_id: "dev-idle".into(),
+            device_name: "workstation".into(),
+            email: "u@example.com".into(),
+            engine_url: "https://api.orbyn.dev".into(),
+            hub_url: "https://compute.orbyn.dev".into(),
+            session_token: "tok".into(),
+            device_keys_b64: B64.encode(keys.to_bytes().as_slice()),
+        };
+
+        let mut pol = crate::policy::default_policy(dir.to_string_lossy());
+        pol.role = DeviceRole::Both;
+        pol.sharing_enabled = true;
+        pol.ceiling.allowed_politeness_modes =
+            vec![PolitenessMode::IdleOnly, PolitenessMode::Shared];
+        pol.active_budget.sharing_enabled = true;
+        pol.active_budget.politeness_mode = PolitenessMode::IdleOnly;
+        let policy = PolicyManager::from_policy(dir.join("node-policy.toml"), pol).expect("policy");
+        let cache = CasStore::open(&dir).expect("cas");
+
+        let probe = Arc::new(MockIdleProbe::new(Some(600), false));
+        let cfg = WorkerConfig {
+            idle_probe: probe.clone(),
+            idle_after_secs: 300,
+            pause_on_battery: true,
+            lan_endpoint: Some("http://192.168.1.42:9443".into()),
+            ..WorkerConfig::default()
+        };
+        let runtime = WorkerRuntime::new(
+            identity,
+            policy,
+            cache,
+            Arc::new(MemoryCas::default()),
+            Arc::new(StaticPeerResolver::default()),
+            Arc::new(FakeRunner::new(FakeRunPlan::default())),
+            cfg,
+            dir.join("work"),
+        );
+
+        let (_role, caps, budget, _) = runtime.probe_status_snapshot().await.expect("snap");
+        assert!(caps.user_idle);
+        assert!(!caps.on_battery);
+        assert_eq!(
+            caps.lan_endpoint.as_deref(),
+            Some("http://192.168.1.42:9443")
+        );
+        assert!(budget.sharing_enabled);
+        assert!(!runtime.is_preempted());
+
+        // User returns -> active lease is preempted and LeaseAssign is rejected with NodePaused.
+        let (deadline_tx, _) = watch::channel(now_unix_ms() + 30_000);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let preempt_flag = Arc::new(AtomicBool::new(false));
+        runtime.active_leases.lock().expect("lock").insert(
+            ("s1".into(), 11),
+            RunningLeaseHandle {
+                lease_ref: ActiveLeaseRef {
+                    job_id: "j1".into(),
+                    shard_id: "s1".into(),
+                    lease_id: 11,
+                },
+                cpu_cores: 1,
+                memory_bytes: 0,
+                vram_bytes: 0,
+                storage_bytes: 0,
+                deadline_tx,
+                cancel_tx,
+                preempt_cancelled: preempt_flag.clone(),
+            },
+        );
+
+        probe.set_idle_secs(Some(5));
+        let (preempted, user_idle, _) = runtime.evaluate_politeness().await;
+        assert!(preempted);
+        assert!(!user_idle);
+        assert!(*cancel_rx.borrow());
+        assert!(preempt_flag.load(Ordering::SeqCst));
+
+        // Incoming LeaseAssign while preempted is rejected with NodePaused.
+        runtime
+            .handle_server_message(NodeServerMessage::LeaseAssign {
+                lease: Box::new(LeaseGrant {
+                    lease_id: 12,
+                    job_id: "j2".into(),
+                    shard_id: "s2".into(),
+                    device_id: "dev-idle".into(),
+                    ..LeaseGrant::default()
+                }),
+                job: Box::new(JobSpec::default()),
+                shard: Box::new(ShardSpec::default()),
+                wrapped_key: Box::new(WrappedKeyEnvelope::default()),
+                sealed_manifest_b64: String::new(),
+                parent_outputs: Vec::new(),
+            })
+            .await
+            .expect("reject lease");
+        match runtime.outgoing.pop_front().expect("msg") {
+            NodeClientMessage::ShardFailed {
+                failure_kind: ShardFailureKind::NodePaused,
+                lease_id: 12,
+                ..
+            } => {}
+            other => panic!("expected NodePaused ShardFailed, got {other:?}"),
+        }
+
+        // Idle returns -> preemption clears; battery guard still preempts when on_battery=true.
+        probe.set_idle_secs(Some(400));
+        let (preempted2, user_idle2, _) = runtime.evaluate_politeness().await;
+        assert!(!preempted2);
+        assert!(user_idle2);
+
+        probe.set_on_battery(true);
+        let (preempted3, _, on_bat) = runtime.evaluate_politeness().await;
+        assert!(preempted3);
+        assert!(on_bat);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon, type IconName } from "./components/Icon";
 import { endBoot } from "./lib/bootSplash";
 import { bridge, isTauriRuntime, type ComputeBridge } from "./lib/bridge";
@@ -38,6 +38,17 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
   const [daemonError, setDaemonError] = useState<string | null>(null);
   const [themeChoice, setThemeChoice] = useState<ThemeChoice>(() => readStoredChoice());
   const [darkTheme, setDarkThemeState] = useState<DarkTheme>(() => readDarkTheme());
+  const sheetRef = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    const sheet = sheetRef.current;
+    if (!sheet) return;
+    if (typeof sheet.scrollTo === "function") {
+      sheet.scrollTo({ top: 0 });
+    } else {
+      sheet.scrollTop = 0;
+    }
+  }, [tab]);
 
   const refreshDaemon = useCallback(async () => {
     try {
@@ -185,7 +196,7 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
         </div>
       </aside>
 
-      <main className="sheet">
+      <main ref={sheetRef} className="sheet">
         {daemon && !daemon.running && (
           <div className="banner-wrap">
             <div className="ask" role="status">

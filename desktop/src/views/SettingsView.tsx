@@ -116,20 +116,26 @@ export function SettingsView({
             onChange={(e) => setFind(e.target.value)}
           />
         </label>
-        {shown.map((item) => {
-          const active = section === item.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              className={active ? "nav on" : "nav"}
-              aria-current={active ? "true" : undefined}
-              onClick={() => selectSection(item.id)}
-            >
-              {item.label}
-            </button>
-          );
-        })}
+        {shown.length === 0 ? (
+          <p className="t3" style={{ padding: "var(--sp-8)" }}>
+            No matching settings
+          </p>
+        ) : (
+          shown.map((item) => {
+            const active = section === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                className={active ? "nav on" : "nav"}
+                aria-current={active ? "true" : undefined}
+                onClick={() => selectSection(item.id)}
+              >
+                {item.label}
+              </button>
+            );
+          })
+        )}
       </div>
 
       <div className="r">

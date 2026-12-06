@@ -106,10 +106,16 @@ export function MachineView({
 
   if (!daemon || !draft) {
     return (
-      <div className="empty">
-        <h3>Loading machine policy…</h3>
-        <p>Inspecting local node daemon IPC and hardware capabilities.</p>
-      </div>
+      <>
+        <div className="ph">
+          <h1>This Machine</h1>
+          <span className="sub">Loading local node policy…</span>
+        </div>
+        <div className="empty">
+          <h3>Loading machine policy…</h3>
+          <p>Inspecting local node daemon IPC and hardware capabilities.</p>
+        </div>
+      </>
     );
   }
 

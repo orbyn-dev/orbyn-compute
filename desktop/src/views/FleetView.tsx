@@ -191,7 +191,7 @@ export function FleetView({
 
           {nodes.length === 0 && !error ? (
             <div className="empty">
-              <h4>No nodes registered yet</h4>
+              <h3>No nodes registered yet</h3>
               <p>
                 Initialize a machine as <span className="mono">node</span> or{" "}
                 <span className="mono">both</span> and start the daemon with{" "}

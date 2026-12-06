@@ -342,6 +342,11 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     expect(writeText).toHaveBeenCalledTimes(1);
 
     await userEvent.clear(findInput);
+    await userEvent.type(findInput, "zzzz");
+    expect(within(categories).getByText("No matching settings")).toBeInTheDocument();
+    expect(within(categories).queryByRole("button")).not.toBeInTheDocument();
+
+    await userEvent.clear(findInput);
     await userEvent.click(within(categories).getByRole("button", { name: "About" }));
     expect(screen.getByRole("heading", { level: 2, name: "About" })).toBeInTheDocument();
     expect(screen.getByText("Orbyn Compute")).toBeInTheDocument();
@@ -378,5 +383,64 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
       (await screen.findAllByText(/Daemon offline \(browser preview\)/i)).length,
     ).toBeGreaterThanOrEqual(1);
     expect(screen.queryByText(/IPC error/i)).not.toBeInTheDocument();
+  });
+
+  it("uses h3 headings in empty FleetView and JobsView states", async () => {
+    const online = makeDaemonStatus();
+    const bridgeEmpty = makeMockBridge(online);
+
+    const { unmount } = render(<FleetView daemon={online} bridgeApi={bridgeEmpty} />);
+    expect(
+      await screen.findByRole("heading", { level: 3, name: "No nodes registered yet" }),
+    ).toBeInTheDocument();
+    unmount();
+
+    render(<JobsView daemon={online} bridgeApi={bridgeEmpty} />);
+    expect(
+      await screen.findByRole("heading", { level: 3, name: "No local job keys found" }),
+    ).toBeInTheDocument();
+  });
+
+  it("resets sheet scroll position and transient view state when switching tabs", async () => {
+    const online = makeDaemonStatus();
+    const bridgeApi = makeMockBridge(online);
+    const scrollToSpy = vi.fn();
+    const { container } = render(<App bridgeApi={bridgeApi} />);
+
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "This Machine" }),
+    ).toBeInTheDocument();
+
+    const sheet = container.querySelector("main.sheet");
+    expect(sheet).not.toBeNull();
+    Object.defineProperty(sheet!, "scrollTo", {
+      configurable: true,
+      value: scrollToSpy,
+    });
+    scrollToSpy.mockClear();
+
+    await userEvent.click(screen.getByRole("button", { name: /^Settings$/i }));
+    expect(screen.getByRole("heading", { level: 1, name: "Settings" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 2, name: "Account" })).toBeInTheDocument();
+    expect(scrollToSpy).toHaveBeenLastCalledWith({ top: 0 });
+
+    // Enter a filter in Settings, switch to Jobs & Logs, then back to Settings to verify state resets.
+    const findInput = screen.getByLabelText("Find a setting");
+    await userEvent.type(findInput, "nonexistent");
+    expect(screen.getByText("No matching settings")).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: /Jobs & Logs/i }));
+    expect(await screen.findByRole("heading", { level: 1, name: "Jobs & Logs" })).toBeInTheDocument();
+    expect(scrollToSpy).toHaveBeenLastCalledWith({ top: 0 });
+
+    await userEvent.click(screen.getByRole("button", { name: /^Fleet$/i }));
+    expect(await screen.findByRole("heading", { level: 1, name: "Fleet" })).toBeInTheDocument();
+    expect(scrollToSpy).toHaveBeenLastCalledWith({ top: 0 });
+
+    await userEvent.click(screen.getByRole("button", { name: /^Settings$/i }));
+    expect(screen.getByLabelText("Find a setting")).toHaveValue("");
+    expect(screen.queryByText("No matching settings")).not.toBeInTheDocument();
+    expect(scrollToSpy).toHaveBeenLastCalledWith({ top: 0 });
+    expect(scrollToSpy).toHaveBeenCalledTimes(4);
   });
 });

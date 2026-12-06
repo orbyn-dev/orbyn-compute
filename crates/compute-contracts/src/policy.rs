@@ -5,11 +5,19 @@ use ts_rs::TS;
 
 /// Default policy schema version in `node-policy.toml`.
 pub const POLICY_SCHEMA_VERSION: u32 = 1;
+/// Default per-node concurrent lease cap.
+pub const DEFAULT_MAX_CONCURRENT_LEASES: u32 = 2;
+/// Maximum configurable concurrent leases per node.
+pub const MAX_CONCURRENT_LEASES_LIMIT: u32 = 64;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
 fn default_schema_version() -> u32 {
     POLICY_SCHEMA_VERSION
+}
+
+fn default_max_concurrent_leases() -> u32 {
+    DEFAULT_MAX_CONCURRENT_LEASES
 }
 
 fn default_allowed_politeness_modes() -> Vec<PolitenessMode> {
@@ -111,6 +119,8 @@ pub struct NodeCeiling {
     pub allow_bridge_network: bool,
     #[ts(type = "number")]
     pub max_job_timeout_secs: u64,
+    #[serde(default = "default_max_concurrent_leases")]
+    pub max_concurrent_leases: u32,
 }
 
 impl Default for NodeCeiling {
@@ -129,6 +139,7 @@ impl Default for NodeCeiling {
             max_sandbox: SandboxKind::Container,
             allow_bridge_network: false,
             max_job_timeout_secs: 1800,
+            max_concurrent_leases: default_max_concurrent_leases(),
         }
     }
 }
@@ -162,6 +173,8 @@ pub struct NodeBudget {
     pub free_vram_bytes: u64,
     #[ts(type = "number")]
     pub free_storage_bytes: u64,
+    #[serde(default = "default_max_concurrent_leases")]
+    pub max_concurrent_leases: u32,
 }
 
 impl Default for NodeBudget {
@@ -183,6 +196,7 @@ impl Default for NodeBudget {
             free_memory_bytes: 0,
             free_vram_bytes: 0,
             free_storage_bytes: 0,
+            max_concurrent_leases: default_max_concurrent_leases(),
         }
     }
 }

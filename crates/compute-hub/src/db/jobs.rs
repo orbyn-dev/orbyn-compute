@@ -4,9 +4,9 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use compute_contracts::{
-    JobListResponse, JobSpec, JobStatusResponse, JobSummaryView, LogsPageResponse,
-    SealedLogFrameView, ShardState, ShardStatusView, SubmitJobRequest, SubmitJobResponse,
-    WrappedKeyEnvelope,
+    DeviceRole, JobListResponse, JobPriority, JobSpec, JobState, JobStatusResponse, JobSummaryView,
+    LogsPageResponse, NodeStatus, QueueStatusResponse, SealedLogFrameView, ShardState,
+    ShardStatusView, SubmitJobRequest, SubmitJobResponse, WrappedKeyEnvelope,
 };
 use compute_core::scheduler::admit_job;
 use sqlx::{PgPool, Postgres, Transaction};
@@ -14,8 +14,9 @@ use uuid::Uuid;
 
 use super::{
     ActiveCancelTarget, failure_policy_str, job_kind_str, job_state_str, list_account_nodes,
-    parse_failure_policy, parse_job_kind, parse_job_state, parse_priority, parse_retry_policy,
-    parse_shard_state, priority_str, retry_policy_str, shard_state_str,
+    load_active_shard_reservations, parse_failure_policy, parse_job_kind, parse_job_state,
+    parse_priority, parse_retry_policy, parse_shard_state, priority_str, retry_policy_str,
+    shard_state_str,
 };
 use crate::error::HubError;
 
@@ -154,13 +155,25 @@ fn validate_submission_keys(
     Ok(())
 }
 
-/// Admits and persists a new compute job, or replays an existing one matching `(account_id, idempotency_key)`.
-/// Returns `(response, is_new)`.
+/// Admits and persists a new compute job with default queue cap (`64`), or replays an existing
+/// one matching `(account_id, idempotency_key)`. Returns `(response, is_new)`.
 pub async fn submit_job(
     pool: &PgPool,
     account_id: &str,
     submitter_device_id: &str,
     req: SubmitJobRequest,
+) -> Result<(SubmitJobResponse, bool), HubError> {
+    submit_job_with_limit(pool, account_id, submitter_device_id, req, 64).await
+}
+
+/// Admits and persists a new compute job enforcing `max_queued_jobs` backpressure, or replays an
+/// existing one matching `(account_id, idempotency_key)`. Returns `(response, is_new)`.
+pub async fn submit_job_with_limit(
+    pool: &PgPool,
+    account_id: &str,
+    submitter_device_id: &str,
+    req: SubmitJobRequest,
+    max_queued_jobs: u32,
 ) -> Result<(SubmitJobResponse, bool), HubError> {
     if let Some(key) = req.job.idempotency_key.as_deref()
         && let Some(replayed) = find_replayed_job(pool, account_id, key).await?
@@ -229,19 +242,49 @@ pub async fn submit_job(
 
     let mut tx: Transaction<'_, Postgres> = pool.begin().await?;
 
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(account_id)
+        .execute(&mut *tx)
+        .await?;
+
+    if let Some(key) = job.idempotency_key.as_deref()
+        && let Some(replayed) = find_replayed_job(pool, account_id, key).await?
+    {
+        return Ok((replayed, false));
+    }
+
+    let queued_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::BIGINT
+         FROM jobs
+         WHERE account_id = $1
+           AND state IN ('waiting_for_node', 'queued')",
+    )
+    .bind(account_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if queued_count >= i64::from(max_queued_jobs.max(1)) {
+        return Err(HubError::QueueFull {
+            queued: u32::try_from(queued_count).unwrap_or(u32::MAX),
+            max: max_queued_jobs.max(1),
+            retry_after_secs: 5,
+        });
+    }
+
     let insert_job = sqlx::query(
         "INSERT INTO jobs (
-             id, account_id, submitter_device_id, kind, priority, retry_policy, failure_policy,
-             queue_timeout_secs, state, manifest_digest_json, sealed_manifest,
-             wrapped_keys_json, wrapped_key_recipients, idempotency_key, waiting_deadline_at
+             id, account_id, submitter_device_id, kind, priority, priority_rank,
+             retry_policy, failure_policy, queue_timeout_secs, state,
+             manifest_digest_json, sealed_manifest, wrapped_keys_json,
+             wrapped_key_recipients, idempotency_key, waiting_deadline_at
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
     )
     .bind(&job.job_id)
     .bind(account_id)
     .bind(submitter_device_id)
     .bind(job_kind_str(job.kind))
     .bind(priority_str(job.priority))
+    .bind(i16::from(job.priority.rank()))
     .bind(retry_policy_str(job.retry_policy))
     .bind(failure_policy_str(job.failure_policy))
     .bind(i64::try_from(job.queue_timeout_secs).unwrap_or(i64::MAX))
@@ -595,6 +638,143 @@ pub async fn get_job_logs(
         next_cursor: if has_more { last_id } else { None },
         has_more,
     })
+}
+
+/// Updates the priority of a non-terminal job and returns its refreshed [`JobStatusResponse`].
+pub async fn update_job_priority(
+    pool: &PgPool,
+    account_id: &str,
+    job_id: &str,
+    priority: JobPriority,
+) -> Result<JobStatusResponse, HubError> {
+    let mut tx = pool.begin().await?;
+    let state_raw: Option<String> =
+        sqlx::query_scalar("SELECT state FROM jobs WHERE id = $1 AND account_id = $2 FOR UPDATE")
+            .bind(job_id)
+            .bind(account_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+    let state = parse_job_state(&state_raw.ok_or(HubError::NotFound)?)?;
+    if matches!(
+        state,
+        JobState::Completed | JobState::Failed | JobState::Cancelled | JobState::TimedOut
+    ) {
+        return Err(HubError::BadRequest(
+            "cannot change priority of a completed or terminal job".into(),
+        ));
+    }
+
+    sqlx::query(
+        "UPDATE jobs
+         SET priority = $3,
+             priority_rank = $4
+         WHERE id = $1 AND account_id = $2",
+    )
+    .bind(job_id)
+    .bind(account_id)
+    .bind(priority_str(priority))
+    .bind(i16::from(priority.rank()))
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    get_job_status(pool, account_id, job_id).await
+}
+
+/// Computes the account's live queue metrics, pause state, and worker slot capacity.
+pub async fn get_queue_status(
+    pool: &PgPool,
+    account_id: &str,
+    max_queued_jobs: u32,
+    live_device_ids: &HashSet<String>,
+) -> Result<QueueStatusResponse, HubError> {
+    let paused: bool = sqlx::query_scalar(
+        "SELECT COALESCE(
+            (SELECT paused FROM account_queue_state WHERE account_id = $1),
+            FALSE
+         )",
+    )
+    .bind(account_id)
+    .fetch_one(pool)
+    .await?;
+
+    let queued_jobs: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::BIGINT
+         FROM jobs
+         WHERE account_id = $1
+           AND state IN ('waiting_for_node', 'queued')",
+    )
+    .bind(account_id)
+    .fetch_one(pool)
+    .await?;
+
+    let (queued_shards, running_shards): (i64, i64) = sqlx::query_as(
+        "SELECT
+            COUNT(*) FILTER (WHERE s.state IN ('waiting_for_node', 'queued'))::BIGINT,
+            COUNT(*) FILTER (WHERE s.state IN ('leased', 'staging', 'running', 'uploading'))::BIGINT
+         FROM shards s
+         JOIN jobs j ON j.id = s.job_id
+         WHERE j.account_id = $1",
+    )
+    .bind(account_id)
+    .fetch_one(pool)
+    .await?;
+
+    let nodes = list_account_nodes(pool, account_id).await?;
+    let reservations = load_active_shard_reservations(pool, account_id).await?;
+
+    let mut active_nodes: u32 = 0;
+    let mut total_node_slots: u32 = 0;
+    let mut used_node_slots: u32 = 0;
+    for node in nodes {
+        if live_device_ids.contains(&node.device_id)
+            && node.status == NodeStatus::Ready
+            && node.role != DeviceRole::Client
+            && node.budget.sharing_enabled
+        {
+            active_nodes = active_nodes.saturating_add(1);
+            total_node_slots =
+                total_node_slots.saturating_add(node.budget.max_concurrent_leases.max(1));
+            if let Some(res) = reservations.get(&node.device_id) {
+                used_node_slots = used_node_slots.saturating_add(res.active_leases);
+            }
+        }
+    }
+
+    Ok(QueueStatusResponse {
+        paused,
+        max_queued_jobs,
+        queued_jobs: u32::try_from(queued_jobs).unwrap_or(u32::MAX),
+        queued_shards: u32::try_from(queued_shards).unwrap_or(u32::MAX),
+        running_shards: u32::try_from(running_shards).unwrap_or(u32::MAX),
+        active_nodes,
+        total_node_slots,
+        used_node_slots,
+    })
+}
+
+/// Persists `paused` in `account_queue_state` and returns the refreshed [`QueueStatusResponse`].
+pub async fn set_queue_paused(
+    pool: &PgPool,
+    account_id: &str,
+    paused: bool,
+    max_queued_jobs: u32,
+    live_device_ids: &HashSet<String>,
+) -> Result<QueueStatusResponse, HubError> {
+    sqlx::query(
+        "INSERT INTO account_queue_state (account_id, paused, updated_at)
+         VALUES ($1, $2, now())
+         ON CONFLICT (account_id) DO UPDATE
+         SET paused = EXCLUDED.paused,
+             updated_at = now()",
+    )
+    .bind(account_id)
+    .bind(paused)
+    .execute(pool)
+    .await?;
+
+    get_queue_status(pool, account_id, max_queued_jobs, live_device_ids).await
 }
 
 #[cfg(test)]

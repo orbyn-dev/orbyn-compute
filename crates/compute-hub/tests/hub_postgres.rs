@@ -15,9 +15,10 @@ use compute_contracts::{
     ActiveLeaseRef, CasDigest, CasMissingRequest, CasMissingResponse, DeviceRole, FailurePolicy,
     JobKind, JobListResponse, JobPriority, JobSpec, JobState, JobStatusResponse, LogsPageResponse,
     NodeBudget, NodeCapabilities, NodeClientMessage, NodeConnectProof, NodeControlAction,
-    NodeListResponse, NodeServerMessage, NodeStatus, PolitenessMode, RemoteBudgetUpdateRequest,
-    RemoteNodeControlRequest, RetryPolicy, SandboxKind, ShardConstraints, ShardEdge, ShardSpec,
-    ShardState, SubmitJobRequest, SubmitJobResponse, WrappedKeyEnvelope,
+    NodeListResponse, NodeServerMessage, NodeStatus, PolitenessMode, QueueStatusResponse,
+    RemoteBudgetUpdateRequest, RemoteNodeControlRequest, RetryPolicy, SandboxKind,
+    ShardConstraints, ShardEdge, ShardSpec, ShardState, SubmitJobRequest, SubmitJobResponse,
+    UpdateJobPriorityRequest, WrappedKeyEnvelope,
 };
 use compute_crypto::{DeviceKeys, MAX_CHUNK_BYTES, sign_connect_proof};
 use compute_hub::{
@@ -84,7 +85,7 @@ async fn setup_clean_db() -> (String, PgPool) {
     let pool = connect_pool(&cfg).await.expect("connect pool");
     migrate(&pool).await.expect("migrate");
     sqlx::query(
-        "TRUNCATE nodes, jobs, cas_objects, cas_scoped_objects, shard_duration_stats, action_cache RESTART IDENTITY CASCADE",
+        "TRUNCATE nodes, jobs, account_queue_state, cas_objects, cas_scoped_objects, shard_duration_stats, action_cache RESTART IDENTITY CASCADE",
     )
     .execute(&pool)
     .await
@@ -166,6 +167,7 @@ fn ready_budget(sharing_enabled: bool) -> NodeBudget {
         free_memory_bytes: 32 * GIB,
         free_vram_bytes: 0,
         free_storage_bytes: 100 * GIB,
+        ..NodeBudget::default()
     }
 }
 
@@ -479,6 +481,7 @@ async fn submission_admission_idempotency_and_waiting_for_node_wakeup() {
         .bearer_auth("tok-laptop")
         .json(&RemoteBudgetUpdateRequest {
             budget: ready_budget(true),
+            max_concurrent_leases: None,
         })
         .send()
         .await
@@ -1261,7 +1264,10 @@ async fn reconnect_after_startup_grace_keeps_unexpired_lease_and_offline_budget_
     let budget_resp = client
         .put(format!("{}/v1/nodes/n1/budget", hub.base_url))
         .bearer_auth("tok-laptop")
-        .json(&compute_contracts::RemoteBudgetUpdateRequest { budget: inflated })
+        .json(&compute_contracts::RemoteBudgetUpdateRequest {
+            budget: inflated,
+            max_concurrent_leases: None,
+        })
         .send()
         .await
         .expect("put budget");
@@ -2127,4 +2133,246 @@ async fn node_registration_and_heartbeat_rename_update_name_and_telemetry() {
     assert_eq!(n3.name, "studio-m4-pro");
 
     let _ = ws.close(None).await;
+}
+
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn unit7_queue_backpressure_429_priority_pause_resume_and_node_lease_cap() {
+    let _guard = db_guard().lock().await;
+    let (url, pool) = setup_clean_db().await;
+    let mut cfg = test_config(url, temp_cas_dir("unit7-queue"));
+    cfg.max_queued_jobs = 3;
+    let hub = start_hub_with_config(cfg, pool.clone()).await;
+    let client = reqwest::Client::new();
+
+    let _sub = register_device(&hub.verifier, "tok-sub", "acct-1", "laptop-1");
+    let n1_keys = register_device(&hub.verifier, "tok-n1", "acct-1", "n1");
+    let mut n1_budget = ready_budget(true);
+    n1_budget.max_concurrent_leases = 1;
+    let (mut ws1, _, _) = connect_and_auth_node(
+        &hub,
+        "tok-n1",
+        "acct-1",
+        "n1",
+        &n1_keys,
+        DeviceRole::Node,
+        n1_budget,
+        vec![],
+    )
+    .await;
+
+    // 1. Pause queue first so submissions stay queued while we test priority, backpressure, and pause/resume.
+    let paused_status: QueueStatusResponse = client
+        .post(format!("{}/v1/queue/pause", hub.base_url))
+        .bearer_auth("tok-sub")
+        .send()
+        .await
+        .expect("pause queue")
+        .json()
+        .await
+        .expect("paused json");
+    assert!(paused_status.paused);
+    assert_eq!(paused_status.max_queued_jobs, 3);
+    assert_eq!(paused_status.active_nodes, 1);
+    assert_eq!(paused_status.total_node_slots, 1);
+
+    let submit_job = |job_id: &str, priority: JobPriority, shard_ids: Vec<&str>| {
+        let shards = shard_ids
+            .into_iter()
+            .enumerate()
+            .map(|(i, sid)| ShardSpec {
+                shard_id: sid.to_owned(),
+                shard_index: u32::try_from(i).unwrap_or(0),
+                estimated_ms: 100,
+                ..ShardSpec::default()
+            })
+            .collect();
+        SubmitJobRequest {
+            job: JobSpec {
+                job_id: job_id.to_owned(),
+                kind: JobKind::Fanout,
+                priority,
+                queue_timeout_secs: 60,
+                wrapped_key_recipients: vec!["n1".into()],
+                shards,
+                ..JobSpec::default()
+            },
+            wrapped_keys: vec![WrappedKeyEnvelope {
+                device_id: "n1".into(),
+                ephemeral_public: "ZXBo".into(),
+                ciphertext: "ct-n1".into(),
+                sender_signing_key: "c2s".into(),
+                signature: "c2ln".into(),
+            }],
+            sealed_manifest: "bWFuaWZlc3Q".into(),
+        }
+    };
+
+    // Submit 3 jobs across priorities up to max_queued_jobs=3.
+    let r_bg = client
+        .post(format!("{}/v1/jobs", hub.base_url))
+        .bearer_auth("tok-sub")
+        .json(&submit_job("job-bg", JobPriority::Background, vec!["s-bg"]))
+        .send()
+        .await
+        .expect("submit bg");
+    assert_eq!(r_bg.status(), StatusCode::CREATED);
+
+    let r_batch = client
+        .post(format!("{}/v1/jobs", hub.base_url))
+        .bearer_auth("tok-sub")
+        .json(&submit_job(
+            "job-batch",
+            JobPriority::Batch,
+            vec!["s-batch-1", "s-batch-2"],
+        ))
+        .send()
+        .await
+        .expect("submit batch");
+    assert_eq!(r_batch.status(), StatusCode::CREATED);
+
+    let r_promote = client
+        .post(format!("{}/v1/jobs", hub.base_url))
+        .bearer_auth("tok-sub")
+        .json(&submit_job(
+            "job-urgent",
+            JobPriority::Background,
+            vec!["s-urgent"],
+        ))
+        .send()
+        .await
+        .expect("submit urgent");
+    assert_eq!(r_promote.status(), StatusCode::CREATED);
+
+    // 4th queued job must hit 429 Too Many Requests with Retry-After: 5.
+    let r_overflow = client
+        .post(format!("{}/v1/jobs", hub.base_url))
+        .bearer_auth("tok-sub")
+        .json(&submit_job(
+            "job-overflow",
+            JobPriority::Interactive,
+            vec!["s-over"],
+        ))
+        .send()
+        .await
+        .expect("submit overflow");
+    assert_eq!(r_overflow.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        r_overflow
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok()),
+        Some("5")
+    );
+    let err_json: compute_contracts::ApiError = r_overflow.json().await.expect("429 api error");
+    assert_eq!(err_json.code, "queue_full");
+    assert!(
+        err_json.message.contains("3/3 queued jobs"),
+        "{}",
+        err_json.message
+    );
+
+    // While queue is paused, n1 receives NO LeaseAssign even after sweep ticks.
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    let queue_mid: QueueStatusResponse = client
+        .get(format!("{}/v1/queue", hub.base_url))
+        .bearer_auth("tok-sub")
+        .send()
+        .await
+        .expect("get queue")
+        .json()
+        .await
+        .expect("queue json");
+    assert!(queue_mid.paused);
+    assert_eq!(queue_mid.queued_jobs, 3);
+    assert_eq!(queue_mid.queued_shards, 4);
+    assert_eq!(queue_mid.running_shards, 0);
+
+    // Promote job-urgent from Background -> Interactive via POST /v1/jobs/{id}/priority.
+    let promoted: JobStatusResponse = client
+        .post(format!("{}/v1/jobs/job-urgent/priority", hub.base_url))
+        .bearer_auth("tok-sub")
+        .json(&UpdateJobPriorityRequest {
+            priority: JobPriority::Interactive,
+        })
+        .send()
+        .await
+        .expect("promote job")
+        .json()
+        .await
+        .expect("promoted json");
+    assert_eq!(promoted.priority, JobPriority::Interactive);
+
+    // Resume queue -> scheduler wakes immediately and dispatches ONLY ONE lease (max_concurrent_leases=1),
+    // and that first lease MUST be `job-urgent` (`s-urgent`).
+    let resumed: QueueStatusResponse = client
+        .post(format!("{}/v1/queue/resume", hub.base_url))
+        .bearer_auth("tok-sub")
+        .send()
+        .await
+        .expect("resume queue")
+        .json()
+        .await
+        .expect("resumed json");
+    assert!(!resumed.paused);
+
+    let first_assign = tokio::time::timeout(Duration::from_secs(3), next_ws_msg(&mut ws1))
+        .await
+        .expect("first assign");
+    let (lease1, job1, shard1) = match first_assign {
+        NodeServerMessage::LeaseAssign {
+            lease, job, shard, ..
+        } => (*lease, *job, *shard),
+        other => panic!("expected first LeaseAssign, got {other:?}"),
+    };
+    assert_eq!(job1.job_id, "job-urgent");
+    assert_eq!(shard1.shard_id, "s-urgent");
+
+    // Because n1.budget.max_concurrent_leases == 1, no 2nd LeaseAssign arrives while lease1 is active!
+    let extra = tokio::time::timeout(Duration::from_millis(250), next_ws_msg(&mut ws1)).await;
+    assert!(
+        extra.is_err(),
+        "worker must not receive >1 concurrent lease"
+    );
+
+    // Complete lease1 -> next dispatched shard must be from `job-batch` (Batch > Background).
+    for st in [
+        ShardState::Staging,
+        ShardState::Running,
+        ShardState::Uploading,
+    ] {
+        send_ws_msg(
+            &mut ws1,
+            &NodeClientMessage::ShardProgress {
+                job_id: lease1.job_id.clone(),
+                shard_id: lease1.shard_id.clone(),
+                lease_id: lease1.lease_id,
+                state: st,
+            },
+        )
+        .await;
+    }
+    send_ws_msg(
+        &mut ws1,
+        &NodeClientMessage::ShardCompleted {
+            job_id: lease1.job_id.clone(),
+            shard_id: lease1.shard_id.clone(),
+            lease_id: lease1.lease_id,
+            output_digest: None,
+            duration_ms: 40,
+        },
+    )
+    .await;
+
+    let second_assign = tokio::time::timeout(Duration::from_secs(3), next_ws_msg(&mut ws1))
+        .await
+        .expect("second assign");
+    match second_assign {
+        NodeServerMessage::LeaseAssign { job, .. } => {
+            assert_eq!(job.job_id, "job-batch");
+        }
+        other => panic!("expected second LeaseAssign for job-batch, got {other:?}"),
+    }
+
+    let _ = ws1.close(None).await;
 }

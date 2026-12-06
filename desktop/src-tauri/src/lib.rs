@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use compute_contracts::{
-    AuthStatusView, CacheStatusView, DaemonStatusView, DeviceRole, JobStatusResponse,
+    AuthStatusView, CacheStatusView, DaemonStatusView, DeviceRole, JobPriority, JobStatusResponse,
     LocalIpcRequest, LocalIpcResponse, NodeBudget, NodeControlAction, NodeListResponse,
-    NodePolicyFile, NodeStatus,
+    NodePolicyFile, NodeStatus, QueueStatusResponse,
 };
 use compute_crypto::JobKey;
 use compute_node::cache::CasStore;
@@ -720,6 +720,38 @@ async fn cancel_job(job_id: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn get_queue_status() -> Result<QueueStatusResponse, String> {
+    let Some(hub) = load_optional_hub_client(&default_config_dir())? else {
+        return Ok(QueueStatusResponse::default());
+    };
+    hub.get_queue_status().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn pause_queue() -> Result<QueueStatusResponse, String> {
+    let hub = load_hub_client(&default_config_dir())?;
+    hub.pause_queue().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn resume_queue() -> Result<QueueStatusResponse, String> {
+    let hub = load_hub_client(&default_config_dir())?;
+    hub.resume_queue().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_job_priority(
+    job_id: String,
+    priority: JobPriority,
+) -> Result<JobStatusResponse, String> {
+    let job_id = validate_id("job_id", &job_id)?;
+    let hub = load_hub_client(&default_config_dir())?;
+    hub.set_job_priority(job_id, priority)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn get_mcp_config() -> McpConfigSnippet {
     let json = serde_json::json!({
         "mcpServers": {
@@ -923,6 +955,10 @@ pub fn run() {
             get_job_status,
             get_job_logs,
             cancel_job,
+            get_queue_status,
+            pause_queue,
+            resume_queue,
+            set_job_priority,
             get_mcp_config,
         ])
         .menu(app_menu)
@@ -1348,6 +1384,11 @@ mod tests {
                 .await
                 .expect_err("cancel_job must reject invalid job_id");
             assert!(err_cancel.contains("invalid job_id"), "{err_cancel}");
+
+            let err_prio = set_job_priority(bad.to_string(), JobPriority::Interactive)
+                .await
+                .expect_err("set_job_priority must reject invalid job_id");
+            assert!(err_prio.contains("invalid job_id"), "{err_prio}");
         }
     }
 

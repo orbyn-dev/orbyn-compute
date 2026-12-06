@@ -519,4 +519,46 @@ mod tests {
                 .contains_key("device_name")
         );
     }
+
+    #[test]
+    fn unit7_queue_priority_and_concurrency_cap_serde_compat() {
+        let ceiling: NodeCeiling = serde_json::from_str("{}").expect("empty ceiling");
+        assert_eq!(ceiling.max_concurrent_leases, DEFAULT_MAX_CONCURRENT_LEASES);
+
+        let budget: NodeBudget = serde_json::from_str("{}").expect("empty budget");
+        assert_eq!(budget.max_concurrent_leases, DEFAULT_MAX_CONCURRENT_LEASES);
+
+        assert_eq!(JobPriority::Background.rank(), 0);
+        assert_eq!(JobPriority::Batch.rank(), 1);
+        assert_eq!(JobPriority::Interactive.rank(), 2);
+        assert!(JobPriority::Interactive > JobPriority::Batch);
+        assert!(JobPriority::Batch > JobPriority::Background);
+
+        let normal_alias: JobPriority = serde_json::from_str(r#""normal""#).expect("normal alias");
+        assert_eq!(normal_alias, JobPriority::Batch);
+        let urgent_alias: JobPriority = serde_json::from_str(r#""urgent""#).expect("urgent alias");
+        assert_eq!(urgent_alias, JobPriority::Interactive);
+
+        let queue_status: QueueStatusResponse =
+            serde_json::from_str("{}").expect("default queue status");
+        assert_eq!(queue_status, QueueStatusResponse::default());
+
+        let prio_req = UpdateJobPriorityRequest {
+            priority: JobPriority::Interactive,
+        };
+        let prio_json = serde_json::to_string(&prio_req).expect("serialize");
+        assert_eq!(
+            serde_json::from_str::<UpdateJobPriorityRequest>(&prio_json).expect("roundtrip"),
+            prio_req
+        );
+
+        let remote_val =
+            serde_json::to_value(RemoteBudgetUpdateRequest::default()).expect("remote val");
+        assert!(
+            !remote_val
+                .as_object()
+                .expect("object")
+                .contains_key("max_concurrent_leases")
+        );
+    }
 }

@@ -11,8 +11,8 @@ use chrono::Utc;
 use compute_contracts::{
     ApiError, CasMissingRequest, CasMissingResponse, DeviceRole, JobListResponse,
     JobStatusResponse, LogsPageResponse, NodeControlAction, NodeListResponse, NodeServerMessage,
-    NodeStatus, RegisterScopedWorkerRequest, RemoteBudgetUpdateRequest, RemoteNodeControlRequest,
-    ScopedWorkerView, SubmitJobRequest,
+    NodeStatus, QueueStatusResponse, RegisterScopedWorkerRequest, RemoteBudgetUpdateRequest,
+    RemoteNodeControlRequest, ScopedWorkerView, SubmitJobRequest, UpdateJobPriorityRequest,
 };
 use compute_crypto::{MAX_CHUNK_BYTES, verify_scoped_worker_cert};
 use serde::Deserialize;
@@ -50,7 +50,11 @@ pub fn router(state: HubState) -> Router {
         .route("/v1/jobs", get(list_jobs).post(submit_job))
         .route("/v1/jobs/{id}", get(get_job))
         .route("/v1/jobs/{id}/cancel", post(cancel_job))
+        .route("/v1/jobs/{id}/priority", post(set_job_priority))
         .route("/v1/jobs/{id}/logs", get(get_job_logs))
+        .route("/v1/queue", get(get_queue_status))
+        .route("/v1/queue/pause", post(pause_queue))
+        .route("/v1/queue/resume", post(resume_queue))
         .route("/v1/nodes", get(list_nodes))
         .route("/v1/nodes/{id}/control", post(control_node))
         .route("/v1/nodes/{id}/budget", put(update_node_budget))
@@ -153,8 +157,14 @@ async fn submit_job(
         touch_hashes.extend(shard.constraints.cache_affinity_digests.iter().cloned());
     }
 
-    let (resp, is_new) =
-        db::submit_job(&state.pool, &session.account_id, &session.device_id, req).await?;
+    let (resp, is_new) = db::submit_job_with_limit(
+        &state.pool,
+        &session.account_id,
+        &session.device_id,
+        req,
+        state.config.max_queued_jobs,
+    )
+    .await?;
 
     if is_new {
         let _ = state
@@ -203,6 +213,66 @@ async fn cancel_job(
 ) -> Result<Json<JobStatusResponse>, HubError> {
     let (status, targets) = db::cancel_job(&state.pool, &session.account_id, &job_id).await?;
     state.live_nodes.send_cancellations(&targets);
+    state.notify_scheduler();
+    Ok(Json(status))
+}
+
+async fn set_job_priority(
+    State(state): State<HubState>,
+    AuthUser(session): AuthUser,
+    Path(job_id): Path<String>,
+    JsonBody(req): JsonBody<UpdateJobPriorityRequest>,
+) -> Result<Json<JobStatusResponse>, HubError> {
+    let status =
+        db::update_job_priority(&state.pool, &session.account_id, &job_id, req.priority).await?;
+    state.notify_scheduler();
+    Ok(Json(status))
+}
+
+async fn get_queue_status(
+    State(state): State<HubState>,
+    AuthUser(session): AuthUser,
+) -> Result<Json<QueueStatusResponse>, HubError> {
+    let live_ids = state.live_nodes.connected_device_ids();
+    let status = db::get_queue_status(
+        &state.pool,
+        &session.account_id,
+        state.config.max_queued_jobs,
+        &live_ids,
+    )
+    .await?;
+    Ok(Json(status))
+}
+
+async fn pause_queue(
+    State(state): State<HubState>,
+    AuthUser(session): AuthUser,
+) -> Result<Json<QueueStatusResponse>, HubError> {
+    let live_ids = state.live_nodes.connected_device_ids();
+    let status = db::set_queue_paused(
+        &state.pool,
+        &session.account_id,
+        true,
+        state.config.max_queued_jobs,
+        &live_ids,
+    )
+    .await?;
+    Ok(Json(status))
+}
+
+async fn resume_queue(
+    State(state): State<HubState>,
+    AuthUser(session): AuthUser,
+) -> Result<Json<QueueStatusResponse>, HubError> {
+    let live_ids = state.live_nodes.connected_device_ids();
+    let status = db::set_queue_paused(
+        &state.pool,
+        &session.account_id,
+        false,
+        state.config.max_queued_jobs,
+        &live_ids,
+    )
+    .await?;
     state.notify_scheduler();
     Ok(Json(status))
 }
@@ -282,6 +352,9 @@ async fn update_node_budget(
         return Err(HubError::ClientCannotShare);
     }
     let mut forwarded = req.budget;
+    if let Some(max_leases) = req.max_concurrent_leases {
+        forwarded.max_concurrent_leases = max_leases;
+    }
     if node.role == DeviceRole::Client {
         forwarded.sharing_enabled = false;
     }

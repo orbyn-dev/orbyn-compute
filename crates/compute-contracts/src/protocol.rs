@@ -464,6 +464,32 @@ pub struct RemoteNodeControlRequest {
 #[ts(export)]
 pub struct RemoteBudgetUpdateRequest {
     pub budget: NodeBudget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub max_concurrent_leases: Option<u32>,
+}
+
+/// `GET /v1/queue`, `POST /v1/queue/pause`, and `POST /v1/queue/resume` response.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct QueueStatusResponse {
+    pub paused: bool,
+    pub max_queued_jobs: u32,
+    pub queued_jobs: u32,
+    pub queued_shards: u32,
+    pub running_shards: u32,
+    pub active_nodes: u32,
+    pub total_node_slots: u32,
+    pub used_node_slots: u32,
+}
+
+/// `POST /v1/jobs/{id}/priority` request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct UpdateJobPriorityRequest {
+    pub priority: JobPriority,
 }
 
 /// `POST /v1/workers/scoped` request registering a trusted-device-signed compute-only worker.

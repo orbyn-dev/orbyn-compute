@@ -136,7 +136,8 @@ Each machine chooses its role **locally during install** (stored in local config
 **Compute Hub Postgres schema (separate database from `orbyn-engine`):**
 
 - `nodes (device_id PK, account_id, name, platform, role, status, capabilities_json, active_budget_json, last_heartbeat_at, session_checked_at)`
-- `jobs (id PK, account_id, submitter_device_id, kind, priority, retry_policy, failure_policy, queue_timeout_secs, state, manifest_digest, wrapped_key_recipients, idempotency_key, created_at, completed_at)` — `kind IN ('single', 'fanout', 'dag')`; `retry_policy IN ('idempotent', 'at_most_once')` (default `'idempotent'`); `failure_policy IN ('fail_fast', 'continue_on_error')` (default `'fail_fast'`); unique index on `(account_id, idempotency_key) WHERE idempotency_key IS NOT NULL`.
+- `jobs (id PK, account_id, submitter_device_id, kind, priority, priority_rank, retry_policy, failure_policy, queue_timeout_secs, state, manifest_digest, wrapped_key_recipients, idempotency_key, created_at, completed_at)` — `kind IN ('single', 'fanout', 'dag')`; `retry_policy IN ('idempotent', 'at_most_once')` (default `'idempotent'`); `failure_policy IN ('fail_fast', 'continue_on_error')` (default `'fail_fast'`); `priority IN ('background', 'batch', 'interactive')` (`priority_rank` `0/1/2`); unique index on `(account_id, idempotency_key) WHERE idempotency_key IS NOT NULL`.
+- `account_queue_state (account_id PK, paused, updated_at)` — per-account queue pause flag toggled by `/v1/queue/pause` and `/v1/queue/resume`.
 - `shards (id PK, job_id FK, shard_index, state, constraints_json, deps_remaining_count, estimated_ms, attempt, max_attempts, lease_id, assigned_device_id, output_digest, exit_code)` — `state IN ('waiting_for_node', 'queued', 'leased', 'staging', 'running', 'uploading', 'completed', 'failed', 'skipped', 'unknown_outcome', 'cancelled', 'timed_out')`.
 - `shard_edges (job_id, parent_shard_id, child_shard_id, PK(job_id, parent_shard_id, child_shard_id))`
 - `leases (lease_id PK, shard_id FK, device_id FK, expires_at, released_at)` — monotonic UUIDv7/sequence fencing token checked on every progress/log/completion write.
@@ -145,6 +146,7 @@ Each machine chooses its role **locally during install** (stored in local config
 
 **Submission admission & offline-node routing:**
 
+- **Admission backpressure (`COMPUTE_MAX_QUEUED_JOBS`):** Before inserting a new job (`POST /v1/jobs`), Hub counts pending/queued jobs (`waiting_for_node` + `queued`) for that `account_id`; if `>= max_queued_jobs` (default `64`), Hub rejects with HTTP `429 Too Many Requests` (`Retry-After: 5`).
 - Before queueing, Hub checks registered `node`/`both` devices for the account against the job's hard constraints (`os`, `arch`, `gpu`, `min_ram`, `sandbox`, or pinned `--node`). If **zero registered nodes can ever match**, Hub rejects immediately with `400 no_capable_node`.
 - If capable nodes exist (or a pinned `--node` is named) but **all matching nodes are currently `Offline`, `Paused`, or in `disk_pressure`**:
   - When `queue_timeout_secs == 0` (`--no-wait`), Hub fails fast with `503 matching_nodes_offline` listing the matching node names and states.
@@ -152,8 +154,8 @@ Each machine chooses its role **locally during install** (stored in local config
 
 **Scheduling algorithm (`compute-core::scheduler`):**
 
-1. **Dequeuing:** Hub claims ready shards (`state = 'queued' AND deps_remaining_count = 0`) in strict priority order (`interactive` > `batch` > `background`), ordered by **`estimated_ms DESC` (Longest Processing Time first)** using `FOR UPDATE SKIP LOCKED`.
-2. **Filter (hard constraints):** Node must be `Ready`, `role IN ('node', 'both')`, `sharing_enabled = true`, not `disk_pressure`, **`device_id IN job.wrapped_key_recipients`** (so a node paired *after* job submission is never handed a shard it cannot decrypt), and matching OS/arch/runtime/GPU/VRAM/sandbox/free-RAM/free-CPU/free-storage.
+1. **Dequeuing:** When the account's queue is not paused (`account_queue_state.paused = false`), Hub claims ready shards (`state = 'queued' AND deps_remaining_count = 0`) in priority + FIFO + LPT order (`priority_rank DESC, created_at ASC, estimated_ms DESC`) using `FOR UPDATE SKIP LOCKED`.
+2. **Filter (hard constraints):** Node must be `Ready`, `role IN ('node', 'both')`, `sharing_enabled = true`, not `disk_pressure`, **`active_lease_count < budget.max_concurrent_leases`** (default `2`, clamped `1..=64`, also enforced locally by `compute-node`), **`device_id IN job.wrapped_key_recipients`** (so a node paired *after* job submission is never handed a shard it cannot decrypt), and matching OS/arch/runtime/GPU/VRAM/sandbox/free-RAM/free-CPU/free-storage.
 3. **Score (soft ranking):**
    - `+100` warm cache affinity (node already holds input root or dependency digests in its local CAS report),
    - `+40` node tier (`dedicated` > `idle-only` currently idle > `shared`, avoiding battery laptops unless pinned),
@@ -228,7 +230,7 @@ stateDiagram-v2
 - `orbyn-compute node init --role node|both --mode dedicated|shared|idle-only --cpu <N|%> --ram <size> --storage <size> --min-free-disk <size> --sandbox container|process`
 - `orbyn-compute node limits show | set ...` (`--ceiling` required locally to raise hard caps)
 - `orbyn-compute share on|off`, `node start|pause|drain|rename <name>`, `service install|uninstall|status|logs`, `cache status|prune`
-- `orbyn-compute nodes`, `run [--os ...] [--gpu ...] [--node ...] [--sync .] -- <cmd...>`, `fanout ...`, `dag ...`, `jobs`, `status <id>`, `logs <id> [-f]`, `artifacts <id> -o <dir>`, `cancel <id>`
+- `orbyn-compute nodes`, `run [--os ...] [--gpu ...] [--node ...] [--sync .] [--priority ...] -- <cmd...>`, `fanout ...`, `dag ...`, `jobs`, `status <id>`, `logs <id> [-f]`, `artifacts <id> -o <dir>`, `cancel <id>`, `queue status|pause|resume|priority <id> <priority>`
 - `orbyn-compute mcp [--stdio | --http 127.0.0.1:<port>]`, `mcp print-config`
 - `orbyn-compute hub migrate|serve`
 

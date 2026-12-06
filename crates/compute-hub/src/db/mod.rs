@@ -5,7 +5,10 @@ mod leases;
 mod nodes;
 mod workers;
 
-pub use jobs::{cancel_job, get_job_logs, get_job_status, list_jobs, submit_job};
+pub use jobs::{
+    cancel_job, get_job_logs, get_job_status, get_queue_status, list_jobs, set_queue_paused,
+    submit_job, submit_job_with_limit, update_job_priority,
+};
 pub use leases::{
     LeaseSweepOutcome, ParentOutputRow, ResourceReservation, activate_waiting_shards,
     append_log_frame, complete_shard, fail_shard, fetch_completed_parent_rows,

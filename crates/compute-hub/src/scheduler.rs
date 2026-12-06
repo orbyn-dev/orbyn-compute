@@ -41,6 +41,7 @@ pub async fn schedule_once(state: &HubState) -> Result<u64, HubError> {
                         .await?;
                 for node in &mut loaded {
                     if let Some(used) = reservations.get(&node.device_id) {
+                        node.capabilities.active_lease_count = Some(used.active_leases);
                         node.budget.free_cpu_cores = node
                             .budget
                             .free_cpu_cores
@@ -59,6 +60,8 @@ pub async fn schedule_once(state: &HubState) -> Result<u64, HubError> {
                                 .max_storage_bytes
                                 .saturating_sub(used.storage_bytes),
                         );
+                    } else {
+                        node.capabilities.active_lease_count = Some(0);
                     }
                 }
                 nodes_by_account.insert(candidate.job.account_id.clone(), loaded);
@@ -125,11 +128,17 @@ pub async fn schedule_once(state: &HubState) -> Result<u64, HubError> {
             continue;
         };
 
-        // Optimistically decrement remaining headroom in this pass so bursts spread evenly.
+        // Optimistically decrement remaining headroom and increment lease count in this pass so bursts spread evenly.
         if let Some(node) = nodes
             .iter_mut()
             .find(|n| n.device_id == selection.device_id)
         {
+            node.capabilities.active_lease_count = Some(
+                node.capabilities
+                    .active_lease_count
+                    .unwrap_or(0)
+                    .saturating_add(1),
+            );
             node.budget.free_cpu_cores = node
                 .budget
                 .free_cpu_cores

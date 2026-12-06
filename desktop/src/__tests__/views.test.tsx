@@ -249,6 +249,113 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     expect(bridgeOnline.cancelJob).toHaveBeenCalledWith("job_0194_alpha");
   });
 
+  it("renders Queue bar pause/resume, priority badges, and priority selector on queued jobs", async () => {
+    const online = makeDaemonStatus();
+    const bridgeApi = makeMockBridge(online);
+    vi.mocked(bridgeApi.getQueueStatus).mockResolvedValue({
+      paused: false,
+      max_queued_jobs: 64,
+      queued_jobs: 2,
+      queued_shards: 3,
+      running_shards: 1,
+      active_nodes: 1,
+      total_node_slots: 4,
+      used_node_slots: 1,
+    });
+    vi.mocked(bridgeApi.pauseQueue).mockResolvedValue({
+      paused: true,
+      max_queued_jobs: 64,
+      queued_jobs: 2,
+      queued_shards: 3,
+      running_shards: 1,
+      active_nodes: 1,
+      total_node_slots: 4,
+      used_node_slots: 1,
+    });
+    vi.mocked(bridgeApi.resumeQueue).mockResolvedValue({
+      paused: false,
+      max_queued_jobs: 64,
+      queued_jobs: 2,
+      queued_shards: 3,
+      running_shards: 1,
+      active_nodes: 1,
+      total_node_slots: 4,
+      used_node_slots: 1,
+    });
+    vi.mocked(bridgeApi.listTrackedJobs).mockResolvedValue([
+      {
+        job_id: "job_urgent_1",
+        submitter_device_id: "dev_local_01",
+        state: "running",
+        kind: "single",
+        priority: "interactive",
+        retry_policy: "idempotent",
+        failure_policy: "fail_fast",
+        sealed_manifest: "",
+        wrapped_keys: [],
+        shards: [],
+        created_at: "2026-12-06T03:00:00Z",
+      },
+      {
+        job_id: "job_normal_2",
+        submitter_device_id: "dev_local_01",
+        state: "queued",
+        kind: "single",
+        priority: "batch",
+        retry_policy: "idempotent",
+        failure_policy: "fail_fast",
+        sealed_manifest: "",
+        wrapped_keys: [],
+        shards: [],
+        created_at: "2026-12-06T03:01:00Z",
+      },
+      {
+        job_id: "job_bg_3",
+        submitter_device_id: "dev_local_01",
+        state: "queued",
+        kind: "single",
+        priority: "background",
+        retry_policy: "idempotent",
+        failure_policy: "fail_fast",
+        sealed_manifest: "",
+        wrapped_keys: [],
+        shards: [],
+        created_at: "2026-12-06T03:02:00Z",
+      },
+    ]);
+
+    render(<JobsView daemon={online} bridgeApi={bridgeApi} />);
+
+    const queueBar = await screen.findByLabelText("Account queue status");
+    expect(within(queueBar).getByText("Active")).toBeInTheDocument();
+    expect(within(queueBar).getByText("2 / 64 queued")).toBeInTheDocument();
+    expect(within(queueBar).getByText("1 / 4 slots")).toBeInTheDocument();
+
+    await userEvent.click(within(queueBar).getByRole("button", { name: "Pause Queue" }));
+    expect(bridgeApi.pauseQueue).toHaveBeenCalledTimes(1);
+    expect(within(queueBar).getByText("Paused")).toBeInTheDocument();
+
+    await userEvent.click(within(queueBar).getByRole("button", { name: "Resume Queue" }));
+    expect(bridgeApi.resumeQueue).toHaveBeenCalledTimes(1);
+    expect(within(queueBar).getByText("Active")).toBeInTheDocument();
+
+    // Left pane shows Urgent and Background badges, omitting default Normal/Batch badge.
+    const jobList = screen.getByLabelText("Tracked jobs");
+    expect(within(jobList).getByText("Urgent")).toBeInTheDocument();
+    expect(within(jobList).getByText("Background")).toBeInTheDocument();
+    expect(within(jobList).queryByText("Normal")).not.toBeInTheDocument();
+
+    // Running job does not render queued priority selector; queued job does and calls setJobPriority.
+    expect(screen.queryByLabelText("Job priority")).not.toBeInTheDocument();
+    await userEvent.click(within(jobList).getByRole("button", { name: /job_normal_2/i }));
+    const prioSelect = screen.getByLabelText("Job priority");
+    expect(prioSelect).toHaveValue("batch");
+
+    await userEvent.selectOptions(prioSelect, "interactive");
+    expect(bridgeApi.setJobPriority).toHaveBeenCalledWith("job_normal_2", "interactive");
+    expect(await within(jobList).findAllByText("Urgent")).toHaveLength(2);
+  });
+
   it("discards stale out-of-order log responses when switching jobs", async () => {
     const online = makeDaemonStatus();
     const bridgeOnline = makeMockBridge(online);

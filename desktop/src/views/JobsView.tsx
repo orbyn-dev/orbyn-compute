@@ -1,8 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../components/Icon";
 import { bridge, type ComputeBridge } from "../lib/bridge";
-import { jobStateTone, shardStateTone, shortId, statusLabel } from "../lib/format";
-import type { DaemonStatusView, DecryptedLogEntry, JobStatusResponse } from "../lib/types";
+import { jobStateTone, priorityLabel, shardStateTone, shortId, statusLabel } from "../lib/format";
+import type {
+  DaemonStatusView,
+  DecryptedLogEntry,
+  JobPriority,
+  JobStatusResponse,
+  QueueStatusResponse,
+} from "../lib/types";
 
 function isTerminalJob(state: JobStatusResponse["state"]): boolean {
   return (
@@ -18,6 +24,9 @@ export function JobsView({
   bridgeApi?: ComputeBridge;
 }) {
   const [jobs, setJobs] = useState<JobStatusResponse[]>([]);
+  const [queueStatus, setQueueStatus] = useState<QueueStatusResponse | null>(null);
+  const [queueBusy, setQueueBusy] = useState(false);
+  const [priorityBusy, setPriorityBusy] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [lookupId, setLookupId] = useState("");
   const [loading, setLoading] = useState(false);
@@ -35,6 +44,7 @@ export function JobsView({
   const refresh = useCallback(async () => {
     if (!loggedIn) {
       setJobs([]);
+      setQueueStatus(null);
       setSelectedId(null);
       setError(null);
       return;
@@ -42,8 +52,12 @@ export function JobsView({
     setLoading(true);
     setError(null);
     try {
-      const list = await bridgeApi.listTrackedJobs();
+      const [list, qStatus] = await Promise.all([
+        bridgeApi.listTrackedJobs(),
+        bridgeApi.getQueueStatus(),
+      ]);
       setJobs(list);
+      setQueueStatus(qStatus);
       setSelectedId((prev) => {
         if (prev && list.some((j) => j.job_id === prev)) return prev;
         return list[0]?.job_id ?? null;
@@ -131,12 +145,45 @@ export function JobsView({
     setError(null);
     try {
       await bridgeApi.cancelJob(jobId);
-      const updated = await bridgeApi.getJobStatus(jobId);
+      const [updated, qStatus] = await Promise.all([
+        bridgeApi.getJobStatus(jobId),
+        bridgeApi.getQueueStatus(),
+      ]);
       setJobs((prev) => prev.map((j) => (j.job_id === jobId ? updated : j)));
+      setQueueStatus(qStatus);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setCancelling(false);
+    }
+  };
+
+  const handleToggleQueue = async () => {
+    if (!queueStatus) return;
+    setQueueBusy(true);
+    setError(null);
+    try {
+      const next = queueStatus.paused
+        ? await bridgeApi.resumeQueue()
+        : await bridgeApi.pauseQueue();
+      setQueueStatus(next);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setQueueBusy(false);
+    }
+  };
+
+  const handlePriorityChange = async (jobId: string, priority: JobPriority) => {
+    setPriorityBusy(true);
+    setError(null);
+    try {
+      const updated = await bridgeApi.setJobPriority(jobId, priority);
+      setJobs((prev) => prev.map((j) => (j.job_id === jobId ? updated : j)));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPriorityBusy(false);
     }
   };
 
@@ -188,6 +235,35 @@ export function JobsView({
         </div>
       ) : (
         <>
+          {queueStatus && (
+            <div className="queue-bar" aria-label="Account queue status">
+              <div className="queue-bar-stats">
+                <span className={`pillx ${queueStatus.paused ? "amber" : "on"}`}>
+                  <span
+                    className={`dot ${queueStatus.paused ? "amber" : "green"}`}
+                    aria-hidden="true"
+                  />
+                  {queueStatus.paused ? "Paused" : "Active"}
+                </span>
+                <span className="mono t2">
+                  {queueStatus.queued_jobs} / {queueStatus.max_queued_jobs} queued
+                </span>
+                <span className="mono t3">
+                  {queueStatus.running_shards} / {queueStatus.total_node_slots} slots
+                </span>
+              </div>
+              <button
+                type="button"
+                className="ghost"
+                disabled={queueBusy}
+                onClick={() => void handleToggleQueue()}
+              >
+                <Icon name={queueStatus.paused ? "play" : "pause"} small />
+                {queueStatus.paused ? "Resume Queue" : "Pause Queue"}
+              </button>
+            </div>
+          )}
+
           {error && (
             <div className="banner-wrap" style={{ paddingBottom: "10px" }}>
               <div className="ask error" role="alert">
@@ -229,9 +305,17 @@ export function JobsView({
                     >
                       <div className="job-item-top">
                         <span className="mono">{shortId(job.job_id, 16)}</span>
-                        <span className={`pillx ${tone === "neutral" ? "" : tone}`}>
-                          {statusLabel(job.state)}
-                        </span>
+                        <div className="job-item-badges">
+                          {job.priority === "interactive" && (
+                            <span className="pillx amber">Urgent</span>
+                          )}
+                          {job.priority === "background" && (
+                            <span className="pillx">Background</span>
+                          )}
+                          <span className={`pillx ${tone === "neutral" ? "" : tone}`}>
+                            {statusLabel(job.state)}
+                          </span>
+                        </div>
                       </div>
                       <div
                         className="t3"
@@ -257,12 +341,31 @@ export function JobsView({
                             {selectedJob.job_id}
                           </div>
                           <div className="t3" style={{ fontSize: "12px", marginTop: "2px" }}>
-                            {statusLabel(selectedJob.kind)} · {statusLabel(selectedJob.priority)} ·{" "}
+                            {statusLabel(selectedJob.kind)} · {priorityLabel(selectedJob.priority)} ·{" "}
                             {statusLabel(selectedJob.retry_policy)} ·{" "}
                             {statusLabel(selectedJob.failure_policy)}
                           </div>
                         </div>
                         <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
+                          {(selectedJob.state === "queued" ||
+                            selectedJob.state === "waiting_for_node") && (
+                            <select
+                              aria-label="Job priority"
+                              className="field priority-select"
+                              value={selectedJob.priority}
+                              disabled={priorityBusy}
+                              onChange={(e) =>
+                                void handlePriorityChange(
+                                  selectedJob.job_id,
+                                  e.target.value as JobPriority,
+                                )
+                              }
+                            >
+                              <option value="interactive">Urgent</option>
+                              <option value="batch">Normal</option>
+                              <option value="background">Background</option>
+                            </select>
+                          )}
                           <span
                             className={`pillx ${
                               jobStateTone(selectedJob.state) === "neutral"

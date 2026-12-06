@@ -1,5 +1,6 @@
 import type {
   DeviceRole,
+  JobPriority,
   JobState,
   NodeStatus,
   PolitenessMode,
@@ -117,6 +118,17 @@ export function sandboxLabel(kind: SandboxKind): string {
       return "Container";
     case "process":
       return "Process";
+  }
+}
+
+export function priorityLabel(priority: JobPriority): string {
+  switch (priority) {
+    case "interactive":
+      return "Urgent";
+    case "batch":
+      return "Normal";
+    case "background":
+      return "Background";
   }
 }
 

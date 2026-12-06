@@ -48,8 +48,8 @@ use uuid::Uuid;
 
 use cli::{
     Cli, Commands, DagSpecFile, DeviceAction, FanoutSpecFile, HubSubcommand, LimitsSubcommand,
-    McpAction, NodeSubcommand, ShareToggle, SpecShardInput, SubmitPlacementArgs, WorkerSubcommand,
-    parse_byte_size, parse_edge_arg, parse_shard_arg,
+    McpAction, NodeSubcommand, QueueSubcommand, ShareToggle, SpecShardInput, SubmitPlacementArgs,
+    WorkerSubcommand, parse_byte_size, parse_edge_arg, parse_shard_arg,
 };
 
 #[tokio::main]
@@ -216,6 +216,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     free_memory_bytes: ceiling.max_memory_bytes,
                     free_vram_bytes: ceiling.max_vram_bytes,
                     free_storage_bytes: ceiling.max_storage_bytes,
+                    ..NodeBudget::default()
                 };
                 let snap = mgr.apply_budget_update(&active_req).await?;
                 print_output(
@@ -275,6 +276,9 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                                     ceiling.allowed_politeness_modes.push(mode);
                                 }
                             }
+                            if let Some(max_conc) = set.max_concurrent {
+                                ceiling.max_concurrent_leases = max_conc;
+                            }
                             let updated = mgr
                                 .update_local_ceiling(snap.role, ceiling, None, None)
                                 .await?;
@@ -300,6 +304,9 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                             }
                             if let Some(m) = set.mode {
                                 budget.politeness_mode = m.into();
+                            }
+                            if let Some(max_conc) = set.max_concurrent {
+                                budget.max_concurrent_leases = max_conc;
                             }
                             let updated = mgr.apply_budget_update(&budget).await?;
                             print_output(json_mode, &updated, "updated active budget (clamped)");
@@ -994,6 +1001,61 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 &serde_json::json!({ "job_id": job_id, "cancelled": true }),
                 &format!("cancelled job {job_id}"),
             );
+        }
+        Commands::Queue(queue_args) => {
+            let hub = load_hub_client(&keystore_path)?;
+            match queue_args.action {
+                QueueSubcommand::Status => {
+                    let st = hub.get_queue_status().await?;
+                    let human = format!(
+                        "queue={} queued={}/{} queued_shards={} running_shards={} slots={}/{} active_nodes={}",
+                        if st.paused { "paused" } else { "active" },
+                        st.queued_jobs,
+                        st.max_queued_jobs,
+                        st.queued_shards,
+                        st.running_shards,
+                        st.used_node_slots,
+                        st.total_node_slots,
+                        st.active_nodes
+                    );
+                    print_output(json_mode, &st, &human);
+                }
+                QueueSubcommand::Pause => {
+                    let st = hub.pause_queue().await?;
+                    print_output(
+                        json_mode,
+                        &st,
+                        &format!(
+                            "queue paused (queued={}/{})",
+                            st.queued_jobs, st.max_queued_jobs
+                        ),
+                    );
+                }
+                QueueSubcommand::Resume => {
+                    let st = hub.resume_queue().await?;
+                    print_output(
+                        json_mode,
+                        &st,
+                        &format!(
+                            "queue resumed (queued={}/{})",
+                            st.queued_jobs, st.max_queued_jobs
+                        ),
+                    );
+                }
+                QueueSubcommand::Priority { job_id, priority } => {
+                    let prio: JobPriority = priority.into();
+                    let updated = hub.set_job_priority(&job_id, prio).await?;
+                    print_output(
+                        json_mode,
+                        &updated,
+                        &format!(
+                            "updated job {} priority to {}",
+                            updated.job_id,
+                            prio.as_str()
+                        ),
+                    );
+                }
+            }
         }
         Commands::Hub(hub_args) => match hub_args.action {
             HubSubcommand::Migrate => {

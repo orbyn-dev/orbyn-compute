@@ -17,9 +17,7 @@ pub enum JobKind {
 }
 
 /// Queue scheduling priority.
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, TS,
-)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
 pub enum JobPriority {
@@ -27,6 +25,44 @@ pub enum JobPriority {
     #[default]
     Batch,
     Interactive,
+}
+
+impl<'de> Deserialize<'de> for JobPriority {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        match raw.as_str() {
+            "background" => Ok(Self::Background),
+            "batch" | "normal" => Ok(Self::Batch),
+            "interactive" | "urgent" => Ok(Self::Interactive),
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &["background", "batch", "interactive"],
+            )),
+        }
+    }
+}
+
+impl JobPriority {
+    /// Numeric queue rank (`0` = background, `1` = batch/normal, `2` = interactive/urgent).
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Background => 0,
+            Self::Batch => 1,
+            Self::Interactive => 2,
+        }
+    }
+
+    /// Canonical wire string representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Background => "background",
+            Self::Batch => "batch",
+            Self::Interactive => "interactive",
+        }
+    }
 }
 
 /// Behavior when a worker lease is lost mid-execution.

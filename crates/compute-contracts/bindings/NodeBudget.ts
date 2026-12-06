@@ -5,4 +5,4 @@ import type { SandboxKind } from "./SandboxKind";
 /**
  * Live active resource budget for a node, always clamped at or below [`NodeCeiling`].
  */
-export type NodeBudget = { sharing_enabled: boolean, politeness_mode: PolitenessMode, max_cpu_cores: number, max_cpu_percent: number, max_memory_bytes: number, gpu_enabled: boolean, max_vram_bytes: number, max_storage_bytes: number, max_job_scratch_bytes: number, sandbox: SandboxKind, allow_bridge_network: boolean, max_job_timeout_secs: number, free_cpu_cores: number, free_memory_bytes: number, free_vram_bytes: number, free_storage_bytes: number, };
+export type NodeBudget = { sharing_enabled: boolean, politeness_mode: PolitenessMode, max_cpu_cores: number, max_cpu_percent: number, max_memory_bytes: number, gpu_enabled: boolean, max_vram_bytes: number, max_storage_bytes: number, max_job_scratch_bytes: number, sandbox: SandboxKind, allow_bridge_network: boolean, max_job_timeout_secs: number, free_cpu_cores: number, free_memory_bytes: number, free_vram_bytes: number, free_storage_bytes: number, max_concurrent_leases: number, };

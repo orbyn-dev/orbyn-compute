@@ -394,6 +394,30 @@ pub async fn serve_ipc(
     serve_ipc_with_ready(endpoint, state, shutdown, None).await
 }
 
+/// Removes a Unix socket path only if `symlink_metadata` confirms it is actually a socket.
+#[cfg(unix)]
+pub(crate) fn remove_unix_socket_if_socket(path: &std::path::Path) -> Result<(), NodeError> {
+    use std::os::unix::fs::FileTypeExt;
+
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_socket() => {
+            std::fs::remove_file(path).map_err(|source| NodeError::Io {
+                context: "remove Unix IPC socket",
+                source,
+            })
+        }
+        Ok(_) => Err(NodeError::Ipc(format!(
+            "refusing to remove non-socket IPC path `{}`",
+            path.display()
+        ))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(NodeError::Io {
+            context: "inspect Unix IPC socket path",
+            source,
+        }),
+    }
+}
+
 /// Runs the local IPC server until `shutdown` signals `true`, notifying `ready_tx` once bound.
 pub async fn serve_ipc_with_ready(
     endpoint: &str,
@@ -417,8 +441,11 @@ pub async fn serve_ipc_with_ready(
             }
             return Err(err);
         }
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
+        if let Err(err) = remove_unix_socket_if_socket(path) {
+            if let Some(tx) = ready_tx.take() {
+                let _ = tx.send(Err(NodeError::Ipc(err.to_string())));
+            }
+            return Err(err);
         }
         let listener = match tokio::net::UnixListener::bind(path) {
             Ok(l) => l,
@@ -467,7 +494,7 @@ pub async fn serve_ipc_with_ready(
                 }
             }
         }
-        let _ = std::fs::remove_file(path);
+        let _ = remove_unix_socket_if_socket(path);
         Ok(())
     }
     #[cfg(windows)]

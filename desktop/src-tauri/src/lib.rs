@@ -82,39 +82,69 @@ struct EmbeddedDaemonController {
 
 #[derive(Default)]
 struct EmbeddedDaemonState {
+    starting: bool,
     handle: Option<EmbeddedDaemonHandle>,
     notify_pending: bool,
     shutting_down: bool,
+    start_done: Option<tokio::sync::watch::Receiver<bool>>,
+    shutdown_done: Option<tokio::sync::watch::Receiver<bool>>,
+}
+
+async fn wait_for_controller_flag(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    while !*rx.borrow() {
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 impl EmbeddedDaemonController {
     async fn start_with_options(&self, opts: NodeDaemonOptions) -> Result<(), String> {
-        {
-            let state = self.inner.lock().await;
-            if state.shutting_down || state.handle.is_some() {
+        let start_tx = {
+            let mut state = self.inner.lock().await;
+            if state.shutting_down || state.starting || state.handle.is_some() {
                 return Ok(());
             }
-        }
-        let handle = start_or_attach_node_daemon(opts)
-            .await
-            .map_err(|e| e.to_string())?;
-        let early_shutdown = {
-            let mut state = self.inner.lock().await;
-            if state.shutting_down {
-                true
-            } else {
-                if state.notify_pending {
-                    handle.notify_identity_changed();
-                    state.notify_pending = false;
-                }
-                state.handle = Some(handle.clone());
-                false
-            }
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            state.starting = true;
+            state.start_done = Some(rx);
+            tx
         };
-        if early_shutdown {
-            handle.shutdown().await;
+
+        let start_res = start_or_attach_node_daemon(opts).await;
+        match start_res {
+            Ok(handle) => {
+                let early_shutdown = {
+                    let mut state = self.inner.lock().await;
+                    state.starting = false;
+                    state.start_done = None;
+                    if state.shutting_down {
+                        true
+                    } else {
+                        if state.notify_pending {
+                            handle.notify_identity_changed();
+                            state.notify_pending = false;
+                        }
+                        state.handle = Some(handle.clone());
+                        false
+                    }
+                };
+                if early_shutdown {
+                    handle.shutdown().await;
+                }
+                let _ = start_tx.send(true);
+                Ok(())
+            }
+            Err(err) => {
+                {
+                    let mut state = self.inner.lock().await;
+                    state.starting = false;
+                    state.start_done = None;
+                }
+                let _ = start_tx.send(true);
+                Err(err.to_string())
+            }
         }
-        Ok(())
     }
 
     async fn notify_identity_changed(&self) {
@@ -128,15 +158,45 @@ impl EmbeddedDaemonController {
     }
 
     async fn shutdown(&self) {
-        let handle = {
+        let (done_tx, start_rx) = {
             let mut state = self.inner.lock().await;
             state.shutting_down = true;
             state.notify_pending = false;
+            if let Some(mut rx) = state.shutdown_done.clone() {
+                drop(state);
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    wait_for_controller_flag(&mut rx),
+                )
+                .await;
+                return;
+            }
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            state.shutdown_done = Some(rx);
+            let start_rx = if state.starting {
+                state.start_done.clone()
+            } else {
+                None
+            };
+            (tx, start_rx)
+        };
+
+        if let Some(mut srx) = start_rx {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                wait_for_controller_flag(&mut srx),
+            )
+            .await;
+        }
+
+        let handle = {
+            let mut state = self.inner.lock().await;
             state.handle.take()
         };
         if let Some(handle) = handle {
             handle.shutdown().await;
         }
+        let _ = done_tx.send(true);
     }
 }
 
@@ -1021,7 +1081,7 @@ async fn logout(app: AppHandle, forget_keys: bool) -> Result<Option<String>, Str
     let result = logout_device(&default_config_dir(), &default_ipc_endpoint(), forget_keys)
         .await
         .map_err(|e| e.to_string());
-    if result.is_ok() {
+    if result.is_ok() || forget_keys {
         notify_embedded_daemon_identity_changed(&app).await;
     } else {
         refresh_tray_status(&app).await;
@@ -1122,7 +1182,7 @@ async fn sign_out_account(
     let result = logout_device(&default_config_dir(), &default_ipc_endpoint(), forget)
         .await
         .map_err(|e| e.to_string());
-    if result.is_ok() {
+    if result.is_ok() || forget {
         notify_embedded_daemon_identity_changed(&app).await;
     } else {
         refresh_tray_status(&app).await;
@@ -2500,6 +2560,40 @@ mod tests {
         assert!(!after.running, "embedded daemon must stop on shutdown");
 
         if let Some(p) = sock_file {
+            let _ = std::fs::remove_file(format!("{}.lock", p.display()));
+            let _ = std::fs::remove_file(p);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unit15_embedded_daemon_controller_shutdown_during_startup_and_concurrent_shutdown() {
+        let dir = std::env::temp_dir().join(format!("orbyn-tauri-race-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let (endpoint, sock_file) = test_endpoint();
+
+        let controller = EmbeddedDaemonController::default();
+        let mut opts =
+            NodeDaemonOptions::for_dirs(dir.join("config"), dir.join("data"), endpoint.clone());
+        opts.docker_available = Some(false);
+
+        let start_ctrl = controller.clone();
+        let start_task = tokio::spawn(async move { start_ctrl.start_with_options(opts).await });
+        tokio::task::yield_now().await;
+
+        let s1 = controller.clone();
+        let s2 = controller.clone();
+        let ((), (), start_res) = tokio::join!(s1.shutdown(), s2.shutdown(), start_task);
+        start_res.expect("join start task").expect("start result");
+
+        let after = fetch_daemon_status(&endpoint, &dir.join("config"), &dir.join("data")).await;
+        assert!(
+            !after.running,
+            "daemon must not remain alive after shutdown during startup"
+        );
+
+        if let Some(p) = sock_file {
+            let _ = std::fs::remove_file(format!("{}.lock", p.display()));
             let _ = std::fs::remove_file(p);
         }
         let _ = std::fs::remove_dir_all(&dir);

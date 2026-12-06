@@ -1,7 +1,12 @@
 services:
+  postgres:
+    environment:
+      POSTGRES_PASSWORD: ${COMPUTE_POSTGRES_PASSWORD:-orbyn_compute_dev}
+
   compute-hub:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     environment:
-      ORBYN_ENGINE_INTERNAL_URL: ${ORBYN_ENGINE_INTERNAL_URL:-http://host.docker.internal:8080}
+      COMPUTE_DATABASE_URL: ${COMPUTE_DATABASE_URL:-postgres://${COMPUTE_POSTGRES_USER:-orbyn_compute}:${COMPUTE_POSTGRES_PASSWORD:-orbyn_compute_dev}@postgres:5432/${COMPUTE_POSTGRES_DB:-orbyn_compute}}
+      ORBYN_ENGINE_INTERNAL_URL: ${ORBYN_ENGINE_INTERNAL_URL:-http://host.docker.internal:${ORBYN_ENGINE_INTERNAL_PORT:-8081}}
       COMPUTE_ALLOWED_ORIGINS: ${COMPUTE_ALLOWED_ORIGINS:-http://localhost:19090,http://127.0.0.1:19090,http://localhost:5174,http://localhost:5175}

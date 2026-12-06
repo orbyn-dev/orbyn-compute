@@ -447,7 +447,12 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     docker_available: None,
                 })
                 .await?;
-                wait_for_shutdown_signal().await?;
+                tokio::select! {
+                    res = wait_for_shutdown_signal() => {
+                        res?;
+                    }
+                    _ = handle.wait_until_stopped() => {}
+                }
                 handle.shutdown().await;
             }
             NodeSubcommand::Pause => {

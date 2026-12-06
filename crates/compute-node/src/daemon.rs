@@ -1,8 +1,9 @@
 //! Reusable in-process compute node daemon supervisor shared by `orbyn-compute node start`
 //! and `Orbyn Compute.app` (Tauri background worker + local IPC server).
 
+use std::fs::{File, OpenOptions, TryLockError};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,7 +11,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use compute_contracts::{LocalIpcRequest, LocalIpcResponse, NodeStatus, ScopedWorkerCert};
 use compute_crypto::DevicePublic;
-use tokio::sync::{Mutex, Notify, RwLock, oneshot, watch};
+use tokio::sync::{Notify, RwLock, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::cache::CasStore;
@@ -19,6 +20,8 @@ use crate::client::{
     ScopedWorkerCredentialsFile, StoredDeviceIdentity,
 };
 use crate::error::NodeError;
+#[cfg(unix)]
+use crate::ipc::remove_unix_socket_if_socket;
 use crate::ipc::{DaemonState, send_ipc_request, serve_ipc_with_ready};
 use crate::lan::{LanServer, LanServerState, validate_lan_endpoint};
 use crate::platform::check_docker_available;
@@ -29,8 +32,10 @@ use crate::worker::{
     new_workspace_scratch_dir,
 };
 
-const EXTERNAL_PROBE_TIMEOUT: Duration = Duration::from_millis(400);
+const EXTERNAL_PROBE_TIMEOUT: Duration = Duration::from_millis(1000);
 const WORKER_STOP_TIMEOUT: Duration = Duration::from_secs(3);
+const IPC_STOP_TIMEOUT: Duration = Duration::from_secs(3);
+const HANDLE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Outcome of [`start_or_attach_node_daemon`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,10 +89,20 @@ pub struct EmbeddedDaemonHandle {
     ipc_endpoint: String,
     shutdown_tx: Option<watch::Sender<bool>>,
     identity_reload: Arc<Notify>,
-    supervisor_task: Arc<Mutex<Option<JoinHandle<()>>>>,
+    done_rx: Option<watch::Receiver<bool>>,
 }
 
 impl EmbeddedDaemonHandle {
+    fn external(ipc_endpoint: String) -> Self {
+        Self {
+            status: EmbeddedDaemonStatus::ExternalRunning,
+            ipc_endpoint,
+            shutdown_tx: None,
+            identity_reload: Arc::new(Notify::new()),
+            done_rx: None,
+        }
+    }
+
     pub fn status(&self) -> EmbeddedDaemonStatus {
         self.status
     }
@@ -101,9 +116,19 @@ impl EmbeddedDaemonHandle {
         self.identity_reload.notify_one();
     }
 
+    /// Waits until an embedded daemon started by this handle finishes shutting down.
+    /// Returns immediately on [`EmbeddedDaemonStatus::ExternalRunning`].
+    pub async fn wait_until_stopped(&self) {
+        let Some(mut rx) = self.done_rx.clone() else {
+            return;
+        };
+        wait_for_watch_true(&mut rx).await;
+    }
+
     /// Gracefully stops an embedded daemon started by this handle (cancelling active leases/shells
-    /// and removing the Unix IPC socket). Calling this on [`EmbeddedDaemonStatus::ExternalRunning`]
-    /// is a no-op so external services stay alive.
+    /// and removing the Unix IPC socket). Concurrent callers all wait until teardown finishes.
+    /// Calling this on [`EmbeddedDaemonStatus::ExternalRunning`] is a no-op so external services
+    /// stay alive.
     pub async fn shutdown(&self) {
         if self.status != EmbeddedDaemonStatus::Started {
             return;
@@ -111,23 +136,104 @@ impl EmbeddedDaemonHandle {
         if let Some(tx) = &self.shutdown_tx {
             let _ = tx.send(true);
         }
-        let task = self.supervisor_task.lock().await.take();
-        if let Some(handle) = task {
-            let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+        if let Some(mut rx) = self.done_rx.clone() {
+            let _ =
+                tokio::time::timeout(HANDLE_SHUTDOWN_TIMEOUT, wait_for_watch_true(&mut rx)).await;
         }
     }
 }
 
-/// Probes whether a daemon is already responding to `GetDaemonStatus` on `ipc_endpoint`.
+async fn wait_for_watch_true(rx: &mut watch::Receiver<bool>) {
+    while !*rx.borrow() {
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Probes whether a daemon is already responding to lightweight `GetAuthStatus` on `ipc_endpoint`.
 pub async fn is_ipc_daemon_alive(ipc_endpoint: &str) -> bool {
     matches!(
         tokio::time::timeout(
             EXTERNAL_PROBE_TIMEOUT,
-            send_ipc_request(ipc_endpoint, &LocalIpcRequest::GetDaemonStatus),
+            send_ipc_request(ipc_endpoint, &LocalIpcRequest::GetAuthStatus),
         )
         .await,
-        Ok(Ok(LocalIpcResponse::DaemonStatus { .. }))
+        Ok(Ok(LocalIpcResponse::AuthStatus { .. }))
     )
+}
+
+fn daemon_lock_path(opts: &NodeDaemonOptions) -> PathBuf {
+    #[cfg(unix)]
+    {
+        if !opts.ipc_endpoint.is_empty() && !opts.ipc_endpoint.starts_with(r"\\.\") {
+            let candidate = PathBuf::from(format!("{}.lock", opts.ipc_endpoint));
+            if candidate.parent().is_some() {
+                return candidate;
+            }
+        }
+    }
+    opts.config_dir.join("daemon.lock")
+}
+
+fn try_acquire_daemon_lock(opts: &NodeDaemonOptions) -> Result<Option<File>, NodeError> {
+    let lock_path = daemon_lock_path(opts);
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|source| NodeError::Io {
+            context: "create daemon lock directory",
+            source,
+        })?;
+    }
+    match std::fs::symlink_metadata(&lock_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(NodeError::Ipc(format!(
+                "refusing to open symlink daemon lockfile `{}`",
+                lock_path.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(NodeError::Io {
+                context: "inspect daemon lockfile",
+                source,
+            });
+        }
+    }
+
+    let mut open = OpenOptions::new();
+    open.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(0o600);
+    }
+    let file = open.open(&lock_path).map_err(|source| NodeError::Io {
+        context: "open daemon lockfile",
+        source,
+    })?;
+    if !file
+        .metadata()
+        .map_err(|source| NodeError::Io {
+            context: "stat daemon lockfile",
+            source,
+        })?
+        .is_file()
+    {
+        return Err(NodeError::Ipc(format!(
+            "daemon lockfile `{}` is not a regular file",
+            lock_path.display()
+        )));
+    }
+
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(source)) => Err(NodeError::Io {
+            context: "lock daemon lockfile",
+            source,
+        }),
+    }
 }
 
 struct WorkerStartAuth {
@@ -166,7 +272,7 @@ impl ActiveWorker {
     }
 }
 
-fn load_scoped_auth(cert_path: &std::path::Path) -> Result<WorkerStartAuth, NodeError> {
+fn load_scoped_auth(cert_path: &Path) -> Result<WorkerStartAuth, NodeError> {
     let creds = ScopedWorkerCredentialsFile::load(cert_path)?;
     let worker_keys = Arc::new(creds.decode_keys()?);
     let mut peer_map = Vec::with_capacity(creds.trusted_peers.len());
@@ -210,7 +316,7 @@ fn load_scoped_auth(cert_path: &std::path::Path) -> Result<WorkerStartAuth, Node
 
 fn load_worker_auth(
     keystore: &FileKeyStore,
-    scoped_cert: Option<&std::path::Path>,
+    scoped_cert: Option<&Path>,
 ) -> Result<Option<WorkerStartAuth>, NodeError> {
     if let Some(cert_path) = scoped_cert {
         return Ok(Some(load_scoped_auth(cert_path)?));
@@ -230,6 +336,15 @@ fn load_worker_auth(
         peer_keys: resolver,
         scoped_cert: None,
     }))
+}
+
+async fn load_worker_auth_blocking(
+    keystore: Arc<FileKeyStore>,
+    scoped_cert: Option<PathBuf>,
+) -> Result<Option<WorkerStartAuth>, NodeError> {
+    tokio::task::spawn_blocking(move || load_worker_auth(keystore.as_ref(), scoped_cert.as_deref()))
+        .await
+        .map_err(|err| NodeError::Ipc(format!("identity load task failed: {err}")))?
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -304,13 +419,7 @@ async fn spawn_active_worker(
 pub async fn start_node_daemon_exclusive(
     opts: NodeDaemonOptions,
 ) -> Result<EmbeddedDaemonHandle, NodeError> {
-    if is_ipc_daemon_alive(&opts.ipc_endpoint).await {
-        return Err(NodeError::Ipc(format!(
-            "a compute node daemon is already running on `{}`",
-            opts.ipc_endpoint
-        )));
-    }
-    start_or_attach_node_daemon(opts).await
+    start_daemon_inner(opts, true).await
 }
 
 /// Probes `opts.ipc_endpoint` and either attaches to an already-running external daemon or starts
@@ -318,14 +427,36 @@ pub async fn start_node_daemon_exclusive(
 pub async fn start_or_attach_node_daemon(
     opts: NodeDaemonOptions,
 ) -> Result<EmbeddedDaemonHandle, NodeError> {
+    start_daemon_inner(opts, false).await
+}
+
+fn already_running_error(ipc_endpoint: &str) -> NodeError {
+    NodeError::Ipc(format!(
+        "a compute node daemon is already running on `{ipc_endpoint}`"
+    ))
+}
+
+async fn start_daemon_inner(
+    opts: NodeDaemonOptions,
+    exclusive: bool,
+) -> Result<EmbeddedDaemonHandle, NodeError> {
+    let lock_opts = opts.clone();
+    let lock_res = tokio::task::spawn_blocking(move || try_acquire_daemon_lock(&lock_opts))
+        .await
+        .map_err(|err| NodeError::Ipc(format!("daemon lock task failed: {err}")))??;
+    let Some(lock_file) = lock_res else {
+        if exclusive {
+            return Err(already_running_error(&opts.ipc_endpoint));
+        }
+        return Ok(EmbeddedDaemonHandle::external(opts.ipc_endpoint));
+    };
+
     if is_ipc_daemon_alive(&opts.ipc_endpoint).await {
-        return Ok(EmbeddedDaemonHandle {
-            status: EmbeddedDaemonStatus::ExternalRunning,
-            ipc_endpoint: opts.ipc_endpoint,
-            shutdown_tx: None,
-            identity_reload: Arc::new(Notify::new()),
-            supervisor_task: Arc::new(Mutex::new(None)),
-        });
+        drop(lock_file);
+        if exclusive {
+            return Err(already_running_error(&opts.ipc_endpoint));
+        }
+        return Ok(EmbeddedDaemonHandle::external(opts.ipc_endpoint));
     }
 
     let policy_path = opts.config_dir.join("node-policy.toml");
@@ -355,7 +486,8 @@ pub async fn start_or_attach_node_daemon(
         ProcessRunner,
     ));
 
-    let initial_auth = load_worker_auth(keystore.as_ref(), opts.scoped_cert.as_deref())?;
+    let initial_auth =
+        load_worker_auth_blocking(Arc::clone(&keystore), opts.scoped_cert.clone()).await?;
     let mut active_worker = match initial_auth {
         Some(auth) => Some(
             spawn_active_worker(
@@ -379,6 +511,7 @@ pub async fn start_or_attach_node_daemon(
         active_worker.as_ref().map(|w| w.runtime.clone()),
     ));
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let (done_tx, done_rx) = watch::channel(false);
     let identity_reload = Arc::new(Notify::new());
 
     let state = DaemonState {
@@ -393,10 +526,11 @@ pub async fn start_or_attach_node_daemon(
     };
 
     let ipc_ep = opts.ipc_endpoint.clone();
+    let ipc_ep_cleanup = opts.ipc_endpoint.clone();
     let ipc_endpoint_ret = opts.ipc_endpoint.clone();
     let ipc_rx = shutdown_rx.clone();
     let (ready_tx, ready_rx) = oneshot::channel();
-    let ipc_task = tokio::spawn(async move {
+    let mut ipc_task = tokio::spawn(async move {
         if let Err(err) = serve_ipc_with_ready(&ipc_ep, state, ipc_rx, Some(ready_tx)).await {
             tracing::error!(error = %err, "IPC server stopped with error");
         }
@@ -409,7 +543,13 @@ pub async fn start_or_attach_node_daemon(
             if let Some(w) = active_worker.take() {
                 w.stop().await;
             }
-            let _ = ipc_task.await;
+            if tokio::time::timeout(IPC_STOP_TIMEOUT, &mut ipc_task)
+                .await
+                .is_err()
+            {
+                ipc_task.abort();
+            }
+            drop(lock_file);
             return Err(err);
         }
         Err(_) => {
@@ -417,7 +557,13 @@ pub async fn start_or_attach_node_daemon(
             if let Some(w) = active_worker.take() {
                 w.stop().await;
             }
-            let _ = ipc_task.await;
+            if tokio::time::timeout(IPC_STOP_TIMEOUT, &mut ipc_task)
+                .await
+                .is_err()
+            {
+                ipc_task.abort();
+            }
+            drop(lock_file);
             return Err(NodeError::Ipc(
                 "IPC server exited unexpectedly before binding".into(),
             ));
@@ -425,24 +571,29 @@ pub async fn start_or_attach_node_daemon(
     }
 
     let reload_handle = Arc::clone(&identity_reload);
-    let supervisor_task = tokio::spawn(async move {
+    tokio::spawn(async move {
+        let _lock_guard = lock_file;
         loop {
             if *shutdown_rx.borrow() {
                 break;
             }
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
-                        break;
-                    }
+                _ = wait_for_watch_true(&mut shutdown_rx) => {
+                    break;
                 }
                 _ = reload_handle.notified() => {
                     if let Some(existing) = active_worker.take() {
                         *worker_slot.write().await = None;
                         existing.stop().await;
                     }
-                    match load_worker_auth(keystore.as_ref(), opts.scoped_cert.as_deref()) {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    match load_worker_auth_blocking(Arc::clone(&keystore), opts.scoped_cert.clone()).await {
                         Ok(Some(auth)) => {
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
                             match spawn_active_worker(
                                 auth,
                                 &mgr,
@@ -453,6 +604,10 @@ pub async fn start_or_attach_node_daemon(
                                 validated_advertise.as_deref(),
                             ).await {
                                 Ok(next) => {
+                                    if *shutdown_rx.borrow() {
+                                        next.stop().await;
+                                        break;
+                                    }
                                     *worker_slot.write().await = Some(next.runtime.clone());
                                     active_worker = Some(next);
                                 }
@@ -476,7 +631,17 @@ pub async fn start_or_attach_node_daemon(
             *worker_slot.write().await = None;
             existing.stop().await;
         }
-        let _ = ipc_task.await;
+        if tokio::time::timeout(IPC_STOP_TIMEOUT, &mut ipc_task)
+            .await
+            .is_err()
+        {
+            ipc_task.abort();
+            #[cfg(unix)]
+            let _ = remove_unix_socket_if_socket(Path::new(&ipc_ep_cleanup));
+        }
+        let _ = ipc_ep_cleanup;
+        drop(_lock_guard);
+        let _ = done_tx.send(true);
     });
 
     Ok(EmbeddedDaemonHandle {
@@ -484,7 +649,7 @@ pub async fn start_or_attach_node_daemon(
         ipc_endpoint: ipc_endpoint_ret,
         shutdown_tx: Some(shutdown_tx),
         identity_reload,
-        supervisor_task: Arc::new(Mutex::new(Some(supervisor_task))),
+        done_rx: Some(done_rx),
     })
 }
 
@@ -494,7 +659,7 @@ mod tests {
     use compute_crypto::DeviceKeys;
     use uuid::Uuid;
 
-    fn test_ipc_endpoint(dir: &std::path::Path) -> String {
+    fn test_ipc_endpoint(dir: &Path) -> String {
         #[cfg(unix)]
         {
             let _ = dir;
@@ -535,7 +700,7 @@ mod tests {
             other => panic!("unexpected response: {other:?}"),
         }
 
-        // Second start_or_attach detects live daemon without clobbering it; exclusive start fails.
+        // Second start_or_attach detects live daemon via lockfile without clobbering it; exclusive fails.
         let handle2 = start_or_attach_node_daemon(opts.clone())
             .await
             .expect("attach to running daemon");
@@ -546,11 +711,16 @@ mod tests {
         handle2.shutdown().await;
         assert!(is_ipc_daemon_alive(&endpoint).await);
 
-        // Shutting down the primary handle stops IPC and removes Unix socket file.
-        handle1.shutdown().await;
+        // Concurrent shutdown callers both wait until teardown completes cleanly.
+        let h1a = handle1.clone();
+        let h1b = handle1.clone();
+        tokio::join!(h1a.shutdown(), h1b.shutdown());
         assert!(!is_ipc_daemon_alive(&endpoint).await);
         #[cfg(unix)]
-        assert!(!std::path::Path::new(&endpoint).exists());
+        {
+            assert!(!Path::new(&endpoint).exists());
+            let _ = std::fs::remove_file(format!("{endpoint}.lock"));
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -596,6 +766,7 @@ mod tests {
             other => panic!("unexpected response: {other:?}"),
         }
 
+        // Shutdown stops an active unreachable-Hub worker promptly (without hanging 3s in connect_async).
         let logout_resp =
             send_ipc_request(&endpoint, &LocalIpcRequest::Logout { forget_keys: true })
                 .await
@@ -614,6 +785,36 @@ mod tests {
         }
 
         handle.shutdown().await;
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(format!("{endpoint}.lock"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unit15_ipc_refuses_to_unlink_regular_file_at_socket_path() {
+        let dir = std::env::temp_dir().join(format!("orbyn-unit15-nonsock-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let regular_path = dir.join("not-a-socket");
+        std::fs::write(&regular_path, b"keep-me").expect("write regular file");
+        let endpoint = regular_path.to_string_lossy().into_owned();
+
+        let mut opts = NodeDaemonOptions::for_dirs(dir.clone(), dir.join("data"), &endpoint);
+        opts.docker_available = Some(false);
+
+        let err = match start_node_daemon_exclusive(opts).await {
+            Ok(_) => panic!("regular file at socket path must fail"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("non-socket"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&regular_path).expect("still intact"),
+            b"keep-me"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

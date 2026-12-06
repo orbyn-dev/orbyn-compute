@@ -5,12 +5,14 @@ WORKDIR /app
 COPY desktop/package.json desktop/package-lock.json ./desktop/
 RUN npm --prefix desktop ci
 COPY crates/compute-contracts/bindings ./crates/compute-contracts/bindings
-COPY desktop ./desktop
+COPY desktop/index.html desktop/vite.config.ts desktop/tsconfig.json ./desktop/
+COPY desktop/public ./desktop/public
+COPY desktop/src ./desktop/src
 RUN npm --prefix desktop run build:web
 
-FROM rust:1-bookworm AS rust-builder
+FROM rust:1.90-bookworm AS rust-builder
 WORKDIR /app
-COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY migrations ./migrations
 RUN cargo build --release --locked --bin orbyn-compute

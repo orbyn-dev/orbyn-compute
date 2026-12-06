@@ -4,7 +4,8 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${COMPUTE_POSTGRES_USER:-orbyn_compute}
-      POSTGRES_PASSWORD: ${COMPUTE_POSTGRES_PASSWORD:-orbyn_compute_dev}
+      # Fail closed if unset in base compose.yaml; compose.local.yaml supplies a local dev default.
+      POSTGRES_PASSWORD: ${COMPUTE_POSTGRES_PASSWORD:-}
       POSTGRES_DB: ${COMPUTE_POSTGRES_DB:-orbyn_compute}
     volumes:
       - compute_pg_data:/var/lib/postgresql/data
@@ -23,15 +24,20 @@ services:
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs: [/tmp]
     depends_on:
       postgres:
         condition: service_healthy
     ports:
-      - "${COMPUTE_PORT:-19090}:19090"
+      - "127.0.0.1:${COMPUTE_PORT:-19090}:19090"
     environment:
       COMPUTE_BIND: 0.0.0.0:19090
-      COMPUTE_DATABASE_URL: ${COMPUTE_DATABASE_URL:-postgres://${COMPUTE_POSTGRES_USER:-orbyn_compute}:${COMPUTE_POSTGRES_PASSWORD:-orbyn_compute_dev}@postgres:5432/${COMPUTE_POSTGRES_DB:-orbyn_compute}}
-      ORBYN_ENGINE_INTERNAL_URL: ${ORBYN_ENGINE_INTERNAL_URL:-https://api.orbyn.dev}
+      COMPUTE_DATABASE_URL: ${COMPUTE_DATABASE_URL:-postgres://${COMPUTE_POSTGRES_USER:-orbyn_compute}:${COMPUTE_POSTGRES_PASSWORD:-}@postgres:5432/${COMPUTE_POSTGRES_DB:-orbyn_compute}}
+      # Require explicit private internal listener URL (e.g. http://orbyn-engine:8081); fails closed if empty.
+      ORBYN_ENGINE_INTERNAL_URL: ${ORBYN_ENGINE_INTERNAL_URL:-}
       ORBYN_ENGINE_INTERNAL_TOKEN: ${ORBYN_ENGINE_INTERNAL_TOKEN:-}
       COMPUTE_CAS_DIR: /var/lib/orbyn-compute/cas
       COMPUTE_WEB_DIST_DIR: /srv/orbyn-compute/web

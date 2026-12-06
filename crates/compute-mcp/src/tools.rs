@@ -899,9 +899,9 @@ pub async fn handle_compute_logs(
     let mut output = String::new();
     let mut line_count: usize = 0;
     let mut truncated = false;
-    let mut last_emitted_seq: Option<u64> = None;
+    let mut last_emitted_cursor: Option<u64> = None;
 
-    'frames: for frame in &page.frames {
+    for frame in &page.frames {
         let sealed_bytes = B64
             .decode(frame.sealed_frame_b64.trim())
             .map_err(|_| McpError::InvalidParams("invalid sealed_frame_b64".into()))?;
@@ -914,15 +914,31 @@ pub async fn handle_compute_logs(
             &sealed,
         )?;
         let decoded = String::from_utf8_lossy(&plaintext);
+        let frame_lines = decoded.split_inclusive('\n').count();
 
-        let mut frame_emitted = false;
+        // Stop cleanly at frame boundaries whenever at least one frame has been emitted
+        // so the next page resumes at this exact frame with zero skipped or duplicated lines.
+        if last_emitted_cursor.is_some()
+            && (line_count.saturating_add(frame_lines) > MAX_DECODED_LOG_LINES
+                || output.len().saturating_add(decoded.len()) > MAX_DECODED_LOG_BYTES)
+        {
+            truncated = true;
+            break;
+        }
+
+        if frame_lines <= MAX_DECODED_LOG_LINES
+            && output.len().saturating_add(decoded.len()) <= MAX_DECODED_LOG_BYTES
+        {
+            output.push_str(&decoded);
+            line_count += frame_lines;
+            last_emitted_cursor = Some(frame.cursor);
+            continue;
+        }
+
+        // Very first frame on the page itself exceeds the cap; slice to fit and advance cursor.
         for segment in decoded.split_inclusive('\n') {
             if line_count >= MAX_DECODED_LOG_LINES {
-                if frame_emitted && last_emitted_seq.is_none() {
-                    last_emitted_seq = Some(frame.seq);
-                }
-                truncated = true;
-                break 'frames;
+                break;
             }
             let remaining = MAX_DECODED_LOG_BYTES.saturating_sub(output.len());
             if segment.len() > remaining {
@@ -930,24 +946,19 @@ pub async fn handle_compute_logs(
                     let cut = floor_char_boundary(segment, remaining);
                     output.push_str(&segment[..cut]);
                     line_count += 1;
-                    last_emitted_seq = Some(frame.seq);
-                } else if frame_emitted && last_emitted_seq.is_none() {
-                    last_emitted_seq = Some(frame.seq);
                 }
-                truncated = true;
-                break 'frames;
+                break;
             }
             output.push_str(segment);
             line_count += 1;
-            frame_emitted = true;
         }
-        if frame_emitted {
-            last_emitted_seq = Some(frame.seq);
-        }
+        last_emitted_cursor = Some(frame.cursor);
+        truncated = true;
+        break;
     }
 
     let (next_cursor, has_more) = if truncated {
-        (last_emitted_seq.or(input.cursor), true)
+        (last_emitted_cursor.or(input.cursor), true)
     } else {
         (page.next_cursor, page.has_more)
     };

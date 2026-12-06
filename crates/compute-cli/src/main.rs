@@ -650,7 +650,10 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 let status = hub.get_job(&args.job_id).await?;
                 let terminal = matches!(
                     status.state,
-                    JobState::Completed | JobState::Failed | JobState::Cancelled
+                    JobState::Completed
+                        | JobState::Failed
+                        | JobState::Cancelled
+                        | JobState::TimedOut
                 );
                 if terminal {
                     // Perform a final drain after terminal state is observed so trailing log frames are not missed.

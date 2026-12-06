@@ -484,9 +484,12 @@ pub async fn get_job_logs(
             has_more = true;
             break;
         }
+        let frame_cursor = u64::try_from(row.id)
+            .map_err(|e| HubError::Internal(format!("invalid sealed_logs id {}: {e}", row.id)))?;
         total_bytes = total_bytes.saturating_add(frame_bytes);
-        last_id = u64::try_from(row.id).ok();
+        last_id = Some(frame_cursor);
         frames.push(SealedLogFrameView {
+            cursor: frame_cursor,
             shard_id: row.shard_id,
             lease_id: u64::try_from(row.lease_id).unwrap_or(0),
             seq: u64::try_from(row.seq).unwrap_or(0),

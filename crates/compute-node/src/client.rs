@@ -938,6 +938,7 @@ mod tests {
                     serde_json::to_string(&LogsPageResponse {
                         job_id: "job-1".into(),
                         frames: vec![compute_contracts::SealedLogFrameView {
+                            cursor: 1,
                             shard_id: "s1".into(),
                             lease_id: 1,
                             seq: 1,
@@ -951,6 +952,7 @@ mod tests {
                     serde_json::to_string(&LogsPageResponse {
                         job_id: "job-1".into(),
                         frames: vec![compute_contracts::SealedLogFrameView {
+                            cursor: 2,
                             shard_id: "s1".into(),
                             lease_id: 1,
                             seq: 2,

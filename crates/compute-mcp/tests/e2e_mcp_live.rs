@@ -302,11 +302,11 @@ async fn live_stdio_mcp_submits_executes_streams_logs_and_downloads_artifacts() 
         outcome: RunOutcome::Completed { exit_code: 0 },
     }));
     let worker_runtime = WorkerRuntime::new(
-        worker_identity,
+        worker_identity.clone(),
         worker_policy,
         worker_cas,
-        worker_hub,
-        peer_keys,
+        worker_hub.clone(),
+        peer_keys.clone(),
         runner,
         WorkerConfig {
             heartbeat_interval: Duration::from_secs(2),
@@ -315,10 +315,10 @@ async fn live_stdio_mcp_submits_executes_streams_logs_and_downloads_artifacts() 
         },
         worker_dir.join("work"),
     );
-    let worker_rx = shutdown_rx.clone();
-    tasks.push(tokio::spawn(async move {
-        let _ = worker_runtime.run_forever(worker_rx).await;
-    }));
+    let (worker1_tx, worker1_rx) = watch::channel(false);
+    let worker1_handle = tokio::spawn(async move {
+        let _ = worker_runtime.run_forever(worker1_rx).await;
+    });
 
     // 4. Configure LiveHubBackend for the submitter & wait until the worker node is Ready.
     let sub_identity = make_identity(
@@ -558,6 +558,149 @@ async fn live_stdio_mcp_submits_executes_streams_logs_and_downloads_artifacts() 
         std::fs::read(out_dir.join("dist/report.txt")).expect("read downloaded artifact"),
         b"verified-mcp-artifact\n"
     );
+
+    // 7. Stop Worker 1 and run a second job producing 150 multi-line frames (450 lines total)
+    //    so `sealed_logs.id` strictly exceeds per-shard `frame.seq`, then verify multi-page
+    //    `compute_logs` pagination against real Postgres 17 has zero duplicates and zero gaps.
+    let _ = worker1_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), worker1_handle).await;
+
+    let worker2_dir = temp_dir.join("worker2");
+    let worker2_policy = PolicyManager::from_policy(
+        worker2_dir.join("node-policy.toml"),
+        make_node_policy(&worker2_dir),
+    )
+    .expect("worker2 policy");
+    let worker2_cas = CasStore::open(&worker2_dir).expect("worker2 cas");
+    let mut expected_lines = Vec::with_capacity(450);
+    let mut multi_line_frames = Vec::with_capacity(150);
+    for idx in 1..=150u32 {
+        let mut frame_text = String::new();
+        for sub in 1..=3u32 {
+            let line = format!("pg-frame-{idx:03}-line-{sub}\n");
+            expected_lines.push(line.trim_end_matches('\n').to_owned());
+            frame_text.push_str(&line);
+        }
+        multi_line_frames.push(frame_text);
+    }
+    let runner2 = Arc::new(FakeRunner::new(FakeRunPlan {
+        stdout_lines: multi_line_frames,
+        stderr_lines: Vec::new(),
+        write_outputs: Vec::new(),
+        delay: Duration::from_millis(20),
+        outcome: RunOutcome::Completed { exit_code: 0 },
+    }));
+    let worker2_runtime = WorkerRuntime::new(
+        worker_identity,
+        worker2_policy,
+        worker2_cas,
+        worker_hub,
+        peer_keys,
+        runner2,
+        WorkerConfig {
+            heartbeat_interval: Duration::from_secs(2),
+            docker_available: true,
+            ..WorkerConfig::default()
+        },
+        worker2_dir.join("work"),
+    );
+    let worker2_rx = shutdown_rx.clone();
+    tasks.push(tokio::spawn(async move {
+        let _ = worker2_runtime.run_forever(worker2_rx).await;
+    }));
+
+    let job2_run = fresh_server
+        .handle_request(compute_mcp::JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(200)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "compute_run",
+                "arguments": { "command": ["echo", "paginated"] }
+            })),
+        })
+        .await
+        .expect("job2 run");
+    let job2_id = job2_run.result.expect("job2 res")["task"]["taskId"]
+        .as_str()
+        .expect("job2 id")
+        .to_owned();
+
+    let job2_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let st = fresh_server
+            .handle_request(compute_mcp::JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(201)),
+                method: "tasks/get".into(),
+                params: Some(json!({ "taskId": job2_id })),
+            })
+            .await
+            .expect("job2 status");
+        let status = st.result.expect("st")["status"]
+            .as_str()
+            .expect("status")
+            .to_owned();
+        if status == "completed" {
+            break;
+        }
+        assert!(status != "failed" && status != "cancelled");
+        assert!(tokio::time::Instant::now() < job2_deadline);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let page1 = fresh_server
+        .handle_request(compute_mcp::JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(202)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "compute_logs",
+                "arguments": { "job_id": job2_id }
+            })),
+        })
+        .await
+        .expect("page1");
+    let p1 = &page1.result.expect("p1")["structuredContent"];
+    assert_eq!(p1["line_count"], 399);
+    assert_eq!(p1["has_more"], true);
+    let cursor1 = p1["next_cursor"].as_u64().expect("cursor1");
+    // Job 1 inserted rows before Job 2, so sealed_logs.id cursor must strictly exceed frame.seq (133).
+    assert!(
+        cursor1 > 133,
+        "expected Postgres sealed_logs.id cursor > 133, got {cursor1}"
+    );
+
+    let page2 = fresh_server
+        .handle_request(compute_mcp::JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(203)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "compute_logs",
+                "arguments": { "job_id": job2_id, "cursor": cursor1 }
+            })),
+        })
+        .await
+        .expect("page2");
+    let p2 = &page2.result.expect("p2")["structuredContent"];
+    assert_eq!(p2["line_count"], 51);
+    assert_eq!(p2["has_more"], false);
+
+    let mut actual_lines: Vec<String> = p1["text"]
+        .as_str()
+        .expect("p1 text")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    actual_lines.extend(
+        p2["text"]
+            .as_str()
+            .expect("p2 text")
+            .lines()
+            .map(str::to_owned),
+    );
+    assert_eq!(actual_lines, expected_lines);
 
     // Clean shutdown.
     let _ = shutdown_tx.send(true);

@@ -266,7 +266,7 @@ impl McpHubBackend for FakeBackend {
             let frames = guard.logs.get(job_id).cloned().unwrap_or_default();
             let sliced: Vec<SealedLogFrameView> = frames
                 .into_iter()
-                .filter(|f| cursor.is_none_or(|c| f.seq > c))
+                .filter(|f| cursor.is_none_or(|c| f.cursor > c))
                 .collect();
             Ok(LogsPageResponse {
                 job_id: job_id.to_owned(),
@@ -574,6 +574,7 @@ async fn compute_logs_decrypts_and_strictly_caps_64_kib_and_400_lines() {
                 .seal_log_frame(&job_id, "shard-0", 1, seq, line.as_bytes())
                 .expect("seal");
             frames.push(SealedLogFrameView {
+                cursor: 1000 + seq,
                 shard_id: "shard-0".into(),
                 lease_id: 1,
                 seq,
@@ -600,7 +601,7 @@ async fn compute_logs_decrypts_and_strictly_caps_64_kib_and_400_lines() {
     let sc = &logs_resp.result.expect("res")["structuredContent"];
     assert_eq!(sc["line_count"], 400);
     assert_eq!(sc["has_more"], true);
-    assert_eq!(sc["next_cursor"], 400);
+    assert_eq!(sc["next_cursor"], 1400);
     assert!(
         sc["byte_count"].as_u64().expect("bytes") <= 64 * 1024,
         "must stay <= 64 KiB"
@@ -652,6 +653,7 @@ async fn compute_logs_decrypts_and_strictly_caps_64_kib_and_400_lines() {
                 .seal_log_frame(&job_id, "shard-0", 2, seq, line.as_bytes())
                 .expect("seal");
             frames.push(SealedLogFrameView {
+                cursor: 2000 + seq,
                 shard_id: "shard-0".into(),
                 lease_id: 2,
                 seq,
@@ -677,7 +679,7 @@ async fn compute_logs_decrypts_and_strictly_caps_64_kib_and_400_lines() {
     assert!(bytes <= 64 * 1024 && bytes > 0);
     assert_eq!(big_sc["has_more"], true);
     let big_cursor = big_sc["next_cursor"].as_u64().expect("big next_cursor");
-    assert_eq!(big_cursor, 6);
+    assert_eq!(big_cursor, 2006);
     let big_page2 = fresh_server
         .handle_request(compute_mcp::JsonRpcRequest {
             jsonrpc: "2.0".into(),
@@ -1008,6 +1010,7 @@ async fn forged_sender_signing_key_is_rejected_on_logs_and_artifacts() {
         guard.logs.insert(
             job_id.clone(),
             vec![SealedLogFrameView {
+                cursor: 3001,
                 shard_id: "shard-0".into(),
                 lease_id: 1,
                 seq: 1,

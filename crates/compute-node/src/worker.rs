@@ -2877,6 +2877,7 @@ mod tests {
         let page = LogsPageResponse {
             job_id: "job-art".into(),
             frames: vec![compute_contracts::SealedLogFrameView {
+                cursor: 1,
                 shard_id: "shard-0".into(),
                 lease_id: 1,
                 seq: 1,

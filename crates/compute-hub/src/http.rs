@@ -8,9 +8,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use compute_contracts::{
-    ApiError, CasMissingRequest, CasMissingResponse, DeviceRole, JobStatusResponse,
-    LogsPageResponse, NodeControlAction, NodeListResponse, NodeServerMessage, NodeStatus,
-    RemoteBudgetUpdateRequest, RemoteNodeControlRequest, SubmitJobRequest,
+    ApiError, CasMissingRequest, CasMissingResponse, DeviceRole, JobListResponse,
+    JobStatusResponse, LogsPageResponse, NodeControlAction, NodeListResponse, NodeServerMessage,
+    NodeStatus, RemoteBudgetUpdateRequest, RemoteNodeControlRequest, SubmitJobRequest,
 };
 use compute_crypto::MAX_CHUNK_BYTES;
 use serde::Deserialize;
@@ -45,7 +45,7 @@ pub fn router(state: HubState) -> Router {
         .allow_headers(allowed_headers);
 
     let json_routes = Router::new()
-        .route("/v1/jobs", post(submit_job))
+        .route("/v1/jobs", get(list_jobs).post(submit_job))
         .route("/v1/jobs/{id}", get(get_job))
         .route("/v1/jobs/{id}/cancel", post(cancel_job))
         .route("/v1/jobs/{id}/logs", get(get_job_logs))
@@ -149,13 +149,32 @@ async fn submit_job(
     if is_new {
         let _ = state
             .cas
-            .touch_chunks(&state.pool, &session.account_id, &touch_hashes)
+            .touch_chunks(
+                &state.pool,
+                &session.account_id,
+                Some(&resp.job_id),
+                &touch_hashes,
+            )
             .await;
         state.notify_scheduler();
         Ok((StatusCode::CREATED, Json(resp)))
     } else {
         Ok((StatusCode::OK, Json(resp)))
     }
+}
+
+#[derive(Deserialize)]
+struct ListJobsQuery {
+    limit: Option<usize>,
+}
+
+async fn list_jobs(
+    State(state): State<HubState>,
+    AuthUser(session): AuthUser,
+    Query(query): Query<ListJobsQuery>,
+) -> Result<Json<JobListResponse>, HubError> {
+    let list = db::list_jobs(&state.pool, &session.account_id, query.limit).await?;
+    Ok(Json(list))
 }
 
 async fn get_job(
@@ -267,14 +286,35 @@ async fn update_node_budget(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct CasScopeQuery {
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+impl CasScopeQuery {
+    fn normalized(&self) -> Option<&str> {
+        self.scope
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+}
+
 async fn cas_missing(
     State(state): State<HubState>,
     AuthUser(session): AuthUser,
+    Query(query): Query<CasScopeQuery>,
     JsonBody(req): JsonBody<CasMissingRequest>,
 ) -> Result<Json<CasMissingResponse>, HubError> {
     let missing = state
         .cas
-        .find_missing(&state.pool, &session.account_id, &req.digests)
+        .find_missing_in_scope(
+            &state.pool,
+            &session.account_id,
+            query.normalized(),
+            &req.digests,
+        )
         .await?;
     Ok(Json(CasMissingResponse { missing }))
 }
@@ -283,6 +323,7 @@ async fn put_cas_chunk(
     State(state): State<HubState>,
     AuthUser(session): AuthUser,
     Path(hash): Path<String>,
+    Query(query): Query<CasScopeQuery>,
     req: Request,
 ) -> Result<StatusCode, HubError> {
     let bytes = match Bytes::from_request(req, &state).await {
@@ -300,7 +341,13 @@ async fn put_cas_chunk(
     };
     state
         .cas
-        .put_chunk(&state.pool, &session.account_id, &hash, &bytes)
+        .put_chunk_in_scope(
+            &state.pool,
+            &session.account_id,
+            query.normalized(),
+            &hash,
+            &bytes,
+        )
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -309,10 +356,11 @@ async fn get_cas_chunk(
     State(state): State<HubState>,
     AuthUser(session): AuthUser,
     Path(hash): Path<String>,
+    Query(query): Query<CasScopeQuery>,
 ) -> Result<Response, HubError> {
     let bytes = state
         .cas
-        .get_chunk(&state.pool, &session.account_id, &hash)
+        .get_chunk_in_scope(&state.pool, &session.account_id, query.normalized(), &hash)
         .await?;
     Ok((
         StatusCode::OK,

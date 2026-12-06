@@ -34,8 +34,10 @@ const GIB: u64 = 1024 * 1024 * 1024;
 struct FakeHubState {
     nodes: Vec<RegisteredNode>,
     jobs: HashMap<String, JobStatusResponse>,
+    submitted_reqs: HashMap<String, SubmitJobRequest>,
     logs: HashMap<String, Vec<SealedLogFrameView>>,
     cas: HashMap<String, Vec<u8>>,
+    peer_signing_keys: HashMap<String, [u8; 32]>,
     submitted_count: usize,
     cas_put_count: usize,
 }
@@ -142,6 +144,7 @@ impl FakeBackend {
         };
         let state = FakeHubState {
             nodes: vec![node],
+            peer_signing_keys: HashMap::from([(identity.device_id.clone(), keys.public().signing)]),
             ..FakeHubState::default()
         };
         Self {
@@ -187,6 +190,9 @@ impl McpHubBackend for FakeBackend {
         Box::pin(async move {
             let mut guard = self.state.lock().expect("lock");
             guard.submitted_count += 1;
+            guard
+                .submitted_reqs
+                .insert(req.job.job_id.clone(), req.clone());
             let shards: Vec<ShardStatusView> = req
                 .job
                 .shards
@@ -284,10 +290,10 @@ impl McpHubBackend for FakeBackend {
     }
 
     fn peer_key_resolver(&self) -> Result<Arc<dyn PeerKeyResolver>, McpError> {
-        Ok(Arc::new(StaticPeerResolver::new(HashMap::from([(
-            self.identity.device_id.clone(),
-            self.keys.public().signing,
-        )]))))
+        let guard = self.state.lock().expect("lock");
+        Ok(Arc::new(StaticPeerResolver::new(
+            guard.peer_signing_keys.clone(),
+        )))
     }
 }
 
@@ -1065,6 +1071,277 @@ async fn forged_sender_signing_key_is_rejected_on_logs_and_artifacts() {
     assert!(
         art_err.error.is_some(),
         "forged sender_signing_key must be rejected on compute_artifacts"
+    );
+    let _ = std::fs::remove_dir_all(&out_dir);
+}
+
+#[tokio::test]
+async fn mcp_action_cache_hashing_and_cached_artifacts_work() {
+    let backend = Arc::new(FakeBackend::new());
+    let server = Arc::new(McpServer::new(backend.clone()));
+
+    let run_resp = server
+        .handle_request(compute_mcp::JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(1)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "compute_run",
+                "arguments": {
+                    "command": ["echo", "cached"],
+                    "use_action_cache": true
+                }
+            })),
+        })
+        .await
+        .expect("run");
+    let run_job_id = run_resp.result.expect("run res")["task"]["taskId"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+
+    let fanout_resp = server
+        .handle_request(compute_mcp::JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(2)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "compute_fanout",
+                "arguments": {
+                    "use_action_cache": true,
+                    "shards": [
+                        { "id": "s1", "command": ["echo", "one"] },
+                        { "id": "s2", "command": ["echo", "two"], "use_action_cache": false }
+                    ]
+                }
+            })),
+        })
+        .await
+        .expect("fanout");
+    let fanout_job_id = fanout_resp.result.expect("fanout res")["task"]["taskId"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+
+    let dag_1_resp = server
+        .handle_request(compute_mcp::JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(3)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "compute_dag",
+                "arguments": {
+                    "use_action_cache": true,
+                    "shards": [
+                        { "id": "A", "command": ["sh", "-c", "echo v1"] },
+                        { "id": "B", "command": ["sh", "-c", "echo b"] },
+                        { "id": "I", "command": ["sh", "-c", "echo indep"] }
+                    ],
+                    "edges": [
+                        { "parent_shard_id": "A", "child_shard_id": "B" }
+                    ]
+                }
+            })),
+        })
+        .await
+        .expect("dag1");
+    let dag_1_id = dag_1_resp.result.expect("dag1 res")["task"]["taskId"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+
+    let dag_2_resp = server
+        .handle_request(compute_mcp::JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(4)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "compute_dag",
+                "arguments": {
+                    "use_action_cache": true,
+                    "shards": [
+                        { "id": "A", "command": ["sh", "-c", "echo v2"] },
+                        { "id": "B", "command": ["sh", "-c", "echo b"] },
+                        { "id": "I", "command": ["sh", "-c", "echo indep"] }
+                    ],
+                    "edges": [
+                        { "parent_shard_id": "A", "child_shard_id": "B" }
+                    ]
+                }
+            })),
+        })
+        .await
+        .expect("dag2");
+    let dag_2_id = dag_2_resp.result.expect("dag2 res")["task"]["taskId"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+
+    {
+        let guard = backend.state.lock().expect("lock");
+        let run_req = &guard.submitted_reqs[&run_job_id];
+        assert!(run_req.job.shards[0].use_action_cache);
+        assert_eq!(run_req.job.shards[0].action_key_hash.len(), 64);
+
+        let fanout_req = &guard.submitted_reqs[&fanout_job_id];
+        assert!(fanout_req.job.shards[0].use_action_cache);
+        assert_eq!(fanout_req.job.shards[0].action_key_hash.len(), 64);
+        assert!(!fanout_req.job.shards[1].use_action_cache);
+        assert!(fanout_req.job.shards[1].action_key_hash.is_empty());
+
+        let d1 = &guard.submitted_reqs[&dag_1_id].job.shards;
+        let d2 = &guard.submitted_reqs[&dag_2_id].job.shards;
+        let hash = |shards: &[compute_contracts::ShardSpec], id: &str| {
+            shards
+                .iter()
+                .find(|s| s.shard_id == id)
+                .expect("shard")
+                .action_key_hash
+                .clone()
+        };
+        assert_ne!(hash(d1, "A"), hash(d2, "A"));
+        assert_ne!(hash(d1, "B"), hash(d2, "B"));
+        assert_eq!(hash(d1, "I"), hash(d2, "I"));
+    }
+
+    // Verify compute_artifacts decrypts a cache-hit shard produced by another trusted device.
+    let peer_keys = DeviceKeys::generate().expect("peer keys");
+    let peer_device_id = "peer-submitter".to_owned();
+    let source_job_id = "job-cached-origin".to_owned();
+    let old_job_key = JobKey::generate().expect("old job key");
+    let artifact_bytes = b"cached-mcp-output-bytes";
+    let (manifest, plain_chunks) = build_merkle_manifest(
+        &[ManifestInputFile {
+            path: "out.bin",
+            executable: false,
+            data: artifact_bytes,
+        }],
+        MAX_CHUNK_BYTES,
+    )
+    .expect("manifest");
+    let sealed_manifest = old_job_key
+        .seal_manifest(&backend.identity.account_id, &source_job_id, &manifest)
+        .expect("seal manifest");
+    let wrapped = wrap_job_key(
+        &peer_keys,
+        &backend.keys.public(),
+        CONTEXT_WRAP_V1,
+        source_job_id.as_bytes(),
+        &old_job_key,
+    )
+    .expect("wrap");
+    let cached_env = WrappedKeyEnvelope {
+        device_id: backend.identity.device_id.clone(),
+        ephemeral_public: B64.encode(wrapped.ephemeral),
+        ciphertext: B64.encode(wrapped.sealed.to_bytes()),
+        sender_signing_key: B64.encode(peer_keys.public().signing),
+        signature: B64.encode(wrapped.signature),
+    };
+
+    let target_job_id = "job-cache-consumer".to_owned();
+    let new_job_key = JobKey::generate().expect("new job key");
+    {
+        let mut guard = backend.state.lock().expect("lock");
+        guard
+            .peer_signing_keys
+            .insert(peer_device_id.clone(), peer_keys.public().signing);
+        guard
+            .cas
+            .insert(manifest.root_blake3_hex.clone(), sealed_manifest.to_bytes());
+        for chunk in &plain_chunks {
+            let sealed_chunk = old_job_key
+                .seal_chunk(&backend.identity.account_id, &source_job_id, &chunk.data)
+                .expect("seal chunk");
+            guard.cas.insert(
+                chunk.digest.blake3_hex.clone(),
+                sealed_chunk.payload.to_bytes(),
+            );
+        }
+        guard.jobs.insert(
+            target_job_id.clone(),
+            JobStatusResponse {
+                job_id: target_job_id.clone(),
+                submitter_device_id: backend.identity.device_id.clone(),
+                state: JobState::Completed,
+                kind: compute_contracts::JobKind::Single,
+                priority: compute_contracts::JobPriority::Interactive,
+                retry_policy: compute_contracts::RetryPolicy::Idempotent,
+                failure_policy: compute_contracts::FailurePolicy::FailFast,
+                manifest_digest: Some(CasDigest {
+                    blake3_hex: "b".repeat(64),
+                    size_bytes: 1,
+                }),
+                sealed_manifest: String::new(),
+                wrapped_keys: vec![],
+                shards: vec![ShardStatusView {
+                    shard_id: "shard-0".into(),
+                    shard_index: 0,
+                    state: ShardState::Completed,
+                    cache_hit: true,
+                    cached_from_job_id: Some(source_job_id),
+                    cached_submitter_device_id: Some(peer_device_id),
+                    cached_wrapped_keys: vec![cached_env],
+                    output_digest: Some(CasDigest {
+                        blake3_hex: manifest.root_blake3_hex.clone(),
+                        size_bytes: manifest.total_bytes,
+                    }),
+                    ..ShardStatusView::default()
+                }],
+                created_at: "2026-12-06T00:00:00Z".into(),
+                completed_at: Some("2026-12-06T00:00:01Z".into()),
+            },
+        );
+    }
+
+    let fresh_server = Arc::new(McpServer::new(backend.clone()));
+    // Pre-seed the outer job key so resolve_job_key succeeds while shard-0 exercises cached_from_job_id unwrap.
+    // Call via compute_artifacts using JobKeyStore helper on fresh server? Let's attach an outer wrapped_key too:
+    {
+        let outer_wrap = wrap_job_key(
+            &backend.keys,
+            &backend.keys.public(),
+            CONTEXT_WRAP_V1,
+            target_job_id.as_bytes(),
+            &new_job_key,
+        )
+        .expect("outer wrap");
+        let mut guard = backend.state.lock().expect("lock");
+        let j = guard.jobs.get_mut(&target_job_id).expect("job");
+        j.wrapped_keys.push(WrappedKeyEnvelope {
+            device_id: backend.identity.device_id.clone(),
+            ephemeral_public: B64.encode(outer_wrap.ephemeral),
+            ciphertext: B64.encode(outer_wrap.sealed.to_bytes()),
+            sender_signing_key: B64.encode(backend.keys.public().signing),
+            signature: B64.encode(outer_wrap.signature),
+        });
+    }
+
+    let out_dir = std::env::temp_dir().join(format!("orbyn-cached-art-{}", Uuid::new_v4()));
+    let art_resp = fresh_server
+        .handle_request(compute_mcp::JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(5)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "compute_artifacts",
+                "arguments": {
+                    "job_id": target_job_id,
+                    "output_dir": out_dir.to_string_lossy(),
+                }
+            })),
+        })
+        .await
+        .expect("cached artifacts");
+    assert!(
+        art_resp.error.is_none(),
+        "unexpected err: {:?}",
+        art_resp.error
+    );
+    let sc = &art_resp.result.expect("res")["structuredContent"];
+    assert_eq!(sc["files_written"], 1);
+    assert_eq!(
+        std::fs::read(out_dir.join("out.bin")).expect("read"),
+        artifact_bytes
     );
     let _ = std::fs::remove_dir_all(&out_dir);
 }

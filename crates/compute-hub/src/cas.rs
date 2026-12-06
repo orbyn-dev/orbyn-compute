@@ -20,6 +20,19 @@ pub fn validate_blake3_hex(hash: &str) -> Result<(), HubError> {
     Ok(())
 }
 
+/// Validates an optional job/CAS scope identifier (`1..=128` ASCII `[A-Za-z0-9_-]`).
+pub fn validate_scope_id(scope: &str) -> Result<(), HubError> {
+    if scope.is_empty()
+        || scope.len() > 128
+        || !scope
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(HubError::BadRequest("Invalid CAS scope identifier.".into()));
+    }
+    Ok(())
+}
+
 /// Manages `<= 8 MiB` encrypted CAS objects on disk with a global byte quota and TTL.
 #[derive(Clone, Debug)]
 pub struct CasStore {
@@ -41,10 +54,20 @@ impl CasStore {
         &self.root
     }
 
-    fn object_path(&self, account_id: &str, blake3_hex: &str) -> PathBuf {
-        // Hash account_id into a fixed hex folder name to prevent any path traversal.
+    fn object_path(&self, account_id: &str, scope: Option<&str>, blake3_hex: &str) -> PathBuf {
+        // Hash account_id and scope into fixed hex folder names to prevent path traversal.
         let acct_dir = blake3::hash(account_id.as_bytes()).to_hex().to_string();
-        self.root.join(acct_dir).join(blake3_hex)
+        match scope {
+            Some(scope_id) => {
+                let scope_dir = blake3::hash(scope_id.as_bytes()).to_hex().to_string();
+                self.root
+                    .join(acct_dir)
+                    .join("scoped")
+                    .join(scope_dir)
+                    .join(blake3_hex)
+            }
+            None => self.root.join(acct_dir).join(blake3_hex),
+        }
     }
 
     fn next_expiry(&self) -> DateTime<Utc> {
@@ -59,6 +82,21 @@ impl CasStore {
         account_id: &str,
         digests: &[String],
     ) -> Result<Vec<String>, HubError> {
+        self.find_missing_in_scope(pool, account_id, None, digests)
+            .await
+    }
+
+    /// Scoped variant of [`CasStore::find_missing`] isolating encrypted blobs per job `scope`.
+    pub async fn find_missing_in_scope(
+        &self,
+        pool: &PgPool,
+        account_id: &str,
+        scope: Option<&str>,
+        digests: &[String],
+    ) -> Result<Vec<String>, HubError> {
+        if let Some(s) = scope {
+            validate_scope_id(s)?;
+        }
         for d in digests {
             validate_blake3_hex(d)?;
         }
@@ -66,15 +104,36 @@ impl CasStore {
             return Ok(Vec::new());
         }
 
-        let rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT blake3_hash, disk_path
-             FROM cas_objects
-             WHERE account_id = $1 AND blake3_hash = ANY($2)",
-        )
-        .bind(account_id)
-        .bind(digests)
-        .fetch_all(pool)
-        .await?;
+        let rows: Vec<(String, String)> = match scope {
+            Some(scope_id) => {
+                sqlx::query_as(
+                    "SELECT blake3_hash, disk_path
+                     FROM cas_scoped_objects
+                     WHERE account_id = $1
+                       AND scope_id = $2
+                       AND blake3_hash = ANY($3)
+                       AND expires_at > now()",
+                )
+                .bind(account_id)
+                .bind(scope_id)
+                .bind(digests)
+                .fetch_all(pool)
+                .await?
+            }
+            None => {
+                sqlx::query_as(
+                    "SELECT blake3_hash, disk_path
+                     FROM cas_objects
+                     WHERE account_id = $1
+                       AND blake3_hash = ANY($2)
+                       AND expires_at > now()",
+                )
+                .bind(account_id)
+                .bind(digests)
+                .fetch_all(pool)
+                .await?
+            }
+        };
 
         let mut present = Vec::with_capacity(rows.len());
         for (hash, disk_path) in rows {
@@ -82,27 +141,59 @@ impl CasStore {
                 present.push(hash);
             } else {
                 // Clean up stale metadata if the underlying file disappeared.
-                let _ = sqlx::query(
-                    "DELETE FROM cas_objects WHERE account_id = $1 AND blake3_hash = $2",
-                )
-                .bind(account_id)
-                .bind(&hash)
-                .execute(pool)
-                .await;
+                match scope {
+                    Some(scope_id) => {
+                        let _ = sqlx::query(
+                            "DELETE FROM cas_scoped_objects
+                             WHERE account_id = $1 AND scope_id = $2 AND blake3_hash = $3",
+                        )
+                        .bind(account_id)
+                        .bind(scope_id)
+                        .bind(&hash)
+                        .execute(pool)
+                        .await;
+                    }
+                    None => {
+                        let _ = sqlx::query(
+                            "DELETE FROM cas_objects WHERE account_id = $1 AND blake3_hash = $2",
+                        )
+                        .bind(account_id)
+                        .bind(&hash)
+                        .execute(pool)
+                        .await;
+                    }
+                }
             }
         }
 
         if !present.is_empty() {
-            sqlx::query(
-                "UPDATE cas_objects
-                 SET expires_at = $3
-                 WHERE account_id = $1 AND blake3_hash = ANY($2)",
-            )
-            .bind(account_id)
-            .bind(&present)
-            .bind(self.next_expiry())
-            .execute(pool)
-            .await?;
+            match scope {
+                Some(scope_id) => {
+                    sqlx::query(
+                        "UPDATE cas_scoped_objects
+                         SET expires_at = $4
+                         WHERE account_id = $1 AND scope_id = $2 AND blake3_hash = ANY($3)",
+                    )
+                    .bind(account_id)
+                    .bind(scope_id)
+                    .bind(&present)
+                    .bind(self.next_expiry())
+                    .execute(pool)
+                    .await?;
+                }
+                None => {
+                    sqlx::query(
+                        "UPDATE cas_objects
+                         SET expires_at = $3
+                         WHERE account_id = $1 AND blake3_hash = ANY($2)",
+                    )
+                    .bind(account_id)
+                    .bind(&present)
+                    .bind(self.next_expiry())
+                    .execute(pool)
+                    .await?;
+                }
+            }
         }
 
         let missing = digests
@@ -121,6 +212,22 @@ impl CasStore {
         blake3_hex: &str,
         bytes: &[u8],
     ) -> Result<(), HubError> {
+        self.put_chunk_in_scope(pool, account_id, None, blake3_hex, bytes)
+            .await
+    }
+
+    /// Scoped variant of [`CasStore::put_chunk`] isolating encrypted blobs per job `scope`.
+    pub async fn put_chunk_in_scope(
+        &self,
+        pool: &PgPool,
+        account_id: &str,
+        scope: Option<&str>,
+        blake3_hex: &str,
+        bytes: &[u8],
+    ) -> Result<(), HubError> {
+        if let Some(s) = scope {
+            validate_scope_id(s)?;
+        }
         validate_blake3_hex(blake3_hex)?;
         if bytes.len() > MAX_CHUNK_BYTES {
             return Err(HubError::PayloadTooLarge(
@@ -137,18 +244,36 @@ impl CasStore {
             .execute(&mut *tx)
             .await?;
 
-        let existing_size: Option<i64> = sqlx::query_scalar(
-            "SELECT size_bytes FROM cas_objects WHERE account_id = $1 AND blake3_hash = $2",
-        )
-        .bind(account_id)
-        .bind(blake3_hex)
-        .fetch_optional(&mut *tx)
-        .await?;
+        let existing_size: Option<i64> =
+            match scope {
+                Some(scope_id) => {
+                    sqlx::query_scalar(
+                        "SELECT size_bytes FROM cas_scoped_objects
+                     WHERE account_id = $1 AND scope_id = $2 AND blake3_hash = $3",
+                    )
+                    .bind(account_id)
+                    .bind(scope_id)
+                    .bind(blake3_hex)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                }
+                None => sqlx::query_scalar(
+                    "SELECT size_bytes FROM cas_objects WHERE account_id = $1 AND blake3_hash = $2",
+                )
+                .bind(account_id)
+                .bind(blake3_hex)
+                .fetch_optional(&mut *tx)
+                .await?,
+            };
 
-        let total_used: i64 =
-            sqlx::query_scalar("SELECT COALESCE(SUM(size_bytes), 0)::BIGINT FROM cas_objects")
-                .fetch_one(&mut *tx)
-                .await?;
+        let total_used: i64 = sqlx::query_scalar(
+            "SELECT (
+                 COALESCE((SELECT SUM(size_bytes) FROM cas_objects), 0)
+                 + COALESCE((SELECT SUM(size_bytes) FROM cas_scoped_objects), 0)
+             )::BIGINT",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
 
         let existing_u64 = existing_size
             .and_then(|v| u64::try_from(v).ok())
@@ -161,7 +286,7 @@ impl CasStore {
             return Err(HubError::CasQuotaExceeded);
         }
 
-        let dest = self.object_path(account_id, blake3_hex);
+        let dest = self.object_path(account_id, scope, blake3_hex);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).await?;
         }
@@ -178,21 +303,44 @@ impl CasStore {
         }
 
         let disk_path = dest.to_string_lossy().into_owned();
-        sqlx::query(
-            "INSERT INTO cas_objects (account_id, blake3_hash, size_bytes, expires_at, disk_path)
-             VALUES ($1, $2, $3, $4, $5)
-             ON CONFLICT (account_id, blake3_hash) DO UPDATE
-             SET size_bytes = EXCLUDED.size_bytes,
-                 expires_at = EXCLUDED.expires_at,
-                 disk_path = EXCLUDED.disk_path",
-        )
-        .bind(account_id)
-        .bind(blake3_hex)
-        .bind(size_i64)
-        .bind(self.next_expiry())
-        .bind(disk_path)
-        .execute(&mut *tx)
-        .await?;
+        let expiry = self.next_expiry();
+        match scope {
+            Some(scope_id) => {
+                sqlx::query(
+                    "INSERT INTO cas_scoped_objects (account_id, scope_id, blake3_hash, size_bytes, expires_at, disk_path)
+                     VALUES ($1, $2, $3, $4, $5, $6)
+                     ON CONFLICT (account_id, scope_id, blake3_hash) DO UPDATE
+                     SET size_bytes = EXCLUDED.size_bytes,
+                         expires_at = EXCLUDED.expires_at,
+                         disk_path = EXCLUDED.disk_path",
+                )
+                .bind(account_id)
+                .bind(scope_id)
+                .bind(blake3_hex)
+                .bind(size_i64)
+                .bind(expiry)
+                .bind(disk_path)
+                .execute(&mut *tx)
+                .await?;
+            }
+            None => {
+                sqlx::query(
+                    "INSERT INTO cas_objects (account_id, blake3_hash, size_bytes, expires_at, disk_path)
+                     VALUES ($1, $2, $3, $4, $5)
+                     ON CONFLICT (account_id, blake3_hash) DO UPDATE
+                     SET size_bytes = EXCLUDED.size_bytes,
+                         expires_at = EXCLUDED.expires_at,
+                         disk_path = EXCLUDED.disk_path",
+                )
+                .bind(account_id)
+                .bind(blake3_hex)
+                .bind(size_i64)
+                .bind(expiry)
+                .bind(disk_path)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
 
         tx.commit().await?;
         Ok(())
@@ -205,14 +353,81 @@ impl CasStore {
         account_id: &str,
         blake3_hex: &str,
     ) -> Result<Vec<u8>, HubError> {
+        self.get_chunk_in_scope(pool, account_id, None, blake3_hex)
+            .await
+    }
+
+    /// Scoped variant of [`CasStore::get_chunk`] with unscoped backwards-compatibility lookup.
+    pub async fn get_chunk_in_scope(
+        &self,
+        pool: &PgPool,
+        account_id: &str,
+        scope: Option<&str>,
+        blake3_hex: &str,
+    ) -> Result<Vec<u8>, HubError> {
+        if let Some(s) = scope {
+            validate_scope_id(s)?;
+        }
         validate_blake3_hex(blake3_hex)?;
-        let disk_path: Option<String> = sqlx::query_scalar(
-            "SELECT disk_path FROM cas_objects WHERE account_id = $1 AND blake3_hash = $2",
-        )
-        .bind(account_id)
-        .bind(blake3_hex)
-        .fetch_optional(pool)
-        .await?;
+
+        let disk_path: Option<String> = match scope {
+            Some(scope_id) => {
+                let scoped: Option<String> = sqlx::query_scalar(
+                    "SELECT disk_path FROM cas_scoped_objects
+                     WHERE account_id = $1
+                       AND scope_id = $2
+                       AND blake3_hash = $3
+                       AND expires_at > now()",
+                )
+                .bind(account_id)
+                .bind(scope_id)
+                .bind(blake3_hex)
+                .fetch_optional(pool)
+                .await?;
+                if scoped.is_some() {
+                    scoped
+                } else {
+                    sqlx::query_scalar(
+                        "SELECT disk_path FROM cas_objects
+                         WHERE account_id = $1
+                           AND blake3_hash = $2
+                           AND expires_at > now()",
+                    )
+                    .bind(account_id)
+                    .bind(blake3_hex)
+                    .fetch_optional(pool)
+                    .await?
+                }
+            }
+            None => {
+                let legacy: Option<String> = sqlx::query_scalar(
+                    "SELECT disk_path FROM cas_objects
+                     WHERE account_id = $1
+                       AND blake3_hash = $2
+                       AND expires_at > now()",
+                )
+                .bind(account_id)
+                .bind(blake3_hex)
+                .fetch_optional(pool)
+                .await?;
+                if legacy.is_some() {
+                    legacy
+                } else {
+                    sqlx::query_scalar(
+                        "SELECT disk_path FROM cas_scoped_objects
+                         WHERE account_id = $1
+                           AND blake3_hash = $2
+                           AND expires_at > now()
+                         ORDER BY expires_at DESC
+                         LIMIT 1",
+                    )
+                    .bind(account_id)
+                    .bind(blake3_hex)
+                    .fetch_optional(pool)
+                    .await?
+                }
+            }
+        };
 
         let path = disk_path.ok_or(HubError::NotFound)?;
         match fs::read(&path).await {
@@ -227,18 +442,35 @@ impl CasStore {
         &self,
         pool: &PgPool,
         account_id: &str,
+        scope: Option<&str>,
         digests: &[String],
     ) -> Result<(), HubError> {
         if digests.is_empty() {
             return Ok(());
         }
+        if let Some(s) = scope {
+            validate_scope_id(s)?;
+        }
+        let expiry = self.next_expiry();
+        if let Some(scope_id) = scope {
+            sqlx::query(
+                "UPDATE cas_scoped_objects SET expires_at = GREATEST(expires_at, $4)
+                 WHERE account_id = $1 AND scope_id = $2 AND blake3_hash = ANY($3)",
+            )
+            .bind(account_id)
+            .bind(scope_id)
+            .bind(digests)
+            .bind(expiry)
+            .execute(pool)
+            .await?;
+        }
         sqlx::query(
-            "UPDATE cas_objects SET expires_at = $3
+            "UPDATE cas_objects SET expires_at = GREATEST(expires_at, $3)
              WHERE account_id = $1 AND blake3_hash = ANY($2)",
         )
         .bind(account_id)
         .bind(digests)
-        .bind(self.next_expiry())
+        .bind(expiry)
         .execute(pool)
         .await?;
         Ok(())
@@ -246,16 +478,23 @@ impl CasStore {
 
     /// Deletes expired CAS objects from Postgres and removes their files on disk.
     pub async fn sweep_expired(&self, pool: &PgPool) -> Result<u64, HubError> {
-        let rows: Vec<(String, String, String)> = sqlx::query_as(
+        let legacy_rows: Vec<(String, String, String)> = sqlx::query_as(
             "DELETE FROM cas_objects
              WHERE expires_at <= now()
              RETURNING account_id, blake3_hash, disk_path",
         )
         .fetch_all(pool)
         .await?;
+        let scoped_rows: Vec<(String, String, String)> = sqlx::query_as(
+            "DELETE FROM cas_scoped_objects
+             WHERE expires_at <= now()
+             RETURNING account_id, blake3_hash, disk_path",
+        )
+        .fetch_all(pool)
+        .await?;
 
-        let count = rows.len() as u64;
-        for (_, _, path) in rows {
+        let count = (legacy_rows.len() + scoped_rows.len()) as u64;
+        for (_, _, path) in legacy_rows.into_iter().chain(scoped_rows) {
             match fs::remove_file(&path).await {
                 Ok(()) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}

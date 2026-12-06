@@ -6,8 +6,6 @@ use std::sync::{Arc, Mutex};
 
 use zeroize::Zeroizing;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use compute_contracts::{
     JobStatusResponse, LogsPageResponse, NodeListResponse, SubmitJobRequest, SubmitJobResponse,
 };
@@ -16,7 +14,7 @@ use compute_node::NodeError;
 use compute_node::client::{
     CasTransport, EngineAuthClient, HttpEngineClient, HubHttpClient, KeyStore, StoredDeviceIdentity,
 };
-use compute_node::worker::{EnginePeerResolver, PeerKeyResolver};
+use compute_node::worker::{EnginePeerResolver, PeerKeyResolver, trusted_recipients_from_devices};
 
 use crate::error::McpError;
 
@@ -139,23 +137,11 @@ impl McpHubBackend for LiveHubBackend {
             let (id, _, engine, _) = self.cached_clients()?;
             let keys = id.decode_keys()?;
             let devices = engine.list_devices(&id.session_token).await?;
-            let mut recipients = Vec::new();
-            for dev in devices {
-                if dev.state != "trusted" {
-                    continue;
-                }
-                if let (Ok(sig), Ok(agr)) =
-                    (B64.decode(&dev.signing_key), B64.decode(&dev.agreement_key))
-                    && let (Ok(signing), Ok(agreement)) =
-                        (sig.as_slice().try_into(), agr.as_slice().try_into())
-                {
-                    recipients.push((dev.id, DevicePublic { signing, agreement }));
-                }
-            }
-            if !recipients.iter().any(|(d, _)| d == &id.device_id) {
-                recipients.push((id.device_id.clone(), keys.public()));
-            }
-            Ok(recipients)
+            Ok(trusted_recipients_from_devices(
+                &devices,
+                &id.device_id,
+                keys.public(),
+            ))
         })
     }
 

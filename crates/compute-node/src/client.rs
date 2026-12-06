@@ -11,8 +11,8 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use compute_contracts::{
-    ApiError, CasMissingRequest, CasMissingResponse, JobStatusResponse, LogsPageResponse,
-    NodeBudget, NodeControlAction, NodeListResponse, RemoteBudgetUpdateRequest,
+    ApiError, CasMissingRequest, CasMissingResponse, JobListResponse, JobStatusResponse,
+    LogsPageResponse, NodeBudget, NodeControlAction, NodeListResponse, RemoteBudgetUpdateRequest,
     RemoteNodeControlRequest, SubmitJobRequest, SubmitJobResponse,
 };
 use compute_crypto::{DeviceKeys, JobKey};
@@ -615,6 +615,34 @@ pub trait CasTransport: Send + Sync {
         ciphertext: Vec<u8>,
     ) -> BoxFuture<'a, Result<(), NodeError>>;
     fn get_chunk<'a>(&'a self, blake3_hex: &'a str) -> BoxFuture<'a, Result<Vec<u8>, NodeError>>;
+
+    /// Scope-isolated variant (`?scope=<job_id>`) preventing cross-job chunk ciphertext collisions.
+    fn missing_chunks_scoped<'a>(
+        &'a self,
+        _scope: &'a str,
+        digests: Vec<String>,
+    ) -> BoxFuture<'a, Result<Vec<String>, NodeError>> {
+        self.missing_chunks(digests)
+    }
+
+    /// Scope-isolated variant of [`CasTransport::put_chunk`].
+    fn put_chunk_scoped<'a>(
+        &'a self,
+        _scope: &'a str,
+        blake3_hex: &'a str,
+        ciphertext: Vec<u8>,
+    ) -> BoxFuture<'a, Result<(), NodeError>> {
+        self.put_chunk(blake3_hex, ciphertext)
+    }
+
+    /// Scope-isolated variant of [`CasTransport::get_chunk`].
+    fn get_chunk_scoped<'a>(
+        &'a self,
+        _scope: &'a str,
+        blake3_hex: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<u8>, NodeError>> {
+        self.get_chunk(blake3_hex)
+    }
 }
 
 /// HTTP client for Compute Hub API routes (`/v1/jobs`, `/v1/cas`, `/v1/nodes`).
@@ -654,6 +682,14 @@ impl HubHttpClient {
 
     pub async fn get_job(&self, job_id: &str) -> Result<JobStatusResponse, NodeError> {
         self.get_json(&format!("/v1/jobs/{job_id}")).await
+    }
+
+    pub async fn list_jobs(&self, limit: Option<usize>) -> Result<JobListResponse, NodeError> {
+        let path = match limit {
+            Some(l) => format!("/v1/jobs?limit={l}"),
+            None => "/v1/jobs".to_owned(),
+        };
+        self.get_json(&path).await
     }
 
     pub async fn cancel_job(&self, job_id: &str) -> Result<(), NodeError> {
@@ -784,6 +820,58 @@ impl HubHttpClient {
         }
         Ok(serde_json::from_slice(&body)?)
     }
+    fn cas_path(path: &str, scope: Option<&str>) -> Result<String, NodeError> {
+        let Some(scope_id) = scope.filter(|s| !s.is_empty()) else {
+            return Ok(path.to_owned());
+        };
+        let mut url = Url::parse(&format!("http://localhost{path}"))
+            .map_err(|e| NodeError::InvalidInput(format!("invalid CAS path `{path}`: {e}")))?;
+        url.query_pairs_mut().append_pair("scope", scope_id);
+        let query = url.query().unwrap_or("");
+        Ok(format!("{path}?{query}"))
+    }
+
+    async fn put_cas_bytes(
+        &self,
+        scope: Option<&str>,
+        blake3_hex: &str,
+        ciphertext: Vec<u8>,
+    ) -> Result<(), NodeError> {
+        let path = Self::cas_path(&format!("/v1/cas/{blake3_hex}"), scope)?;
+        let resp = self
+            .client
+            .put(format!("{}{path}", self.base))
+            .bearer_auth(self.bearer_token.as_str())
+            .body(ciphertext)
+            .send()
+            .await
+            .map_err(|e| NodeError::Transport(e.to_string()))?;
+        let (status, body) = read_bounded_response(resp).await?;
+        if !(200..300).contains(&status) {
+            return Err(map_server_error(status, &body));
+        }
+        Ok(())
+    }
+
+    async fn get_cas_bytes(
+        &self,
+        scope: Option<&str>,
+        blake3_hex: &str,
+    ) -> Result<Vec<u8>, NodeError> {
+        let path = Self::cas_path(&format!("/v1/cas/{blake3_hex}"), scope)?;
+        let resp = self
+            .client
+            .get(format!("{}{path}", self.base))
+            .bearer_auth(self.bearer_token.as_str())
+            .send()
+            .await
+            .map_err(|e| NodeError::Transport(e.to_string()))?;
+        let (status, body) = read_bounded_response(resp).await?;
+        if !(200..300).contains(&status) {
+            return Err(map_server_error(status, &body));
+        }
+        Ok(body)
+    }
 }
 
 impl CasTransport for HubHttpClient {
@@ -804,38 +892,45 @@ impl CasTransport for HubHttpClient {
         blake3_hex: &'a str,
         ciphertext: Vec<u8>,
     ) -> BoxFuture<'a, Result<(), NodeError>> {
-        Box::pin(async move {
-            let resp = self
-                .client
-                .put(format!("{}/v1/cas/{blake3_hex}", self.base))
-                .bearer_auth(self.bearer_token.as_str())
-                .body(ciphertext)
-                .send()
-                .await
-                .map_err(|e| NodeError::Transport(e.to_string()))?;
-            let (status, body) = read_bounded_response(resp).await?;
-            if !(200..300).contains(&status) {
-                return Err(map_server_error(status, &body));
-            }
-            Ok(())
-        })
+        Box::pin(async move { self.put_cas_bytes(None, blake3_hex, ciphertext).await })
     }
 
     fn get_chunk<'a>(&'a self, blake3_hex: &'a str) -> BoxFuture<'a, Result<Vec<u8>, NodeError>> {
+        Box::pin(async move { self.get_cas_bytes(None, blake3_hex).await })
+    }
+
+    fn missing_chunks_scoped<'a>(
+        &'a self,
+        scope: &'a str,
+        digests: Vec<String>,
+    ) -> BoxFuture<'a, Result<Vec<String>, NodeError>> {
         Box::pin(async move {
-            let resp = self
-                .client
-                .get(format!("{}/v1/cas/{blake3_hex}", self.base))
-                .bearer_auth(self.bearer_token.as_str())
-                .send()
-                .await
-                .map_err(|e| NodeError::Transport(e.to_string()))?;
-            let (status, body) = read_bounded_response(resp).await?;
-            if !(200..300).contains(&status) {
-                return Err(map_server_error(status, &body));
-            }
-            Ok(body)
+            let path = Self::cas_path("/v1/cas/missing", Some(scope))?;
+            let resp: CasMissingResponse = self
+                .post_json(&path, &CasMissingRequest { digests })
+                .await?;
+            Ok(resp.missing)
         })
+    }
+
+    fn put_chunk_scoped<'a>(
+        &'a self,
+        scope: &'a str,
+        blake3_hex: &'a str,
+        ciphertext: Vec<u8>,
+    ) -> BoxFuture<'a, Result<(), NodeError>> {
+        Box::pin(async move {
+            self.put_cas_bytes(Some(scope), blake3_hex, ciphertext)
+                .await
+        })
+    }
+
+    fn get_chunk_scoped<'a>(
+        &'a self,
+        scope: &'a str,
+        blake3_hex: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<u8>, NodeError>> {
+        Box::pin(async move { self.get_cas_bytes(Some(scope), blake3_hex).await })
     }
 }
 
@@ -964,7 +1059,7 @@ mod tests {
                     .expect("json")
                 };
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
                     body.len(),
                     body
                 );

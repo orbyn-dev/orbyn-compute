@@ -43,7 +43,7 @@ impl McpError {
             | Self::Admission(_)
             | Self::Cas(_)
             | Self::NonLoopbackBind(_) => -32602,
-            Self::Node(NodeError::InvalidInput(_)) => -32602,
+            Self::Node(NodeError::InvalidInput(_)) | Self::Node(NodeError::Cas(_)) => -32602,
             Self::Node(NodeError::Server { status, .. }) if (400..500).contains(status) => -32602,
             Self::Crypto(_) | Self::Node(_) | Self::Json(_) | Self::Io(_) | Self::Internal(_) => {
                 -32603

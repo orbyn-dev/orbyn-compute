@@ -244,7 +244,7 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     expect(screen.queryByRole("button", { name: "Load More" })).not.toBeInTheDocument();
   });
 
-  it("handles SettingsView Account, Appearance, MCP, and About tabs", async () => {
+  it("handles SettingsView split categories, Find a setting filter, and clears banners on switch", async () => {
     const writeText = vi.fn(async () => undefined);
     Object.defineProperty(navigator, "clipboard", {
       configurable: true,
@@ -269,8 +269,18 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
       />,
     );
 
-    expect(screen.getByRole("heading", { name: "Settings" })).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: "Account" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("heading", { level: 1, name: "Settings" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 2, name: "Account" })).toBeInTheDocument();
+
+    const categories = screen.getByLabelText("Settings categories");
+    expect(within(categories).getByRole("button", { name: "Account" })).toHaveAttribute(
+      "aria-current",
+      "true",
+    );
+    expect(within(categories).getByRole("button", { name: "Appearance" })).toBeInTheDocument();
+    expect(within(categories).getByRole("button", { name: "MCP & Agents" })).toBeInTheDocument();
+    expect(within(categories).getByRole("button", { name: "About" })).toBeInTheDocument();
+
     expect(screen.getByText(/Not signed in/i)).toBeInTheDocument();
     expect(screen.getByText(/orbyn-compute login/i)).toBeInTheDocument();
 
@@ -293,8 +303,17 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     await userEvent.click(screen.getByRole("button", { name: /Sign Out & Forget Keys/i }));
     expect(bridgeOnline.logout).toHaveBeenCalledWith(true);
     expect(onRefresh).toHaveBeenCalled();
+    expect(screen.getByRole("status")).toHaveTextContent("signed out");
 
-    await userEvent.click(screen.getByRole("tab", { name: "Appearance" }));
+    // Switching categories clears prior notice/error banners.
+    await userEvent.click(within(categories).getByRole("button", { name: "Appearance" }));
+    expect(screen.getByRole("heading", { level: 2, name: "Appearance" })).toBeInTheDocument();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    expect(within(categories).getByRole("button", { name: "Appearance" })).toHaveAttribute(
+      "aria-current",
+      "true",
+    );
+
     await userEvent.click(
       within(screen.getByRole("group", { name: "Theme" })).getByRole("button", { name: "Dim" }),
     );
@@ -306,18 +325,38 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     );
     expect(onDarkThemeChange).toHaveBeenCalledWith("dim");
 
-    await userEvent.click(screen.getByRole("tab", { name: "MCP" }));
+    // Live "Find a setting" filtering narrows the category list.
+    const findInput = screen.getByLabelText("Find a setting");
+    await userEvent.type(findInput, "mcp");
+    expect(within(categories).getByRole("button", { name: "MCP & Agents" })).toBeInTheDocument();
+    expect(within(categories).queryByRole("button", { name: "Account" })).not.toBeInTheDocument();
+    expect(within(categories).queryByRole("button", { name: "Appearance" })).not.toBeInTheDocument();
+    expect(within(categories).queryByRole("button", { name: "About" })).not.toBeInTheDocument();
+
+    await userEvent.click(within(categories).getByRole("button", { name: "MCP & Agents" }));
+    expect(screen.getByRole("heading", { level: 2, name: "MCP & Agents" })).toBeInTheDocument();
     expect(await screen.findByLabelText("MCP configuration JSON")).toHaveTextContent(
       '"orbyn-compute"',
     );
     await userEvent.click(screen.getByRole("button", { name: "Copy JSON" }));
     expect(writeText).toHaveBeenCalledTimes(1);
 
-    await userEvent.click(screen.getByRole("tab", { name: "About" }));
+    await userEvent.clear(findInput);
+    await userEvent.click(within(categories).getByRole("button", { name: "About" }));
+    expect(screen.getByRole("heading", { level: 2, name: "About" })).toBeInTheDocument();
     expect(screen.getByText("Orbyn Compute")).toBeInTheDocument();
     expect(screen.getByText("0.1.0")).toBeInTheDocument();
     expect(screen.getByText("MIT OR Apache-2.0")).toBeInTheDocument();
     expect(screen.getByText(/Local-Only DeviceRole & Privacy/i)).toBeInTheDocument();
+
+    // Verify error banner also clears when switching categories.
+    vi.mocked(bridgeOnline.logout).mockRejectedValueOnce(new Error("keyring locked"));
+    await userEvent.click(within(categories).getByRole("button", { name: "Account" }));
+    await userEvent.click(screen.getByRole("button", { name: /Sign Out & Forget Keys/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("keyring locked");
+
+    await userEvent.click(within(categories).getByRole("button", { name: "About" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
   it("provides clean offline DaemonStatusView and MCP config in browser preview", async () => {

@@ -1,5 +1,6 @@
 //! Core MCP JSON-RPC 2.0 server dispatcher (`initialize`, `tools/*`, `tasks/*`).
 
+use std::path::Path;
 use std::sync::Arc;
 
 use compute_contracts::McpTaskHandle;
@@ -45,6 +46,13 @@ impl McpServer {
             tasks: TaskRegistry::default(),
             notifier: Some(notifier),
         }
+    }
+
+    /// Attaches disk-backed `FileJobKeyStore` persistence under `dir` so submitted job keys survive restarts.
+    #[must_use]
+    pub fn with_disk_key_store(mut self, dir: impl AsRef<Path>) -> Self {
+        self.key_store = JobKeyStore::with_disk(dir);
+        self
     }
 
     pub fn key_store(&self) -> &JobKeyStore {

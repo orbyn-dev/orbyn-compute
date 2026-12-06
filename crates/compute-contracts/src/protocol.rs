@@ -291,6 +291,7 @@ pub struct ShardStatusView {
 #[ts(export)]
 pub struct JobStatusResponse {
     pub job_id: String,
+    pub submitter_device_id: String,
     pub state: JobState,
     pub kind: JobKind,
     pub priority: JobPriority,

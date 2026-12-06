@@ -333,12 +333,6 @@ pub enum McpAction {
     PrintConfig,
 }
 
-#[derive(Args, Debug)]
-pub struct PlaceholderArgs {
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-    pub args: Vec<String>,
-}
-
 /// Parses human byte sizes (`1024`, `512MiB`, `16GiB`, `20GB`, `1TiB`).
 pub fn parse_byte_size(raw: &str) -> Result<u64, String> {
     let trimmed = raw.trim();

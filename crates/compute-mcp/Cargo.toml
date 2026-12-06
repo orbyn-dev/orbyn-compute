@@ -23,7 +23,9 @@ uuid.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+compute-hub.workspace = true
 reqwest.workspace = true
+sqlx.workspace = true
 tower.workspace = true
 
 [lints]

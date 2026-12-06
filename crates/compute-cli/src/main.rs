@@ -615,6 +615,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             let hub = load_hub_client(&keystore_path)?;
             let mut after = None;
             let mut collected = Vec::new();
+            let mut draining_terminal = false;
             loop {
                 let (entries, next_cursor, has_more) =
                     decrypt_all_job_logs(&hub, &args.job_id, &job_key, after).await?;
@@ -640,13 +641,21 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 if !args.follow {
                     break;
                 }
+                if draining_terminal {
+                    if !has_more {
+                        break;
+                    }
+                    continue;
+                }
                 let status = hub.get_job(&args.job_id).await?;
                 let terminal = matches!(
                     status.state,
                     JobState::Completed | JobState::Failed | JobState::Cancelled
                 );
-                if terminal && !has_more {
-                    break;
+                if terminal {
+                    // Perform a final drain after terminal state is observed so trailing log frames are not missed.
+                    draining_terminal = true;
+                    continue;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
@@ -733,12 +742,15 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             None => {
                 let store = Arc::new(FileKeyStore::new(&keystore_path));
                 let backend = Arc::new(compute_mcp::LiveHubBackend::new(store));
+                let mcp_data_dir = resolve_data_dir(&policy_path, &data_dir).await;
                 if let Some(addr_raw) = args.http {
                     let addr = compute_mcp::parse_loopback_addr(&addr_raw)?;
-                    let server = Arc::new(compute_mcp::McpServer::new(backend));
+                    let server = Arc::new(
+                        compute_mcp::McpServer::new(backend).with_disk_key_store(&mcp_data_dir),
+                    );
                     compute_mcp::serve_http(addr, server).await?;
                 } else {
-                    compute_mcp::serve_process_stdio(backend).await?;
+                    compute_mcp::serve_process_stdio_with_data_dir(backend, &mcp_data_dir).await?;
                 }
             }
         },

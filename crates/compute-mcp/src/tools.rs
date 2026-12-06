@@ -10,15 +10,15 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use compute_contracts::{
     DeviceRole, FailurePolicy, JobKind, JobPriority, JobSpec, JobState, JobStatusResponse,
     McpTaskHandle, McpTaskStatus, RegisteredNode, RetryPolicy, SandboxKind, ShardConstraints,
-    ShardEdge, ShardSpec, WrappedKeyEnvelope,
+    ShardEdge, ShardSpec,
 };
 use compute_core::dag::DagPlan;
 use compute_core::scheduler::{AdmissionError, admit_job, order_shards_lpt, select_node};
 use compute_crypto::{
-    CONTEXT_WRAP_V1, DeviceKeys, DevicePublic, JobKey, ManifestInputFile, SealedPayload,
-    unwrap_job_key, validate_relative_path, verify_file_chunks,
+    JobKey, ManifestInputFile, SealedPayload, validate_relative_path, verify_file_chunks,
 };
-use compute_node::worker::{EncryptedShardCommand, prepare_and_upload_job};
+use compute_node::client::FileJobKeyStore;
+use compute_node::worker::{EncryptedShardCommand, prepare_and_upload_job, unwrap_envelope};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
@@ -37,10 +37,11 @@ pub const MAX_DECODED_LOG_LINES: usize = 400;
 pub const DEFAULT_TASK_TTL_MS: u64 = 3_600_000;
 pub const DEFAULT_POLL_INTERVAL_MS: u64 = 2_000;
 
-/// Thread-safe in-memory store for per-job symmetric keys with redacted `Debug`.
+/// Thread-safe store for per-job symmetric keys with optional disk persistence and redacted `Debug`.
 #[derive(Clone, Default)]
 pub struct JobKeyStore {
     keys: Arc<RwLock<HashMap<String, JobKey>>>,
+    disk: Option<FileJobKeyStore>,
 }
 
 impl fmt::Debug for JobKeyStore {
@@ -50,12 +51,44 @@ impl fmt::Debug for JobKeyStore {
 }
 
 impl JobKeyStore {
+    /// Creates a `JobKeyStore` backed by `FileJobKeyStore` under `dir` in addition to the in-memory cache.
+    pub fn with_disk(dir: impl AsRef<Path>) -> Self {
+        Self {
+            keys: Arc::new(RwLock::new(HashMap::new())),
+            disk: Some(FileJobKeyStore::new(dir.as_ref())),
+        }
+    }
+
     pub async fn insert(&self, job_id: impl Into<String>, key: JobKey) {
-        self.keys.write().await.insert(job_id.into(), key);
+        let id = job_id.into();
+        if let Some(disk) = &self.disk
+            && let Err(err) = disk.save_key(&id, &key)
+        {
+            tracing::warn!(job_id = %id, error = %err, "failed to persist job key to disk");
+        }
+        self.keys.write().await.insert(id, key);
     }
 
     pub async fn get(&self, job_id: &str) -> Option<JobKey> {
-        self.keys.read().await.get(job_id).cloned()
+        if let Some(cached) = self.keys.read().await.get(job_id).cloned() {
+            return Some(cached);
+        }
+        if let Some(disk) = &self.disk {
+            match disk.load_key(job_id) {
+                Ok(Some(loaded)) => {
+                    self.keys
+                        .write()
+                        .await
+                        .insert(job_id.to_owned(), loaded.clone());
+                    return Some(loaded);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(job_id = %job_id, error = %err, "failed to load job key from disk");
+                }
+            }
+        }
+        None
     }
 }
 
@@ -1076,61 +1109,17 @@ async fn resolve_job_key(
                 identity.device_id
             ))
         })?;
-    let key = unwrap_envelope(&device_keys, job_id, envelope)?;
+    let peer_keys = backend.peer_key_resolver()?;
+    let key = unwrap_envelope(
+        &device_keys,
+        job_id,
+        &status.submitter_device_id,
+        envelope,
+        peer_keys.as_ref(),
+    )
+    .await?;
     key_store.insert(job_id, key.clone()).await;
     Ok(key)
-}
-
-fn unwrap_envelope(
-    device_keys: &DeviceKeys,
-    job_id: &str,
-    envelope: &WrappedKeyEnvelope,
-) -> Result<JobKey, McpError> {
-    let eph_vec = B64
-        .decode(envelope.ephemeral_public.trim())
-        .map_err(|_| McpError::InvalidParams("invalid ephemeral_public base64".into()))?;
-    let ephemeral: [u8; 32] = eph_vec
-        .as_slice()
-        .try_into()
-        .map_err(|_| McpError::InvalidParams("ephemeral_public must be 32 bytes".into()))?;
-
-    let ct_vec = B64
-        .decode(envelope.ciphertext.trim())
-        .map_err(|_| McpError::InvalidParams("invalid wrapped ciphertext base64".into()))?;
-    let sealed = SealedPayload::from_bytes(&ct_vec)?;
-
-    let sender_vec = B64
-        .decode(envelope.sender_signing_key.trim())
-        .map_err(|_| McpError::InvalidParams("invalid sender_signing_key base64".into()))?;
-    let signing: [u8; 32] = sender_vec
-        .as_slice()
-        .try_into()
-        .map_err(|_| McpError::InvalidParams("sender_signing_key must be 32 bytes".into()))?;
-
-    let sig_vec = B64
-        .decode(envelope.signature.trim())
-        .map_err(|_| McpError::InvalidParams("invalid wrap signature base64".into()))?;
-    let signature: [u8; 64] = sig_vec
-        .as_slice()
-        .try_into()
-        .map_err(|_| McpError::InvalidParams("wrap signature must be 64 bytes".into()))?;
-
-    let wrapped = compute_crypto::WrappedJobKey {
-        ephemeral,
-        sealed,
-        signature,
-    };
-    let sender = DevicePublic {
-        signing,
-        agreement: [0u8; 32],
-    };
-    Ok(unwrap_job_key(
-        device_keys,
-        &sender,
-        CONTEXT_WRAP_V1,
-        job_id.as_bytes(),
-        &wrapped,
-    )?)
 }
 
 fn safe_join(root: &Path, rel: &str) -> Result<PathBuf, McpError> {

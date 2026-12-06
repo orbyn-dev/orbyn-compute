@@ -24,6 +24,7 @@ const MAX_LOG_BYTES_PER_PAGE: usize = 64 * 1024;
 #[derive(sqlx::FromRow)]
 struct JobRow {
     id: String,
+    submitter_device_id: String,
     kind: String,
     priority: String,
     retry_policy: String,
@@ -311,7 +312,7 @@ pub async fn get_job_status(
     job_id: &str,
 ) -> Result<JobStatusResponse, HubError> {
     let row: Option<JobRow> = sqlx::query_as(
-        "SELECT id, kind, priority, retry_policy, failure_policy, state,
+        "SELECT id, submitter_device_id, kind, priority, retry_policy, failure_policy, state,
                 manifest_digest_json, sealed_manifest, wrapped_keys_json,
                 created_at, completed_at
          FROM jobs
@@ -334,6 +335,7 @@ pub async fn get_job_status(
 
     Ok(JobStatusResponse {
         job_id: row.id,
+        submitter_device_id: row.submitter_device_id,
         state: parse_job_state(&row.state)?,
         kind: parse_job_kind(&row.kind)?,
         priority: parse_priority(&row.priority)?,

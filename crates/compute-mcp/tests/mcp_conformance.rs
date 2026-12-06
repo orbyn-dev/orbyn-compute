@@ -10,10 +10,11 @@ use compute_contracts::{
     CasDigest, DeviceRole, JobState, JobStatusResponse, LogsPageResponse, NodeBudget,
     NodeCapabilities, NodeListResponse, NodeStatus, PolitenessMode, RegisteredNode, SandboxKind,
     SealedLogFrameView, ShardState, ShardStatusView, SubmitJobRequest, SubmitJobResponse,
+    WrappedKeyEnvelope,
 };
 use compute_crypto::{
-    DeviceKeys, DevicePublic, MAX_CHUNK_BYTES, ManifestInputFile, build_merkle_manifest,
-    validate_relative_path,
+    CONTEXT_WRAP_V1, DeviceKeys, DevicePublic, JobKey, MAX_CHUNK_BYTES, ManifestInputFile,
+    build_merkle_manifest, validate_relative_path, wrap_job_key,
 };
 use compute_mcp::client::BoxFuture;
 use compute_mcp::{
@@ -21,6 +22,7 @@ use compute_mcp::{
 };
 use compute_node::NodeError;
 use compute_node::client::{CasTransport, StoredDeviceIdentity};
+use compute_node::worker::{PeerKeyResolver, StaticPeerResolver};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
@@ -200,6 +202,7 @@ impl McpHubBackend for FakeBackend {
                 .collect();
             let job_status = JobStatusResponse {
                 job_id: req.job.job_id.clone(),
+                submitter_device_id: req.job.submitter_device_id.clone(),
                 state: JobState::Queued,
                 kind: req.job.kind,
                 priority: req.job.priority,
@@ -278,6 +281,13 @@ impl McpHubBackend for FakeBackend {
         Ok(Arc::new(FakeCas {
             state: self.state.clone(),
         }))
+    }
+
+    fn peer_key_resolver(&self) -> Result<Arc<dyn PeerKeyResolver>, McpError> {
+        Ok(Arc::new(StaticPeerResolver::new(HashMap::from([(
+            self.identity.device_id.clone(),
+            self.keys.public().signing,
+        )]))))
     }
 }
 
@@ -948,4 +958,110 @@ async fn loopback_http_transport_refuses_non_loopback_and_serves_mcp() {
         .await
         .expect("notif");
     assert_eq!(notif.status(), reqwest::StatusCode::ACCEPTED);
+}
+
+#[tokio::test]
+async fn forged_sender_signing_key_is_rejected_on_logs_and_artifacts() {
+    let backend = Arc::new(FakeBackend::new());
+    let server = Arc::new(McpServer::new(backend.clone()));
+
+    let resp = server
+        .handle_request(compute_mcp::JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(1)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "compute_run",
+                "arguments": { "command": ["echo", "secret"] }
+            })),
+        })
+        .await
+        .expect("resp");
+    let job_id = resp.result.expect("res")["task"]["taskId"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+
+    // Simulate a compromised Hub replacing the wrapped_keys envelope with one signed by an attacker key.
+    let attacker_keys = DeviceKeys::generate().expect("attacker keys");
+    let forged_job_key = JobKey::generate().expect("forged job key");
+    let forged_wrap = wrap_job_key(
+        &attacker_keys,
+        &backend.keys.public(),
+        CONTEXT_WRAP_V1,
+        job_id.as_bytes(),
+        &forged_job_key,
+    )
+    .expect("forged wrap");
+    let forged_envelope = WrappedKeyEnvelope {
+        device_id: backend.identity.device_id.clone(),
+        ephemeral_public: B64.encode(forged_wrap.ephemeral),
+        ciphertext: B64.encode(forged_wrap.sealed.to_bytes()),
+        sender_signing_key: B64.encode(attacker_keys.public().signing),
+        signature: B64.encode(forged_wrap.signature),
+    };
+    let sealed_log = forged_job_key
+        .seal_log_frame(&job_id, "shard-0", 1, 1, b"forged\n")
+        .expect("seal");
+    {
+        let mut guard = backend.state.lock().expect("lock");
+        guard.logs.insert(
+            job_id.clone(),
+            vec![SealedLogFrameView {
+                shard_id: "shard-0".into(),
+                lease_id: 1,
+                seq: 1,
+                sealed_frame_b64: B64.encode(sealed_log.to_bytes()),
+            }],
+        );
+        let job = guard.jobs.get_mut(&job_id).expect("job");
+        job.state = JobState::Completed;
+        job.wrapped_keys = vec![forged_envelope];
+        job.shards[0].state = ShardState::Completed;
+        job.shards[0].output_digest = Some(CasDigest {
+            blake3_hex: "a".repeat(64),
+            size_bytes: 12,
+        });
+    }
+
+    // Fresh MCP server (empty JobKeyStore) must verify sender_signing_key against pinned submitter key.
+    let fresh_server = Arc::new(McpServer::new(backend.clone()));
+    let logs_err = fresh_server
+        .handle_request(compute_mcp::JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(2)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "compute_logs",
+                "arguments": { "job_id": job_id }
+            })),
+        })
+        .await
+        .expect("logs response");
+    assert!(
+        logs_err.error.is_some(),
+        "forged sender_signing_key must be rejected on compute_logs"
+    );
+
+    let out_dir = std::env::temp_dir().join(format!("orbyn-forged-art-{}", Uuid::new_v4()));
+    let art_err = fresh_server
+        .handle_request(compute_mcp::JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(3)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "compute_artifacts",
+                "arguments": {
+                    "job_id": job_id,
+                    "output_dir": out_dir.to_string_lossy(),
+                }
+            })),
+        })
+        .await
+        .expect("artifacts response");
+    assert!(
+        art_err.error.is_some(),
+        "forged sender_signing_key must be rejected on compute_artifacts"
+    );
+    let _ = std::fs::remove_dir_all(&out_dir);
 }

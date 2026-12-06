@@ -13,7 +13,7 @@ pub use error::McpError;
 pub use http::{http_router, parse_loopback_addr, serve_http, validate_loopback_bind};
 pub use protocol::{JsonRpcNotification, JsonRpcRequest, JsonRpcResponse};
 pub use server::McpServer;
-pub use stdio::{serve_process_stdio, serve_stdio};
+pub use stdio::{serve_process_stdio, serve_process_stdio_with_data_dir, serve_stdio};
 pub use tools::{JobKeyStore, MAX_DECODED_LOG_BYTES, MAX_DECODED_LOG_LINES, TaskRegistry};
 
 /// Ready-to-paste MCP client configuration snippet printed by `orbyn-compute mcp print-config`.

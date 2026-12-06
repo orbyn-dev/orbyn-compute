@@ -1,5 +1,6 @@
 //! Newline-delimited JSON-RPC 2.0 `stdio` transport for `compute-mcp`.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
@@ -60,6 +61,18 @@ pub async fn serve_process_stdio(
 ) -> Result<(), McpError> {
     let (tx, rx) = mpsc::unbounded_channel();
     let server = Arc::new(McpServer::with_notifier(backend, tx));
+    let stdin = tokio::io::BufReader::new(tokio::io::stdin());
+    let stdout = tokio::io::stdout();
+    serve_stdio(stdin, stdout, server, rx).await
+}
+
+/// Runs the `stdio` MCP server over process `stdin` and `stdout` using persistent `FileJobKeyStore` under `data_dir`.
+pub async fn serve_process_stdio_with_data_dir(
+    backend: Arc<dyn crate::client::McpHubBackend>,
+    data_dir: impl AsRef<Path>,
+) -> Result<(), McpError> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let server = Arc::new(McpServer::with_notifier(backend, tx).with_disk_key_store(data_dir));
     let stdin = tokio::io::BufReader::new(tokio::io::stdin());
     let stdout = tokio::io::stdout();
     serve_stdio(stdin, stdout, server, rx).await

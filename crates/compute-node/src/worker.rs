@@ -1,16 +1,17 @@
 //! Outbound Hub WebSocket worker loop, self-fencing watchdog, and E2E shard execution.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use compute_contracts::{
-    ActiveLeaseRef, CasDigest, DeviceRole, JobSpec, LeaseGrant, MerkleManifest, NodeClientMessage,
-    NodeConnectProof, NodeControlAction, NodeServerMessage, ShardFailureKind, ShardSpec,
-    ShardState, SubmitJobRequest, WrappedKeyEnvelope,
+    ActiveLeaseRef, CasDigest, DeviceRole, JobSpec, JobStatusResponse, LeaseGrant,
+    LogsPageResponse, MerkleManifest, NodeClientMessage, NodeConnectProof, NodeControlAction,
+    NodeServerMessage, ShardFailureKind, ShardSpec, ShardState, SubmitJobRequest,
+    WrappedKeyEnvelope,
 };
 use compute_crypto::{
     CONTEXT_WRAP_V1, DeviceKeys, DevicePublic, JobKey, MAX_CHUNK_BYTES, ManifestInputFile,
@@ -19,13 +20,16 @@ use compute_crypto::{
 };
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::cache::CasStore;
-use crate::client::{CasTransport, StoredDeviceIdentity, validate_ws_url};
+use crate::client::{
+    BoxFuture, CasTransport, EngineAuthClient, HubHttpClient, StoredDeviceIdentity, validate_ws_url,
+};
 use crate::error::NodeError;
 use crate::platform::{clamp_budget_to_host, probe_capabilities};
 use crate::policy::PolicyManager;
@@ -37,6 +41,184 @@ const DEFAULT_SELF_FENCE_MARGIN_SECS: u64 = 5;
 const DEFAULT_RECONNECT_MIN_SECS: u64 = 1;
 const DEFAULT_RECONNECT_MAX_SECS: u64 = 60;
 const DEFAULT_JOB_TIMEOUT_SECS: u64 = 1800;
+const MAX_OUTGOING_QUEUE: usize = 4096;
+
+/// Resolves pinned Ed25519 signing public keys for trusted peer devices on this account.
+pub trait PeerKeyResolver: Send + Sync {
+    fn resolve_signing_key<'a>(
+        &'a self,
+        submitter_device_id: &'a str,
+    ) -> BoxFuture<'a, Result<[u8; 32], NodeError>>;
+}
+
+/// In-memory pinned peer device key resolver for tests and deterministic harnesses.
+#[derive(Default)]
+pub struct StaticPeerResolver {
+    keys: RwLock<HashMap<String, [u8; 32]>>,
+}
+
+impl StaticPeerResolver {
+    pub fn new(entries: impl IntoIterator<Item = (String, [u8; 32])>) -> Self {
+        Self {
+            keys: RwLock::new(entries.into_iter().collect()),
+        }
+    }
+
+    pub fn from_public_keys(entries: impl IntoIterator<Item = (String, DevicePublic)>) -> Self {
+        Self::new(entries.into_iter().map(|(id, pk)| (id, pk.signing)))
+    }
+}
+
+impl PeerKeyResolver for StaticPeerResolver {
+    fn resolve_signing_key<'a>(
+        &'a self,
+        submitter_device_id: &'a str,
+    ) -> BoxFuture<'a, Result<[u8; 32], NodeError>> {
+        Box::pin(async move {
+            let guard = self
+                .keys
+                .read()
+                .map_err(|_| NodeError::Auth("static peer resolver lock poisoned".into()))?;
+            guard.get(submitter_device_id).copied().ok_or_else(|| {
+                NodeError::Auth(format!(
+                    "submitter device `{submitter_device_id}` is not a trusted device"
+                ))
+            })
+        })
+    }
+}
+
+/// Caches `Trusted` account device signing keys from the Engine API and drops removed devices on refresh.
+pub struct EnginePeerResolver {
+    engine: Arc<dyn EngineAuthClient>,
+    session_token: Zeroizing<String>,
+    self_device_id: String,
+    self_signing_key: [u8; 32],
+    cache: Mutex<Option<HashMap<String, [u8; 32]>>>,
+    refresh_lock: tokio::sync::Mutex<()>,
+}
+
+impl EnginePeerResolver {
+    pub fn new(
+        engine: Arc<dyn EngineAuthClient>,
+        identity: &StoredDeviceIdentity,
+    ) -> Result<Self, NodeError> {
+        let keys = identity.decode_keys()?;
+        Ok(Self {
+            engine,
+            session_token: Zeroizing::new(identity.session_token.clone()),
+            self_device_id: identity.device_id.clone(),
+            self_signing_key: keys.public().signing,
+            cache: Mutex::new(None),
+            refresh_lock: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    /// Replaces the cached trusted device map from the Engine `/v1/devices` response,
+    /// dropping any devices that were removed or moved out of `trusted`.
+    pub async fn refresh(&self) -> Result<(), NodeError> {
+        let _refresh_guard = self.refresh_lock.lock().await;
+        let devices = self
+            .engine
+            .list_devices(self.session_token.as_str())
+            .await?;
+        let mut fresh = HashMap::new();
+        for dev in devices {
+            if dev.state != "trusted" {
+                continue;
+            }
+            if let Ok(raw) = B64.decode(&dev.signing_key)
+                && let Ok(key) = <[u8; 32]>::try_from(raw.as_slice())
+            {
+                fresh.insert(dev.id, key);
+            }
+        }
+        fresh.insert(self.self_device_id.clone(), self.self_signing_key);
+        let mut guard = self
+            .cache
+            .lock()
+            .map_err(|_| NodeError::Auth("peer key cache lock poisoned".into()))?;
+        *guard = Some(fresh);
+        Ok(())
+    }
+}
+
+impl PeerKeyResolver for EnginePeerResolver {
+    fn resolve_signing_key<'a>(
+        &'a self,
+        submitter_device_id: &'a str,
+    ) -> BoxFuture<'a, Result<[u8; 32], NodeError>> {
+        Box::pin(async move {
+            {
+                let guard = self
+                    .cache
+                    .lock()
+                    .map_err(|_| NodeError::Auth("peer key cache lock poisoned".into()))?;
+                if let Some(map) = guard.as_ref()
+                    && let Some(key) = map.get(submitter_device_id)
+                {
+                    return Ok(*key);
+                }
+            }
+            self.refresh().await?;
+            let guard = self
+                .cache
+                .lock()
+                .map_err(|_| NodeError::Auth("peer key cache lock poisoned".into()))?;
+            guard
+                .as_ref()
+                .and_then(|map| map.get(submitter_device_id).copied())
+                .ok_or_else(|| {
+                    NodeError::Auth(format!(
+                        "submitter device `{submitter_device_id}` is not a trusted device on this account"
+                    ))
+                })
+        })
+    }
+}
+
+/// Worker-owned bounded queue of outbound WS messages that survives WebSocket reconnects.
+#[derive(Clone, Default)]
+struct OutgoingQueue {
+    inner: Arc<Mutex<VecDeque<NodeClientMessage>>>,
+    notify: Arc<Notify>,
+}
+
+impl OutgoingQueue {
+    fn evict_one_when_full(queue: &mut VecDeque<NodeClientMessage>) {
+        if queue.len() < MAX_OUTGOING_QUEUE {
+            return;
+        }
+        if let Some(pos) = queue
+            .iter()
+            .position(|m| matches!(m, NodeClientMessage::LogFrame { .. }))
+        {
+            queue.remove(pos);
+        } else {
+            queue.pop_front();
+        }
+    }
+
+    fn push(&self, msg: NodeClientMessage) {
+        if let Ok(mut guard) = self.inner.lock() {
+            Self::evict_one_when_full(&mut guard);
+            guard.push_back(msg);
+        }
+        self.notify.notify_one();
+    }
+
+    fn requeue_front(&self, msg: NodeClientMessage) {
+        if let Ok(mut guard) = self.inner.lock() {
+            Self::evict_one_when_full(&mut guard);
+            guard.push_front(msg);
+        }
+        self.notify.notify_one();
+    }
+
+    fn pop_front(&self) -> Option<NodeClientMessage> {
+        self.inner.lock().ok().and_then(|mut g| g.pop_front())
+    }
+}
 
 /// E2E-encrypted execution command stored inside the job's sealed [`MerkleManifest`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,18 +369,23 @@ pub struct WorkerRuntime {
     pub policy: PolicyManager,
     pub cache: CasStore,
     pub cas_transport: Arc<dyn CasTransport>,
+    pub peer_keys: Arc<dyn PeerKeyResolver>,
     pub runner: Arc<dyn SandboxRunner>,
     pub config: WorkerConfig,
     pub workspace_root: PathBuf,
     active_leases: Arc<Mutex<HashMap<(String, u64), RunningLeaseHandle>>>,
+    outgoing: OutgoingQueue,
+    heartbeat_wake: Arc<Notify>,
 }
 
 impl WorkerRuntime {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         identity: StoredDeviceIdentity,
         policy: PolicyManager,
         cache: CasStore,
         cas_transport: Arc<dyn CasTransport>,
+        peer_keys: Arc<dyn PeerKeyResolver>,
         runner: Arc<dyn SandboxRunner>,
         config: WorkerConfig,
         workspace_root: PathBuf,
@@ -208,11 +395,19 @@ impl WorkerRuntime {
             policy,
             cache,
             cas_transport,
+            peer_keys,
             runner,
             config,
             workspace_root,
             active_leases: Arc::new(Mutex::new(HashMap::new())),
+            outgoing: OutgoingQueue::default(),
+            heartbeat_wake: Arc::new(Notify::new()),
         }
+    }
+
+    /// Wakes the WebSocket loop to emit an immediate `Heartbeat` with updated policy/leases.
+    pub fn trigger_heartbeat(&self) {
+        self.heartbeat_wake.notify_one();
     }
 
     /// Runs the outbound WebSocket connection loop with jittered exponential backoff (`1s..60s`)
@@ -351,11 +546,15 @@ impl WorkerRuntime {
         };
         send_ws_json(&mut stream, &auth_msg).await?;
 
-        // 3. Expect Authenticated confirmation.
+        // 3. Expect Authenticated confirmation & reconcile reattached leases.
         match tokio::time::timeout(self.config.ws_idle_timeout, stream.next()).await {
             Ok(Some(Ok(Message::Text(txt)))) => {
                 match serde_json::from_str::<NodeServerMessage>(&txt)? {
-                    NodeServerMessage::Authenticated { .. } => {}
+                    NodeServerMessage::Authenticated {
+                        reattached_leases, ..
+                    } => {
+                        self.reconcile_reattached_leases(&reattached_leases);
+                    }
                     NodeServerMessage::Error { error } => {
                         return Err(NodeError::Server {
                             status: 401,
@@ -380,7 +579,6 @@ impl WorkerRuntime {
         }
 
         // 4. Steady-state bidirectional loop.
-        let (out_tx, mut out_rx) = mpsc::channel::<NodeClientMessage>(128);
         let mut hb_tick = tokio::time::interval(self.config.heartbeat_interval);
         hb_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_rx = tokio::time::Instant::now();
@@ -390,6 +588,13 @@ impl WorkerRuntime {
                 self.cancel_all_leases();
                 let _ = stream.close().await;
                 return Ok(());
+            }
+
+            while let Some(msg) = self.outgoing.pop_front() {
+                if let Err(err) = send_ws_json(&mut stream, &msg).await {
+                    self.outgoing.requeue_front(msg);
+                    return Err(err);
+                }
             }
 
             let idle_sleep = tokio::time::sleep_until(last_rx + self.config.ws_idle_timeout);
@@ -407,30 +612,18 @@ impl WorkerRuntime {
                     }
                 }
                 _ = hb_tick.tick() => {
-                    let snap = self.policy.snapshot().await;
-                    let disk_pressure = self.cache.disk_pressure(snap.ceiling.min_free_disk_bytes);
-                    let caps = probe_capabilities(
-                        self.config.docker_available,
-                        self.cache.warm_digests(),
-                        disk_pressure,
-                    );
-                    let budget = clamp_budget_to_host(&snap.active_budget, &caps);
-                    let active_leases = self.active_lease_refs()?;
-                    send_ws_json(&mut stream, &NodeClientMessage::Heartbeat {
-                        capabilities: caps,
-                        active_budget: budget,
-                        active_leases,
-                    }).await?;
+                    self.send_heartbeat(&mut stream).await?;
                 }
-                Some(msg) = out_rx.recv() => {
-                    send_ws_json(&mut stream, &msg).await?;
+                _ = self.heartbeat_wake.notified() => {
+                    self.send_heartbeat(&mut stream).await?;
                 }
+                _ = self.outgoing.notify.notified() => {}
                 incoming = stream.next() => {
                     last_rx = tokio::time::Instant::now();
                     match incoming {
                         Some(Ok(Message::Text(txt))) => {
                             let server_msg: NodeServerMessage = serde_json::from_str(&txt)?;
-                            self.handle_server_message(server_msg, &out_tx).await?;
+                            self.handle_server_message(server_msg).await?;
                         }
                         Some(Ok(Message::Ping(payload))) => {
                             stream.send(Message::Pong(payload)).await
@@ -447,32 +640,57 @@ impl WorkerRuntime {
         }
     }
 
-    async fn handle_server_message(
-        &self,
-        msg: NodeServerMessage,
-        out_tx: &mpsc::Sender<NodeClientMessage>,
-    ) -> Result<(), NodeError> {
+    async fn send_heartbeat<S>(&self, stream: &mut S) -> Result<(), NodeError>
+    where
+        S: Sink<Message> + Unpin,
+        S::Error: std::fmt::Display,
+    {
+        let snap = self.policy.snapshot().await;
+        let disk_pressure = self.cache.disk_pressure(snap.ceiling.min_free_disk_bytes);
+        let caps = probe_capabilities(
+            self.config.docker_available,
+            self.cache.warm_digests(),
+            disk_pressure,
+        );
+        let budget = clamp_budget_to_host(&snap.active_budget, &caps);
+        let active_leases = self.active_lease_refs()?;
+        send_ws_json(
+            stream,
+            &NodeClientMessage::Heartbeat {
+                capabilities: caps,
+                active_budget: budget,
+                active_leases,
+            },
+        )
+        .await
+    }
+
+    async fn handle_server_message(&self, msg: NodeServerMessage) -> Result<(), NodeError> {
         match msg {
             NodeServerMessage::Ping { ts_unix_ms } => {
-                let _ = out_tx.send(NodeClientMessage::Pong { ts_unix_ms }).await;
+                self.outgoing.push(NodeClientMessage::Pong { ts_unix_ms });
             }
             NodeServerMessage::BudgetUpdate { budget } => {
                 // Strictly clamped against local hard ceiling & DeviceRole.
                 let _ = self.policy.apply_budget_update(&budget).await;
+                self.trigger_heartbeat();
             }
             NodeServerMessage::Control { action } => match action {
                 NodeControlAction::Pause => {
                     self.cancel_all_leases();
                     let _ = self.policy.set_sharing(false).await;
+                    self.trigger_heartbeat();
                 }
                 NodeControlAction::Drain => {
                     let _ = self.policy.set_sharing(false).await;
+                    self.trigger_heartbeat();
                 }
                 NodeControlAction::Resume => {
                     let snap = self.policy.snapshot().await;
                     if snap.role.can_share() {
                         let _ = self.policy.set_sharing(true).await;
                     }
+                    self.trigger_heartbeat();
                 }
             },
             NodeServerMessage::LeaseRenewAck {
@@ -507,44 +725,41 @@ impl WorkerRuntime {
                 sealed_manifest_b64,
             } => {
                 let snap = self.policy.snapshot().await;
-                if snap.role == DeviceRole::Client || !snap.sharing_enabled {
-                    let _ = out_tx
-                        .send(NodeClientMessage::ShardFailed {
-                            job_id: lease.job_id,
-                            shard_id: lease.shard_id,
-                            lease_id: lease.lease_id,
-                            failure_kind: ShardFailureKind::BadDigest,
-                            exit_code: None,
-                            message: Some(
-                                "node role=client or sharing_enabled=false refuses compute leases"
-                                    .into(),
-                            ),
-                        })
-                        .await;
+                if snap.role == DeviceRole::Client {
+                    self.outgoing.push(NodeClientMessage::ShardFailed {
+                        job_id: lease.job_id,
+                        shard_id: lease.shard_id,
+                        lease_id: lease.lease_id,
+                        failure_kind: ShardFailureKind::BadDigest,
+                        exit_code: None,
+                        message: Some("node role=client refuses compute leases".into()),
+                    });
+                    return Ok(());
+                }
+                if !snap.sharing_enabled {
+                    self.outgoing.push(NodeClientMessage::ShardFailed {
+                        job_id: lease.job_id,
+                        shard_id: lease.shard_id,
+                        lease_id: lease.lease_id,
+                        failure_kind: ShardFailureKind::NodePaused,
+                        exit_code: None,
+                        message: Some("node sharing is paused or draining".into()),
+                    });
                     return Ok(());
                 }
                 if self.cache.disk_pressure(snap.ceiling.min_free_disk_bytes) {
-                    let _ = out_tx
-                        .send(NodeClientMessage::ShardFailed {
-                            job_id: lease.job_id,
-                            shard_id: lease.shard_id,
-                            lease_id: lease.lease_id,
-                            failure_kind: ShardFailureKind::ScratchBreach,
-                            exit_code: None,
-                            message: Some("node is under disk_pressure".into()),
-                        })
-                        .await;
+                    self.outgoing.push(NodeClientMessage::ShardFailed {
+                        job_id: lease.job_id,
+                        shard_id: lease.shard_id,
+                        lease_id: lease.lease_id,
+                        failure_kind: ShardFailureKind::ScratchBreach,
+                        exit_code: None,
+                        message: Some("node is under disk_pressure".into()),
+                    });
                     return Ok(());
                 }
 
-                self.spawn_lease_task(
-                    *lease,
-                    *job,
-                    *shard,
-                    *wrapped_key,
-                    sealed_manifest_b64,
-                    out_tx.clone(),
-                );
+                self.spawn_lease_task(*lease, *job, *shard, *wrapped_key, sealed_manifest_b64);
             }
             NodeServerMessage::Challenge { .. }
             | NodeServerMessage::Authenticated { .. }
@@ -560,7 +775,6 @@ impl WorkerRuntime {
         shard: ShardSpec,
         wrapped_key: WrappedKeyEnvelope,
         sealed_manifest_b64: String,
-        out_tx: mpsc::Sender<NodeClientMessage>,
     ) {
         let (deadline_tx, mut deadline_rx) = watch::channel(lease.expires_at_unix_ms);
         let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -610,13 +824,11 @@ impl WorkerRuntime {
 
         let runtime = self.clone();
         tokio::spawn(async move {
-            let _ = out_tx
-                .send(NodeClientMessage::LeaseAck {
-                    job_id: lease.job_id.clone(),
-                    shard_id: lease.shard_id.clone(),
-                    lease_id: lease.lease_id,
-                })
-                .await;
+            runtime.outgoing.push(NodeClientMessage::LeaseAck {
+                job_id: lease.job_id.clone(),
+                shard_id: lease.shard_id.clone(),
+                lease_id: lease.lease_id,
+            });
 
             let started_at = std::time::Instant::now();
             let result = runtime
@@ -626,7 +838,6 @@ impl WorkerRuntime {
                     &shard,
                     &wrapped_key,
                     &sealed_manifest_b64,
-                    &out_tx,
                     cancel_rx.clone(),
                 )
                 .await;
@@ -640,15 +851,13 @@ impl WorkerRuntime {
             match result {
                 Ok(LeaseExecutionOutcome::Completed(output_digest)) => {
                     if !*cancel_rx.borrow() {
-                        let _ = out_tx
-                            .send(NodeClientMessage::ShardCompleted {
-                                job_id: lease.job_id,
-                                shard_id: lease.shard_id,
-                                lease_id: lease.lease_id,
-                                output_digest,
-                                duration_ms,
-                            })
-                            .await;
+                        runtime.outgoing.push(NodeClientMessage::ShardCompleted {
+                            job_id: lease.job_id,
+                            shard_id: lease.shard_id,
+                            lease_id: lease.lease_id,
+                            output_digest,
+                            duration_ms,
+                        });
                     }
                 }
                 Ok(LeaseExecutionOutcome::Failed {
@@ -657,16 +866,14 @@ impl WorkerRuntime {
                     message,
                 }) => {
                     if !*cancel_rx.borrow() {
-                        let _ = out_tx
-                            .send(NodeClientMessage::ShardFailed {
-                                job_id: lease.job_id,
-                                shard_id: lease.shard_id,
-                                lease_id: lease.lease_id,
-                                failure_kind: kind,
-                                exit_code,
-                                message: Some(message),
-                            })
-                            .await;
+                        runtime.outgoing.push(NodeClientMessage::ShardFailed {
+                            job_id: lease.job_id,
+                            shard_id: lease.shard_id,
+                            lease_id: lease.lease_id,
+                            failure_kind: kind,
+                            exit_code,
+                            message: Some(message),
+                        });
                     }
                 }
                 Ok(LeaseExecutionOutcome::Cancelled) => {
@@ -680,26 +887,25 @@ impl WorkerRuntime {
                 Err(err) => {
                     if !*cancel_rx.borrow() {
                         let kind = match &err {
-                            NodeError::Cas(_) | NodeError::Crypto(_) => ShardFailureKind::BadDigest,
+                            NodeError::Cas(_) | NodeError::Crypto(_) | NodeError::Auth(_) => {
+                                ShardFailureKind::BadDigest
+                            }
                             _ => ShardFailureKind::NonZeroExit,
                         };
-                        let _ = out_tx
-                            .send(NodeClientMessage::ShardFailed {
-                                job_id: lease.job_id,
-                                shard_id: lease.shard_id,
-                                lease_id: lease.lease_id,
-                                failure_kind: kind,
-                                exit_code: None,
-                                message: Some(err.to_string()),
-                            })
-                            .await;
+                        runtime.outgoing.push(NodeClientMessage::ShardFailed {
+                            job_id: lease.job_id,
+                            shard_id: lease.shard_id,
+                            lease_id: lease.lease_id,
+                            failure_kind: kind,
+                            exit_code: None,
+                            message: Some(err.to_string()),
+                        });
                     }
                 }
             }
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn execute_leased_shard(
         &self,
         lease: &LeaseGrant,
@@ -707,17 +913,14 @@ impl WorkerRuntime {
         shard: &ShardSpec,
         wrapped_key: &WrappedKeyEnvelope,
         sealed_manifest_b64: &str,
-        out_tx: &mpsc::Sender<NodeClientMessage>,
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<LeaseExecutionOutcome, NodeError> {
-        let _ = out_tx
-            .send(NodeClientMessage::ShardProgress {
-                job_id: lease.job_id.clone(),
-                shard_id: lease.shard_id.clone(),
-                lease_id: lease.lease_id,
-                state: ShardState::Staging,
-            })
-            .await;
+        self.outgoing.push(NodeClientMessage::ShardProgress {
+            job_id: lease.job_id.clone(),
+            shard_id: lease.shard_id.clone(),
+            lease_id: lease.lease_id,
+            state: ShardState::Staging,
+        });
 
         let policy = self.policy.snapshot().await;
         if !shard
@@ -739,9 +942,10 @@ impl WorkerRuntime {
             });
         }
 
-        // 1. Unwrap per-job key.
+        // 1. Verify submitter signing key against pinned trusted devices & unwrap per-job key.
         let device_keys = self.identity.decode_keys()?;
-        let job_key = unwrap_envelope(&device_keys, job, wrapped_key)?;
+        let job_key =
+            unwrap_envelope(&device_keys, job, wrapped_key, self.peer_keys.as_ref()).await?;
 
         // 2. Open and verify MerkleManifest.
         let manifest_digest = job
@@ -794,14 +998,12 @@ impl WorkerRuntime {
             }
         };
 
-        let _ = out_tx
-            .send(NodeClientMessage::ShardProgress {
-                job_id: lease.job_id.clone(),
-                shard_id: lease.shard_id.clone(),
-                lease_id: lease.lease_id,
-                state: ShardState::Running,
-            })
-            .await;
+        self.outgoing.push(NodeClientMessage::ShardProgress {
+            job_id: lease.job_id.clone(),
+            shard_id: lease.shard_id.clone(),
+            lease_id: lease.lease_id,
+            state: ShardState::Running,
+        });
 
         // 4. Spawn runner and stream sealed logs.
         let (log_tx, mut log_rx) = mpsc::channel::<crate::runner::LogChunk>(64);
@@ -809,7 +1011,7 @@ impl WorkerRuntime {
         let log_shard_id = lease.shard_id.clone();
         let log_lease_id = lease.lease_id;
         let log_key = job_key.clone();
-        let log_out_tx = out_tx.clone();
+        let log_outgoing = self.outgoing.clone();
         let log_task = tokio::spawn(async move {
             let mut seq = 1u64;
             while let Some(chunk) = log_rx.recv().await {
@@ -821,15 +1023,13 @@ impl WorkerRuntime {
                     &chunk.bytes,
                 ) {
                     seq = seq.saturating_add(1);
-                    let _ = log_out_tx
-                        .send(NodeClientMessage::LogFrame {
-                            job_id: log_job_id.clone(),
-                            shard_id: log_shard_id.clone(),
-                            lease_id: log_lease_id,
-                            seq: seq - 1,
-                            sealed_frame_b64: B64.encode(sealed.to_bytes()),
-                        })
-                        .await;
+                    log_outgoing.push(NodeClientMessage::LogFrame {
+                        job_id: log_job_id.clone(),
+                        shard_id: log_shard_id.clone(),
+                        lease_id: log_lease_id,
+                        seq: seq - 1,
+                        sealed_frame_b64: B64.encode(sealed.to_bytes()),
+                    });
                 }
             }
         });
@@ -866,14 +1066,12 @@ impl WorkerRuntime {
                 if *cancel_rx.borrow() {
                     LeaseExecutionOutcome::Cancelled
                 } else {
-                    let _ = out_tx
-                        .send(NodeClientMessage::ShardProgress {
-                            job_id: lease.job_id.clone(),
-                            shard_id: lease.shard_id.clone(),
-                            lease_id: lease.lease_id,
-                            state: ShardState::Uploading,
-                        })
-                        .await;
+                    self.outgoing.push(NodeClientMessage::ShardProgress {
+                        job_id: lease.job_id.clone(),
+                        shard_id: lease.shard_id.clone(),
+                        lease_id: lease.lease_id,
+                        state: ShardState::Uploading,
+                    });
                     let output_digest = self
                         .upload_workspace_outputs(
                             &job.account_id,
@@ -1042,9 +1240,8 @@ impl WorkerRuntime {
         }
         let sealed_manifest = job_key.seal_manifest(account_id, job_id, &manifest)?;
         let sealed_bytes = sealed_manifest.to_bytes();
-        let manifest_hash = blake3::hash(&sealed_bytes).to_hex().to_string();
         self.cas_transport
-            .put_chunk(&manifest_hash, sealed_bytes)
+            .put_chunk(&manifest.root_blake3_hex, sealed_bytes)
             .await?;
 
         Ok(Some(CasDigest {
@@ -1053,7 +1250,8 @@ impl WorkerRuntime {
         }))
     }
 
-    fn active_lease_refs(&self) -> Result<Vec<ActiveLeaseRef>, NodeError> {
+    /// Returns the currently executing leases tracked by this worker.
+    pub fn active_lease_refs(&self) -> Result<Vec<ActiveLeaseRef>, NodeError> {
         let guard = self
             .active_leases
             .lock()
@@ -1061,13 +1259,190 @@ impl WorkerRuntime {
         Ok(guard.values().map(|h| h.lease_ref.clone()).collect())
     }
 
-    fn cancel_all_leases(&self) {
+    /// Signals cancellation for all locally running shards (self-fence / pause / shutdown).
+    pub fn cancel_all_leases(&self) {
         if let Ok(guard) = self.active_leases.lock() {
             for handle in guard.values() {
                 let _ = handle.cancel_tx.send(true);
             }
         }
     }
+
+    fn reconcile_reattached_leases(&self, reattached: &[ActiveLeaseRef]) {
+        let keep: HashSet<(String, u64)> = reattached
+            .iter()
+            .map(|r| (r.shard_id.clone(), r.lease_id))
+            .collect();
+        if let Ok(guard) = self.active_leases.lock() {
+            for (key, handle) in guard.iter() {
+                if !keep.contains(key) {
+                    let _ = handle.cancel_tx.send(true);
+                }
+            }
+        }
+    }
+}
+
+/// Decrypted log frame emitted for CLI presentation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DecryptedLogEntry {
+    pub shard_id: String,
+    pub lease_id: u64,
+    pub seq: u64,
+    pub text: String,
+}
+
+/// Decrypts one paginated [`LogsPageResponse`] using the caller's saved [`JobKey`].
+pub fn decrypt_log_page(
+    job_id: &str,
+    job_key: &JobKey,
+    page: &LogsPageResponse,
+) -> Result<Vec<DecryptedLogEntry>, NodeError> {
+    let mut entries = Vec::with_capacity(page.frames.len());
+    for frame in &page.frames {
+        let raw = B64
+            .decode(&frame.sealed_frame_b64)
+            .map_err(|_| NodeError::InvalidInput("invalid sealed_frame_b64".into()))?;
+        let sealed = SealedPayload::from_bytes(&raw)?;
+        let plain =
+            job_key.open_log_frame(job_id, &frame.shard_id, frame.lease_id, frame.seq, &sealed)?;
+        entries.push(DecryptedLogEntry {
+            shard_id: frame.shard_id.clone(),
+            lease_id: frame.lease_id,
+            seq: frame.seq,
+            text: String::from_utf8_lossy(&plain).into_owned(),
+        });
+    }
+    Ok(entries)
+}
+
+/// Fetches and decrypts all currently available log pages starting after `after`.
+pub async fn decrypt_all_job_logs(
+    hub: &HubHttpClient,
+    job_id: &str,
+    job_key: &JobKey,
+    after: Option<u64>,
+) -> Result<(Vec<DecryptedLogEntry>, Option<u64>, bool), NodeError> {
+    let mut cursor = after;
+    let mut all = Vec::new();
+    let mut last_cursor = after;
+    let has_more;
+    loop {
+        let page = hub.get_logs(job_id, cursor).await?;
+        let entries = decrypt_log_page(job_id, job_key, &page)?;
+        all.extend(entries);
+        if let Some(c) = page.next_cursor {
+            last_cursor = Some(c);
+        }
+        if !page.has_more {
+            has_more = false;
+            break;
+        }
+        let Some(next) = page.next_cursor else {
+            has_more = true;
+            break;
+        };
+        if cursor == Some(next) {
+            has_more = true;
+            break;
+        }
+        cursor = Some(next);
+    }
+    Ok((all, last_cursor, has_more))
+}
+
+/// Summary of verified artifact files written for a single completed shard.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DownloadedShardArtifacts {
+    pub shard_id: String,
+    pub files_written: Vec<String>,
+}
+
+/// Downloads, decrypts, verifies Merkle/BLAKE3 digests, and writes shard outputs into `output_dir`.
+pub async fn download_and_verify_artifacts(
+    cas: &dyn CasTransport,
+    account_id: &str,
+    status: &JobStatusResponse,
+    job_key: &JobKey,
+    output_dir: &Path,
+) -> Result<Vec<DownloadedShardArtifacts>, NodeError> {
+    std::fs::create_dir_all(output_dir).map_err(|source| NodeError::Io {
+        context: "create artifact output directory",
+        source,
+    })?;
+    let multi_shard = status.shards.len() > 1;
+    let mut downloaded = Vec::new();
+
+    for shard in &status.shards {
+        let Some(digest) = shard.output_digest.as_ref() else {
+            continue;
+        };
+        let sealed_manifest_bytes = cas.get_chunk(&digest.blake3_hex).await?;
+        let sealed_manifest = SealedPayload::from_bytes(&sealed_manifest_bytes)?;
+        let manifest = job_key.open_manifest(
+            account_id,
+            &status.job_id,
+            &digest.blake3_hex,
+            &sealed_manifest,
+        )?;
+
+        let shard_root = if multi_shard {
+            output_dir.join(&shard.shard_id)
+        } else {
+            output_dir.to_path_buf()
+        };
+        std::fs::create_dir_all(&shard_root).map_err(|source| NodeError::Io {
+            context: "create shard artifact directory",
+            source,
+        })?;
+
+        let mut files_written = Vec::with_capacity(manifest.entries.len());
+        for entry in &manifest.entries {
+            let mut chunk_bufs: Vec<Vec<u8>> = Vec::with_capacity(entry.chunks.len());
+            for chunk_digest in &entry.chunks {
+                let sealed_bytes = cas.get_chunk(&chunk_digest.blake3_hex).await?;
+                let sealed = SealedPayload::from_bytes(&sealed_bytes)?;
+                let opened = job_key.open_chunk(
+                    account_id,
+                    &status.job_id,
+                    &chunk_digest.blake3_hex,
+                    &sealed,
+                )?;
+                chunk_bufs.push(opened);
+            }
+            let chunk_refs: Vec<&[u8]> = chunk_bufs.iter().map(Vec::as_slice).collect();
+            verify_file_chunks(entry, &chunk_refs)?;
+
+            let target = safe_join(&shard_root, &entry.path)?;
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(|source| NodeError::Io {
+                    context: "create artifact parent dir",
+                    source,
+                })?;
+            }
+            let mut full = Vec::with_capacity(usize::try_from(entry.size_bytes).unwrap_or(0));
+            for buf in chunk_bufs {
+                full.extend_from_slice(&buf);
+            }
+            std::fs::write(&target, &full).map_err(|source| NodeError::Io {
+                context: "write artifact file",
+                source,
+            })?;
+            #[cfg(unix)]
+            if entry.executable {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755));
+            }
+            files_written.push(entry.path.clone());
+        }
+
+        downloaded.push(DownloadedShardArtifacts {
+            shard_id: shard.shard_id.clone(),
+            files_written,
+        });
+    }
+
+    Ok(downloaded)
 }
 
 enum LeaseExecutionOutcome {
@@ -1080,11 +1455,24 @@ enum LeaseExecutionOutcome {
     Cancelled,
 }
 
-fn unwrap_envelope(
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+async fn unwrap_envelope(
     device_keys: &DeviceKeys,
     job: &JobSpec,
     envelope: &WrappedKeyEnvelope,
+    peer_keys: &dyn PeerKeyResolver,
 ) -> Result<JobKey, NodeError> {
+    let pinned_signing = peer_keys
+        .resolve_signing_key(&job.submitter_device_id)
+        .await?;
+
     let ephemeral_vec = B64
         .decode(&envelope.ephemeral_public)
         .map_err(|_| NodeError::InvalidInput("invalid ephemeral_public base64".into()))?;
@@ -1106,6 +1494,13 @@ fn unwrap_envelope(
         .try_into()
         .map_err(|_| NodeError::InvalidInput("sender_signing_key must be 32 bytes".into()))?;
 
+    if !ct_eq_32(&pinned_signing, &sender_signing) {
+        return Err(NodeError::Auth(format!(
+            "wrapped key sender_signing_key does not match trusted device `{}`",
+            job.submitter_device_id
+        )));
+    }
+
     let sig_vec = B64
         .decode(&envelope.signature)
         .map_err(|_| NodeError::InvalidInput("invalid wrap signature base64".into()))?;
@@ -1120,7 +1515,7 @@ fn unwrap_envelope(
         signature,
     };
     let sender = DevicePublic {
-        signing: sender_signing,
+        signing: pinned_signing,
         agreement: [0u8; 32],
     };
     Ok(unwrap_job_key(
@@ -1328,11 +1723,13 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
+        let peer_keys = Arc::new(StaticPeerResolver::default());
         let runtime = WorkerRuntime::new(
             identity,
             policy_mgr,
             cache,
             cas,
+            peer_keys,
             runner.clone(),
             WorkerConfig::default(),
             dir.join("work"),
@@ -1479,11 +1876,16 @@ mod tests {
             self_fence_margin: Duration::from_secs(5),
             ..WorkerConfig::default()
         };
+        let peer_keys = Arc::new(StaticPeerResolver::from_public_keys([
+            ("laptop".into(), submitter.public()),
+            ("node-1".into(), worker_keys.public()),
+        ]));
         let runtime = WorkerRuntime::new(
             identity,
             policy_mgr,
             cache,
             cas,
+            peer_keys,
             runner,
             cfg,
             dir.join("work"),
@@ -1647,11 +2049,16 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
+        let peer_keys = Arc::new(StaticPeerResolver::from_public_keys([
+            ("laptop".into(), submitter.public()),
+            ("node-1".into(), worker_keys.public()),
+        ]));
         let runtime = WorkerRuntime::new(
             identity,
             policy_mgr,
             cache,
             cas.clone(),
+            peer_keys,
             runner,
             WorkerConfig::default(),
             dir.join("work"),
@@ -1753,6 +2160,769 @@ mod tests {
         server_task.await.expect("server");
         let _ = shutdown_tx.send(true);
         let _ = worker_task.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn hub_forged_wrapped_key_sender_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("orbyn-worker-forged-{}", Uuid::new_v4()));
+        let policy_path = dir.join("node-policy.toml");
+        let mut policy = default_policy(dir.to_string_lossy());
+        policy.role = DeviceRole::Node;
+        policy.ceiling = NodeCeiling {
+            max_sandbox: SandboxKind::Container,
+            ..NodeCeiling::default()
+        };
+        policy.sharing_enabled = true;
+        policy.active_budget.sharing_enabled = true;
+        let policy_mgr = PolicyManager::from_policy(policy_path, policy).expect("policy");
+        let cache = CasStore::open(&dir).expect("cache");
+        let cas = Arc::new(MemoryCas::default());
+        let runner = Arc::new(FakeRunner::new(FakeRunPlan::default()));
+
+        let real_submitter = DeviceKeys::generate().expect("real");
+        let forged_attacker = DeviceKeys::generate().expect("forged");
+        let worker_keys = DeviceKeys::generate().expect("worker");
+        let identity = test_identity(&worker_keys, "http://127.0.0.1:18080");
+
+        let job = JobSpec {
+            job_id: "job-forged".into(),
+            account_id: "acct-1".into(),
+            submitter_device_id: "laptop".into(),
+            shards: vec![ShardSpec {
+                shard_id: "s1".into(),
+                ..ShardSpec::default()
+            }],
+            ..JobSpec::default()
+        };
+        let cmds = HashMap::from([(
+            "s1".to_string(),
+            EncryptedShardCommand {
+                image: Some("alpine:3.20".into()),
+                command: vec!["echo".into(), "pwned".into()],
+                env: vec![],
+            },
+        )]);
+        // Hub replaces wrapped_key + sealed manifest with an attacker-signed envelope whose
+        // sender_signing_key matches the attacker key, NOT laptop's pinned trusted signing key!
+        let (submit_req, _, _) = prepare_and_upload_job(
+            &job,
+            &forged_attacker,
+            &[("node-1".into(), worker_keys.public())],
+            &[],
+            &cmds,
+            cas.as_ref(),
+        )
+        .await
+        .expect("prepare");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let peer_keys = Arc::new(StaticPeerResolver::from_public_keys([(
+            "laptop".into(),
+            real_submitter.public(),
+        )]));
+        let runtime = WorkerRuntime::new(
+            identity,
+            policy_mgr,
+            cache,
+            cas,
+            peer_keys,
+            runner.clone(),
+            WorkerConfig::default(),
+            dir.join("work"),
+        );
+
+        let server_task = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.expect("accept");
+            let mut ws = tokio_tungstenite::accept_async(sock).await.expect("ws");
+            ws.send(Message::Text(
+                serde_json::to_string(&NodeServerMessage::Challenge {
+                    challenge: NodeConnectChallenge {
+                        nonce_b64: B64.encode([4u8; 32]),
+                        issued_at_unix: 100,
+                        expires_at_unix: 200,
+                    },
+                })
+                .expect("ser")
+                .into(),
+            ))
+            .await
+            .expect("send");
+            let _auth = ws.next().await;
+            ws.send(Message::Text(
+                serde_json::to_string(&NodeServerMessage::Authenticated {
+                    device_id: "node-1".into(),
+                    status: NodeStatus::Ready,
+                    reattached_leases: vec![],
+                })
+                .expect("ser")
+                .into(),
+            ))
+            .await
+            .expect("send");
+
+            let now = now_unix_ms();
+            let assign = NodeServerMessage::LeaseAssign {
+                lease: Box::new(LeaseGrant {
+                    lease_id: 77,
+                    job_id: submit_req.job.job_id.clone(),
+                    shard_id: "s1".into(),
+                    device_id: "node-1".into(),
+                    attempt: 1,
+                    ttl_secs: 30,
+                    issued_at_unix_ms: now,
+                    expires_at_unix_ms: now + 30_000,
+                }),
+                job: Box::new(submit_req.job),
+                shard: Box::new(ShardSpec {
+                    shard_id: "s1".into(),
+                    ..ShardSpec::default()
+                }),
+                wrapped_key: Box::new(submit_req.wrapped_keys[0].clone()),
+                sealed_manifest_b64: submit_req.sealed_manifest,
+            };
+            ws.send(Message::Text(
+                serde_json::to_string(&assign).expect("ser").into(),
+            ))
+            .await
+            .expect("send");
+
+            loop {
+                if let Some(Ok(Message::Text(txt))) = ws.next().await {
+                    let msg: NodeClientMessage = serde_json::from_str(&txt).expect("parse");
+                    if let NodeClientMessage::ShardFailed {
+                        failure_kind,
+                        message,
+                        ..
+                    } = msg
+                    {
+                        assert_eq!(failure_kind, ShardFailureKind::BadDigest);
+                        assert!(
+                            message
+                                .as_deref()
+                                .unwrap_or_default()
+                                .contains("does not match trusted device")
+                        );
+                        break;
+                    }
+                }
+            }
+        });
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let ws_url = format!("ws://{addr}/v1/nodes/ws");
+        let (ws_stream, _) = tokio_tungstenite::connect_async(ws_url)
+            .await
+            .expect("connect");
+        let worker_task = tokio::spawn(async move {
+            let _ = runtime.run_ws_stream(ws_stream, shutdown_rx).await;
+        });
+
+        server_task.await.expect("server");
+        assert!(runner.observed_requests.lock().expect("lock").is_empty());
+        let _ = shutdown_tx.send(true);
+        let _ = worker_task.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn engine_peer_resolver_caches_trusted_refreshes_unknown_and_drops_removed() {
+        use crate::client::EngineDeviceRecord;
+
+        struct MockEngine {
+            devices: Mutex<Vec<EngineDeviceRecord>>,
+        }
+        impl EngineAuthClient for MockEngine {
+            fn login<'a>(
+                &'a self,
+                _email: &'a str,
+                _password: &'a str,
+                _device_name: &'a str,
+                _hub_url: &'a str,
+            ) -> BoxFuture<'a, Result<StoredDeviceIdentity, NodeError>> {
+                Box::pin(async { Err(NodeError::Auth("unused".into())) })
+            }
+
+            fn list_devices<'a>(
+                &'a self,
+                _bearer_token: &'a str,
+            ) -> BoxFuture<'a, Result<Vec<EngineDeviceRecord>, NodeError>> {
+                Box::pin(async move { Ok(self.devices.lock().expect("lock").clone()) })
+            }
+        }
+
+        let self_keys = DeviceKeys::generate().expect("self");
+        let dev_a = DeviceKeys::generate().expect("dev_a");
+        let dev_b = DeviceKeys::generate().expect("dev_b");
+        let dev_revoked = DeviceKeys::generate().expect("revoked");
+        let identity = test_identity(&self_keys, "http://127.0.0.1:18080");
+
+        let engine = Arc::new(MockEngine {
+            devices: Mutex::new(vec![EngineDeviceRecord {
+                id: "dev-a".into(),
+                name: "A".into(),
+                platform: "linux".into(),
+                app: Some("compute".into()),
+                state: "trusted".into(),
+                signing_key: B64.encode(dev_a.public().signing),
+                agreement_key: B64.encode(dev_a.public().agreement),
+                current: false,
+            }]),
+        });
+        let resolver = EnginePeerResolver::new(engine.clone(), &identity).expect("resolver");
+
+        assert_eq!(
+            resolver.resolve_signing_key("dev-a").await.expect("dev-a"),
+            dev_a.public().signing
+        );
+        assert_eq!(
+            resolver.resolve_signing_key("node-1").await.expect("self"),
+            self_keys.public().signing
+        );
+
+        // Remove dev-a, add dev-b (trusted) and dev-revoked (not trusted).
+        {
+            let mut guard = engine.devices.lock().expect("lock");
+            *guard = vec![
+                EngineDeviceRecord {
+                    id: "dev-b".into(),
+                    name: "B".into(),
+                    platform: "macos".into(),
+                    app: Some("compute".into()),
+                    state: "trusted".into(),
+                    signing_key: B64.encode(dev_b.public().signing),
+                    agreement_key: B64.encode(dev_b.public().agreement),
+                    current: false,
+                },
+                EngineDeviceRecord {
+                    id: "dev-revoked".into(),
+                    name: "R".into(),
+                    platform: "linux".into(),
+                    app: Some("compute".into()),
+                    state: "revoked".into(),
+                    signing_key: B64.encode(dev_revoked.public().signing),
+                    agreement_key: B64.encode(dev_revoked.public().agreement),
+                    current: false,
+                },
+            ];
+        }
+
+        // Resolving unknown dev-b refreshes from Engine and drops removed dev-a.
+        assert_eq!(
+            resolver.resolve_signing_key("dev-b").await.expect("dev-b"),
+            dev_b.public().signing
+        );
+        assert!(resolver.resolve_signing_key("dev-a").await.is_err());
+        assert!(resolver.resolve_signing_key("dev-revoked").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn mid_shard_ws_drop_and_reconnect_still_delivers_completion() {
+        use crate::runner::{LogChunk, LogStream, RunFuture, RunOutcome};
+
+        struct PostDelayRunner {
+            delay: Duration,
+        }
+        impl SandboxRunner for PostDelayRunner {
+            fn run_shard<'a>(
+                &'a self,
+                req: RunJobRequest,
+                log_tx: mpsc::Sender<LogChunk>,
+                _cancel: watch::Receiver<bool>,
+            ) -> RunFuture<'a> {
+                Box::pin(async move {
+                    tokio::time::sleep(self.delay).await;
+                    let _ = log_tx
+                        .send(LogChunk {
+                            stream: LogStream::Stdout,
+                            bytes: b"survived disconnect\n".to_vec(),
+                        })
+                        .await;
+                    let out = req.workspace_dir.join("out");
+                    std::fs::create_dir_all(&out).expect("mkdir out");
+                    std::fs::write(out.join("done.txt"), b"ok\n").expect("write out");
+                    Ok(RunOutcome::Completed { exit_code: 0 })
+                })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("orbyn-worker-reconnect-{}", Uuid::new_v4()));
+        let policy_path = dir.join("node-policy.toml");
+        let mut policy = default_policy(dir.to_string_lossy());
+        policy.role = DeviceRole::Node;
+        policy.ceiling = NodeCeiling {
+            max_sandbox: SandboxKind::Container,
+            ..NodeCeiling::default()
+        };
+        policy.sharing_enabled = true;
+        policy.active_budget.sharing_enabled = true;
+        let policy_mgr = PolicyManager::from_policy(policy_path, policy).expect("policy");
+        let cache = CasStore::open(&dir).expect("cache");
+        let cas = Arc::new(MemoryCas::default());
+        let runner = Arc::new(PostDelayRunner {
+            delay: Duration::from_millis(150),
+        });
+
+        let submitter = DeviceKeys::generate().expect("sub");
+        let worker_keys = DeviceKeys::generate().expect("worker");
+        let identity = test_identity(&worker_keys, "http://127.0.0.1:18080");
+
+        let job = JobSpec {
+            job_id: "job-reconnect".into(),
+            account_id: "acct-1".into(),
+            submitter_device_id: "laptop".into(),
+            shards: vec![ShardSpec {
+                shard_id: "s1".into(),
+                ..ShardSpec::default()
+            }],
+            ..JobSpec::default()
+        };
+        let cmds = HashMap::from([(
+            "s1".to_string(),
+            EncryptedShardCommand {
+                image: Some("alpine:3.20".into()),
+                command: vec!["echo".into(), "hi".into()],
+                env: vec![],
+            },
+        )]);
+        let (submit_req, job_key, _) = prepare_and_upload_job(
+            &job,
+            &submitter,
+            &[("node-1".into(), worker_keys.public())],
+            &[],
+            &cmds,
+            cas.as_ref(),
+        )
+        .await
+        .expect("prepare");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let peer_keys = Arc::new(StaticPeerResolver::from_public_keys([(
+            "laptop".into(),
+            submitter.public(),
+        )]));
+        let runtime = WorkerRuntime::new(
+            identity,
+            policy_mgr,
+            cache,
+            cas,
+            peer_keys,
+            runner,
+            WorkerConfig::default(),
+            dir.join("work"),
+        );
+
+        let lease_ref = ActiveLeaseRef {
+            job_id: "job-reconnect".into(),
+            shard_id: "s1".into(),
+            lease_id: 12,
+        };
+        let server_task = tokio::spawn(async move {
+            // Session 1: assign lease, wait for LeaseAck, then abruptly drop WS.
+            let (sock1, _) = listener.accept().await.expect("accept1");
+            let mut ws1 = tokio_tungstenite::accept_async(sock1).await.expect("ws1");
+            ws1.send(Message::Text(
+                serde_json::to_string(&NodeServerMessage::Challenge {
+                    challenge: NodeConnectChallenge {
+                        nonce_b64: B64.encode([1u8; 32]),
+                        issued_at_unix: 100,
+                        expires_at_unix: 200,
+                    },
+                })
+                .expect("ser")
+                .into(),
+            ))
+            .await
+            .expect("send");
+            let _auth1 = ws1.next().await;
+            ws1.send(Message::Text(
+                serde_json::to_string(&NodeServerMessage::Authenticated {
+                    device_id: "node-1".into(),
+                    status: NodeStatus::Ready,
+                    reattached_leases: vec![],
+                })
+                .expect("ser")
+                .into(),
+            ))
+            .await
+            .expect("send");
+
+            let now = now_unix_ms();
+            let assign = NodeServerMessage::LeaseAssign {
+                lease: Box::new(LeaseGrant {
+                    lease_id: 12,
+                    job_id: submit_req.job.job_id.clone(),
+                    shard_id: "s1".into(),
+                    device_id: "node-1".into(),
+                    attempt: 1,
+                    ttl_secs: 30,
+                    issued_at_unix_ms: now,
+                    expires_at_unix_ms: now + 30_000,
+                }),
+                job: Box::new(submit_req.job),
+                shard: Box::new(ShardSpec {
+                    shard_id: "s1".into(),
+                    ..ShardSpec::default()
+                }),
+                wrapped_key: Box::new(submit_req.wrapped_keys[0].clone()),
+                sealed_manifest_b64: submit_req.sealed_manifest,
+            };
+            ws1.send(Message::Text(
+                serde_json::to_string(&assign).expect("ser").into(),
+            ))
+            .await
+            .expect("send");
+
+            loop {
+                if let Some(Ok(Message::Text(txt))) = ws1.next().await
+                    && matches!(
+                        serde_json::from_str::<NodeClientMessage>(&txt),
+                        Ok(NodeClientMessage::LeaseAck { .. })
+                    )
+                {
+                    break;
+                }
+            }
+            drop(ws1);
+
+            // Give shard time to finish while disconnected!
+            tokio::time::sleep(Duration::from_millis(300)).await;
+
+            // Session 2: worker reconnects, receives Authenticated, and immediately flushes queued LogFrame + ShardCompleted!
+            let (sock2, _) = listener.accept().await.expect("accept2");
+            let mut ws2 = tokio_tungstenite::accept_async(sock2).await.expect("ws2");
+            ws2.send(Message::Text(
+                serde_json::to_string(&NodeServerMessage::Challenge {
+                    challenge: NodeConnectChallenge {
+                        nonce_b64: B64.encode([2u8; 32]),
+                        issued_at_unix: 100,
+                        expires_at_unix: 200,
+                    },
+                })
+                .expect("ser")
+                .into(),
+            ))
+            .await
+            .expect("send");
+            let _auth2 = ws2.next().await;
+            ws2.send(Message::Text(
+                serde_json::to_string(&NodeServerMessage::Authenticated {
+                    device_id: "node-1".into(),
+                    status: NodeStatus::Ready,
+                    reattached_leases: vec![lease_ref],
+                })
+                .expect("ser")
+                .into(),
+            ))
+            .await
+            .expect("send");
+
+            let mut saw_log = false;
+            let mut saw_completed = false;
+            let deadline = tokio::time::sleep(Duration::from_secs(3));
+            tokio::pin!(deadline);
+            loop {
+                tokio::select! {
+                    _ = &mut deadline => break,
+                    incoming = ws2.next() => {
+                        if let Some(Ok(Message::Text(txt))) = incoming {
+                            match serde_json::from_str::<NodeClientMessage>(&txt).expect("parse") {
+                                NodeClientMessage::LogFrame { lease_id, seq, sealed_frame_b64, .. } => {
+                                    let bytes = B64.decode(&sealed_frame_b64).expect("b64");
+                                    let sealed = SealedPayload::from_bytes(&bytes).expect("sealed");
+                                    let plain = job_key.open_log_frame("job-reconnect", "s1", lease_id, seq, &sealed).expect("open");
+                                    if String::from_utf8_lossy(&plain).contains("survived disconnect") {
+                                        saw_log = true;
+                                    }
+                                }
+                                NodeClientMessage::ShardCompleted { output_digest, .. } => {
+                                    assert!(output_digest.is_some());
+                                    saw_completed = true;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(saw_log, "expected buffered LogFrame over session 2");
+            assert!(
+                saw_completed,
+                "expected buffered ShardCompleted over session 2"
+            );
+        });
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let ws_url = format!("ws://{addr}/v1/nodes/ws");
+        let runtime_clone = runtime.clone();
+        let rx1 = shutdown_rx.clone();
+        let (ws1, _) = tokio_tungstenite::connect_async(&ws_url)
+            .await
+            .expect("connect1");
+        let w1 = tokio::spawn(async move {
+            let _ = runtime_clone.run_ws_stream(ws1, rx1).await;
+        });
+        let _ = w1.await;
+
+        let (ws2, _) = tokio_tungstenite::connect_async(&ws_url)
+            .await
+            .expect("connect2");
+        let w2 = tokio::spawn(async move {
+            let _ = runtime.run_ws_stream(ws2, shutdown_rx).await;
+        });
+
+        server_task.await.expect("server");
+        let _ = shutdown_tx.send(true);
+        let _ = w2.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn paused_node_refuses_lease_with_node_paused_and_reconnect_cancels_stale_lease() {
+        let dir = std::env::temp_dir().join(format!("orbyn-worker-paused-{}", Uuid::new_v4()));
+        let policy_path = dir.join("node-policy.toml");
+        let mut policy = default_policy(dir.to_string_lossy());
+        policy.role = DeviceRole::Node;
+        policy.ceiling = NodeCeiling {
+            max_sandbox: SandboxKind::Container,
+            ..NodeCeiling::default()
+        };
+        policy.sharing_enabled = false;
+        policy.active_budget.sharing_enabled = false;
+        let policy_mgr = PolicyManager::from_policy(policy_path, policy).expect("policy");
+        let cache = CasStore::open(&dir).expect("cache");
+        let cas = Arc::new(MemoryCas::default());
+        let runner = Arc::new(FakeRunner::new(FakeRunPlan::default()));
+        let submitter = DeviceKeys::generate().expect("sub");
+        let worker_keys = DeviceKeys::generate().expect("worker");
+        let identity = test_identity(&worker_keys, "http://127.0.0.1:18080");
+        let runtime = WorkerRuntime::new(
+            identity,
+            policy_mgr,
+            cache,
+            cas.clone(),
+            Arc::new(StaticPeerResolver::from_public_keys([(
+                "laptop".into(),
+                submitter.public(),
+            )])),
+            runner,
+            WorkerConfig::default(),
+            dir.join("work"),
+        );
+
+        let now = now_unix_ms();
+        let assign = NodeServerMessage::LeaseAssign {
+            lease: Box::new(LeaseGrant {
+                lease_id: 3,
+                job_id: "job-paused".into(),
+                shard_id: "s1".into(),
+                device_id: "node-1".into(),
+                attempt: 1,
+                ttl_secs: 30,
+                issued_at_unix_ms: now,
+                expires_at_unix_ms: now + 30_000,
+            }),
+            job: Box::new(JobSpec {
+                job_id: "job-paused".into(),
+                account_id: "acct-1".into(),
+                submitter_device_id: "laptop".into(),
+                ..JobSpec::default()
+            }),
+            shard: Box::new(ShardSpec {
+                shard_id: "s1".into(),
+                ..ShardSpec::default()
+            }),
+            wrapped_key: Box::new(WrappedKeyEnvelope::default()),
+            sealed_manifest_b64: String::new(),
+        };
+        runtime
+            .handle_server_message(assign)
+            .await
+            .expect("handle paused lease");
+        let queued = runtime.outgoing.pop_front().expect("queued failure");
+        assert!(matches!(
+            queued,
+            NodeClientMessage::ShardFailed {
+                failure_kind: ShardFailureKind::NodePaused,
+                ..
+            }
+        ));
+
+        // Verify reconcile_reattached_leases cancels local active leases missing from Hub's list.
+        let (deadline_tx, _) = watch::channel(now + 30_000);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        runtime.active_leases.lock().expect("lock").insert(
+            ("s1".into(), 99),
+            RunningLeaseHandle {
+                lease_ref: ActiveLeaseRef {
+                    job_id: "j1".into(),
+                    shard_id: "s1".into(),
+                    lease_id: 99,
+                },
+                deadline_tx,
+                cancel_tx,
+            },
+        );
+        runtime.reconcile_reattached_leases(&[]);
+        assert!(*cancel_rx.borrow());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn decrypt_log_page_and_download_verified_artifacts_rejects_tampering() {
+        use compute_contracts::ShardStatusView;
+
+        let dir = std::env::temp_dir().join(format!("orbyn-worker-artifacts-{}", Uuid::new_v4()));
+        let cas = MemoryCas::default();
+        let job_key = JobKey::generate().expect("key");
+        let input = [ManifestInputFile {
+            path: "out/report.txt",
+            executable: false,
+            data: b"verified artifact bytes\n",
+        }];
+        let (manifest, chunks) = build_merkle_manifest(&input, MAX_CHUNK_BYTES).expect("manifest");
+        for chunk in chunks {
+            let sealed = job_key
+                .seal_chunk("acct-1", "job-art", &chunk.data)
+                .expect("seal");
+            cas.put_chunk(&chunk.digest.blake3_hex, sealed.payload.to_bytes())
+                .await
+                .expect("put");
+        }
+        let sealed_manifest = job_key
+            .seal_manifest("acct-1", "job-art", &manifest)
+            .expect("seal manifest");
+        cas.put_chunk(&manifest.root_blake3_hex, sealed_manifest.to_bytes())
+            .await
+            .expect("put manifest");
+
+        let status = JobStatusResponse {
+            job_id: "job-art".into(),
+            shards: vec![ShardStatusView {
+                shard_id: "shard-0".into(),
+                output_digest: Some(CasDigest {
+                    blake3_hex: manifest.root_blake3_hex.clone(),
+                    size_bytes: manifest.total_bytes,
+                }),
+                ..ShardStatusView::default()
+            }],
+            ..JobStatusResponse::default()
+        };
+
+        let out_dir = dir.join("out");
+        let downloaded = download_and_verify_artifacts(&cas, "acct-1", &status, &job_key, &out_dir)
+            .await
+            .expect("download");
+        assert_eq!(downloaded.len(), 1);
+        assert_eq!(
+            std::fs::read(out_dir.join("out/report.txt")).expect("read"),
+            b"verified artifact bytes\n"
+        );
+
+        let sealed_log = job_key
+            .seal_log_frame("job-art", "shard-0", 1, 1, b"hello log\n")
+            .expect("log");
+        let page = LogsPageResponse {
+            job_id: "job-art".into(),
+            frames: vec![compute_contracts::SealedLogFrameView {
+                shard_id: "shard-0".into(),
+                lease_id: 1,
+                seq: 1,
+                sealed_frame_b64: B64.encode(sealed_log.to_bytes()),
+            }],
+            next_cursor: Some(1),
+            has_more: false,
+        };
+        let logs = decrypt_log_page("job-art", &job_key, &page).expect("decrypt");
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].text, "hello log\n");
+
+        // Wrong key must reject manifest decryption.
+        let wrong_key = JobKey::generate().expect("wrong");
+        assert!(
+            download_and_verify_artifacts(&cas, "acct-1", &status, &wrong_key, &dir.join("bad"))
+                .await
+                .is_err()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ipc_status_reports_live_leases_and_pause_cancels_them() {
+        use crate::client::MemoryKeyStore;
+        use crate::ipc::{DaemonState, handle_ipc_request};
+        use compute_contracts::{LocalIpcRequest, LocalIpcResponse};
+        use tokio::sync::RwLock as AsyncRwLock;
+
+        let dir = std::env::temp_dir().join(format!("orbyn-worker-ipc-{}", Uuid::new_v4()));
+        let policy_path = dir.join("node-policy.toml");
+        let mut policy = default_policy(dir.to_string_lossy());
+        policy.role = DeviceRole::Node;
+        policy.sharing_enabled = true;
+        policy.active_budget.sharing_enabled = true;
+        let policy_mgr = PolicyManager::from_policy(policy_path, policy).expect("policy");
+        let cache = CasStore::open(&dir).expect("cache");
+        let cas = Arc::new(MemoryCas::default());
+        let worker_keys = DeviceKeys::generate().expect("worker");
+        let identity = test_identity(&worker_keys, "http://127.0.0.1:18080");
+        let runtime = WorkerRuntime::new(
+            identity,
+            policy_mgr.clone(),
+            cache.clone(),
+            cas,
+            Arc::new(StaticPeerResolver::default()),
+            Arc::new(FakeRunner::new(FakeRunPlan::default())),
+            WorkerConfig::default(),
+            dir.join("work"),
+        );
+
+        let (deadline_tx, _) = watch::channel(now_unix_ms() + 30_000);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        runtime.active_leases.lock().expect("lock").insert(
+            ("s1".into(), 42),
+            RunningLeaseHandle {
+                lease_ref: ActiveLeaseRef {
+                    job_id: "job-ipc".into(),
+                    shard_id: "s1".into(),
+                    lease_id: 42,
+                },
+                deadline_tx,
+                cancel_tx,
+            },
+        );
+
+        let (shutdown_tx, _) = watch::channel(false);
+        let state = DaemonState {
+            policy: policy_mgr,
+            cache,
+            keystore: Arc::new(MemoryKeyStore::default()),
+            node_status: Arc::new(AsyncRwLock::new(NodeStatus::Ready)),
+            docker_available: false,
+            shutdown_tx,
+            worker: Some(runtime),
+        };
+
+        let resp = handle_ipc_request(LocalIpcRequest::GetDaemonStatus, &state).await;
+        match resp {
+            LocalIpcResponse::DaemonStatus { status } => {
+                assert_eq!(status.active_leases.len(), 1);
+                assert_eq!(status.active_leases[0].lease_id, 42);
+            }
+            other => panic!("unexpected IPC response: {other:?}"),
+        }
+
+        let pause_resp = handle_ipc_request(
+            LocalIpcRequest::ControlNode {
+                action: NodeControlAction::Pause,
+            },
+            &state,
+        )
+        .await;
+        assert!(matches!(pause_resp, LocalIpcResponse::PolicyUpdated { .. }));
+        assert!(*cancel_rx.borrow(), "IPC Pause must cancel active leases");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

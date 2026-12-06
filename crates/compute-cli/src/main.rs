@@ -3,6 +3,7 @@
 mod cli;
 
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -11,23 +12,24 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use clap::Parser;
 use compute_contracts::{
-    DeviceRole, JobKind, JobPriority, JobSpec, LocalIpcRequest, NodeControlAction, NodeStatus,
-    SandboxKind, ShardConstraints, ShardSpec,
+    DeviceRole, JobKind, JobPriority, JobSpec, JobState, LocalIpcRequest, NodeBudget,
+    NodeControlAction, NodeStatus, ShardConstraints, ShardSpec,
 };
 use compute_crypto::{DevicePublic, ManifestInputFile};
 use compute_node::cache::CasStore;
 use compute_node::client::{
-    EngineAuthClient, FileKeyStore, HttpEngineClient, HubHttpClient, KeyStore,
+    EngineAuthClient, FileJobKeyStore, FileKeyStore, HttpEngineClient, HubHttpClient, KeyStore,
 };
 use compute_node::ipc::{DaemonState, send_ipc_request, serve_ipc};
 use compute_node::platform::{
     check_docker_available, default_config_dir, default_data_dir, default_ipc_endpoint,
 };
 use compute_node::policy::PolicyManager;
-use compute_node::runner::{ContainerRunner, ProcessRunner, SandboxRunner};
+use compute_node::runner::{ContainerRunner, PolicyRunner, ProcessRunner, SandboxRunner};
 use compute_node::service::{install_service, service_status, uninstall_service};
 use compute_node::worker::{
-    EncryptedShardCommand, WorkerConfig, WorkerRuntime, new_workspace_scratch_dir,
+    EncryptedShardCommand, EnginePeerResolver, PeerKeyResolver, WorkerConfig, WorkerRuntime,
+    decrypt_all_job_logs, download_and_verify_artifacts, new_workspace_scratch_dir,
     prepare_and_upload_job,
 };
 use serde::Serialize;
@@ -35,8 +37,8 @@ use tokio::sync::{RwLock, watch};
 use uuid::Uuid;
 
 use cli::{
-    Cli, Commands, DeviceAction, LimitsSubcommand, McpAction, NodeSubcommand, ShareToggle,
-    parse_byte_size,
+    Cli, Commands, DeviceAction, HubSubcommand, LimitsSubcommand, McpAction, NodeSubcommand,
+    ShareToggle, parse_byte_size,
 };
 
 #[tokio::main]
@@ -149,12 +151,25 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
         }
         Commands::Node(node_args) => match node_args.action {
             NodeSubcommand::Init(init) => {
+                if init.if_missing && policy_path.exists() {
+                    let mgr = PolicyManager::load_or_init(
+                        policy_path.clone(),
+                        &data_dir.to_string_lossy(),
+                    )?;
+                    let snap = mgr.snapshot().await;
+                    print_output(
+                        json_mode,
+                        &snap,
+                        &format!("existing policy preserved at {}", policy_path.display()),
+                    );
+                    return Ok(ExitCode::SUCCESS);
+                }
                 let target_data_dir = init.data_dir.unwrap_or(data_dir);
                 let mgr = PolicyManager::load_or_init(
                     policy_path.clone(),
                     &target_data_dir.to_string_lossy(),
                 )?;
-                let mut snap = mgr.snapshot().await;
+                let snap = mgr.snapshot().await;
                 let mut ceiling = snap.ceiling.clone();
                 ceiling.max_cpu_cores = init.cpu;
                 ceiling.max_memory_bytes = parse_byte_size(&init.ram)?;
@@ -167,14 +182,29 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 }
                 let role: DeviceRole = init.role.into();
                 let share = role.can_share();
-                snap = mgr
-                    .update_local_ceiling(
-                        role,
-                        ceiling,
-                        Some(share),
-                        Some(target_data_dir.to_string_lossy().into_owned()),
-                    )
+                let target_dir_str = target_data_dir.to_string_lossy().into_owned();
+                let _ = mgr
+                    .update_local_ceiling(role, ceiling.clone(), Some(share), Some(target_dir_str))
                     .await?;
+                let active_req = NodeBudget {
+                    sharing_enabled: share,
+                    politeness_mode: mode,
+                    max_cpu_cores: ceiling.max_cpu_cores,
+                    max_cpu_percent: ceiling.max_cpu_percent,
+                    max_memory_bytes: ceiling.max_memory_bytes,
+                    gpu_enabled: ceiling.gpu_enabled,
+                    max_vram_bytes: ceiling.max_vram_bytes,
+                    max_storage_bytes: ceiling.max_storage_bytes,
+                    max_job_scratch_bytes: ceiling.max_job_scratch_bytes,
+                    sandbox: ceiling.max_sandbox,
+                    allow_bridge_network: ceiling.allow_bridge_network,
+                    max_job_timeout_secs: ceiling.max_job_timeout_secs,
+                    free_cpu_cores: ceiling.max_cpu_cores,
+                    free_memory_bytes: ceiling.max_memory_bytes,
+                    free_vram_bytes: ceiling.max_vram_bytes,
+                    free_storage_bytes: ceiling.max_storage_bytes,
+                };
+                let snap = mgr.apply_budget_update(&active_req).await?;
                 print_output(
                     json_mode,
                     &snap,
@@ -278,13 +308,46 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 } else {
                     NodeStatus::Paused
                 };
+                let worker = if let Some(identity) = keystore.load()? {
+                    let hub = Arc::new(HubHttpClient::new(
+                        &identity.hub_url,
+                        &identity.session_token,
+                    )?);
+                    let engine = Arc::new(HttpEngineClient::new(&identity.engine_url)?);
+                    let peer_keys: Arc<dyn PeerKeyResolver> =
+                        Arc::new(EnginePeerResolver::new(engine, &identity)?);
+                    let runner: Arc<dyn SandboxRunner> = Arc::new(PolicyRunner::new(
+                        mgr.clone(),
+                        ContainerRunner::default(),
+                        ProcessRunner,
+                    ));
+                    let cfg = WorkerConfig {
+                        docker_available,
+                        ..WorkerConfig::default()
+                    };
+                    Some(WorkerRuntime::new(
+                        identity,
+                        mgr.clone(),
+                        cache.clone(),
+                        hub,
+                        peer_keys,
+                        runner,
+                        cfg,
+                        new_workspace_scratch_dir(),
+                    ))
+                } else {
+                    tracing::info!("daemon starting in local-only mode (not signed in)");
+                    None
+                };
+
                 let state = DaemonState {
-                    policy: mgr.clone(),
-                    cache: cache.clone(),
-                    keystore: keystore.clone(),
+                    policy: mgr,
+                    cache,
+                    keystore,
                     node_status: Arc::new(RwLock::new(initial_status)),
                     docker_available,
                     shutdown_tx: shutdown_tx.clone(),
+                    worker: worker.clone(),
                 };
 
                 let ipc_ep = ipc_endpoint.clone();
@@ -295,40 +358,14 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     }
                 });
 
-                let worker_task = if let Some(identity) = keystore.load()? {
-                    let hub = Arc::new(HubHttpClient::new(
-                        &identity.hub_url,
-                        &identity.session_token,
-                    )?);
-                    let runner: Arc<dyn SandboxRunner> =
-                        if snap.ceiling.max_sandbox == SandboxKind::Process && !docker_available {
-                            Arc::new(ProcessRunner)
-                        } else {
-                            Arc::new(ContainerRunner::default())
-                        };
-                    let cfg = WorkerConfig {
-                        docker_available,
-                        ..WorkerConfig::default()
-                    };
-                    let worker = WorkerRuntime::new(
-                        identity,
-                        mgr,
-                        cache,
-                        hub,
-                        runner,
-                        cfg,
-                        new_workspace_scratch_dir(),
-                    );
+                let worker_task = worker.map(|w| {
                     let wrx = shutdown_rx.clone();
-                    Some(tokio::spawn(async move {
-                        let _ = worker.run_forever(wrx).await;
-                    }))
-                } else {
-                    tracing::info!("daemon starting in local-only mode (not signed in)");
-                    None
-                };
+                    tokio::spawn(async move {
+                        let _ = w.run_forever(wrx).await;
+                    })
+                });
 
-                tokio::signal::ctrl_c().await?;
+                wait_for_shutdown_signal().await?;
                 let _ = shutdown_tx.send(true);
                 let _ = ipc_task.await;
                 if let Some(wt) = worker_task {
@@ -537,9 +574,11 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             )]);
 
             let hub = HubHttpClient::new(&identity.hub_url, &identity.session_token)?;
-            let (submit_req, _, _) =
+            let (submit_req, job_key, _) =
                 prepare_and_upload_job(&job, &keys, &recipients, &input_refs, &cmds, &hub).await?;
             let resp = hub.submit_job(&submit_req).await?;
+            let key_dir = resolve_data_dir(&policy_path, &data_dir).await;
+            FileJobKeyStore::new(&key_dir).save_key(&resp.job_id, &job_key)?;
             print_output(
                 json_mode,
                 &resp,
@@ -563,31 +602,96 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             );
         }
         Commands::Logs(args) => {
+            let key_dir = resolve_data_dir(&policy_path, &data_dir).await;
+            let job_key = FileJobKeyStore::new(&key_dir)
+                .load_key(&args.job_id)?
+                .ok_or_else(|| {
+                    format!(
+                        "missing saved job key for `{}` under {}; only jobs submitted from this device can be decrypted",
+                        args.job_id,
+                        key_dir.display()
+                    )
+                })?;
             let hub = load_hub_client(&keystore_path)?;
-            let page = hub.get_logs(&args.job_id, None).await?;
-            print_output(
-                json_mode,
-                &page,
-                &format!(
-                    "fetched {} sealed log frames for {}",
-                    page.frames.len(),
-                    page.job_id
-                ),
-            );
+            let mut after = None;
+            let mut collected = Vec::new();
+            loop {
+                let (entries, next_cursor, has_more) =
+                    decrypt_all_job_logs(&hub, &args.job_id, &job_key, after).await?;
+                if let Some(c) = next_cursor {
+                    after = Some(c);
+                }
+                if args.follow || !json_mode {
+                    for entry in &entries {
+                        if json_mode {
+                            if let Ok(line) = serde_json::to_string(entry) {
+                                println!("{line}");
+                            }
+                        } else {
+                            print!("{}", entry.text);
+                        }
+                    }
+                    if !json_mode {
+                        let _ = std::io::stdout().flush();
+                    }
+                } else {
+                    collected.extend(entries);
+                }
+                if !args.follow {
+                    break;
+                }
+                let status = hub.get_job(&args.job_id).await?;
+                let terminal = matches!(
+                    status.state,
+                    JobState::Completed | JobState::Failed | JobState::Cancelled
+                );
+                if terminal && !has_more {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            if json_mode
+                && !args.follow
+                && let Ok(text) = serde_json::to_string_pretty(&collected)
+            {
+                println!("{text}");
+            }
         }
         Commands::Artifacts(args) => {
-            let hub = load_hub_client(&keystore_path)?;
+            let store = FileKeyStore::new(&keystore_path);
+            let identity = store
+                .load()?
+                .ok_or("not signed in; run `orbyn-compute login` first")?;
+            let key_dir = resolve_data_dir(&policy_path, &data_dir).await;
+            let job_key = FileJobKeyStore::new(&key_dir)
+                .load_key(&args.job_id)?
+                .ok_or_else(|| {
+                    format!(
+                        "missing saved job key for `{}` under {}; only jobs submitted from this device can be decrypted",
+                        args.job_id,
+                        key_dir.display()
+                    )
+                })?;
+            let hub = HubHttpClient::new(&identity.hub_url, &identity.session_token)?;
             let status = hub.get_job(&args.job_id).await?;
-            std::fs::create_dir_all(&args.output)?;
+            let downloaded = download_and_verify_artifacts(
+                &hub,
+                &identity.account_id,
+                &status,
+                &job_key,
+                &args.output,
+            )
+            .await?;
+            let total_files: usize = downloaded.iter().map(|s| s.files_written.len()).sum();
             print_output(
                 json_mode,
                 &serde_json::json!({
                     "job_id": status.job_id,
                     "output_dir": args.output,
-                    "shards": status.shards.len(),
+                    "shards": downloaded,
                 }),
                 &format!(
-                    "checked artifacts for {} into {}",
+                    "downloaded and verified {total_files} artifact file(s) for {} into {}",
                     status.job_id,
                     args.output.display()
                 ),
@@ -602,11 +706,26 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 &format!("cancelled job {job_id}"),
             );
         }
-        Commands::Hub(_) => {
-            let msg = "not enabled yet; added in Hub integration";
-            print_output(json_mode, &serde_json::json!({ "error": msg }), msg);
-            return Ok(ExitCode::from(2));
-        }
+        Commands::Hub(hub_args) => match hub_args.action {
+            HubSubcommand::Migrate => {
+                let config = compute_hub::HubConfig::from_env()?;
+                let pool = compute_hub::connect_pool(&config)
+                    .await
+                    .map_err(|_| "failed to connect to Compute Hub Postgres database")?;
+                compute_hub::migrate(&pool).await?;
+                print_output(
+                    json_mode,
+                    &serde_json::json!({ "migrated": true }),
+                    "compute-hub database migrations applied",
+                );
+            }
+            HubSubcommand::Serve => {
+                let config = compute_hub::HubConfig::from_env()?;
+                compute_hub::serve(config).await.map_err(|err| {
+                    std::io::Error::other(format!("compute-hub serve failed: {err}"))
+                })?;
+            }
+        },
         Commands::Mcp(args) => match args.action {
             Some(McpAction::PrintConfig) => {
                 println!("{}", compute_mcp::MCP_CLIENT_CONFIG_JSON);
@@ -634,6 +753,34 @@ fn load_hub_client(keystore_path: &Path) -> Result<HubHttpClient, Box<dyn std::e
         .load()?
         .ok_or("not signed in; run `orbyn-compute login` first")?;
     Ok(HubHttpClient::new(&id.hub_url, &id.session_token)?)
+}
+
+async fn resolve_data_dir(policy_path: &Path, fallback_data_dir: &Path) -> PathBuf {
+    if policy_path.exists()
+        && let Ok(mgr) = PolicyManager::load_or_init(
+            policy_path.to_path_buf(),
+            &fallback_data_dir.to_string_lossy(),
+        )
+    {
+        return PathBuf::from(mgr.snapshot().await.data_dir);
+    }
+    fallback_data_dir.to_path_buf()
+}
+
+async fn wait_for_shutdown_signal() -> Result<(), std::io::Error> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate())?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => res,
+            _ = sigterm.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await
+    }
 }
 
 fn print_output<T: Serialize>(json_mode: bool, value: &T, human_text: &str) {

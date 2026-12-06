@@ -58,10 +58,24 @@ pub enum Commands {
     Artifacts(ArtifactsArgs),
     /// Cancel a running or queued job.
     Cancel { job_id: String },
-    /// Hub server commands (enabled after Wave 3 Hub integration).
-    Hub(PlaceholderArgs),
+    /// Run or migrate the self-hosted Compute Hub coordinator.
+    Hub(HubArgs),
     /// Run the local MCP server (stdio by default, or loopback --http) or print client config.
     Mcp(McpArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct HubArgs {
+    #[command(subcommand)]
+    pub action: HubSubcommand,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum HubSubcommand {
+    /// Apply embedded Postgres SQLx migrations for Compute Hub.
+    Migrate,
+    /// Start the Compute Hub HTTP/WebSocket coordinator and scheduler.
+    Serve,
 }
 
 #[derive(Args, Debug)]
@@ -186,6 +200,9 @@ pub struct NodeInitArgs {
     pub sandbox: CliSandbox,
     #[arg(long)]
     pub data_dir: Option<PathBuf>,
+    /// Do not overwrite an existing `node-policy.toml`.
+    #[arg(long)]
+    pub if_missing: bool,
 }
 
 #[derive(Args, Debug)]
@@ -413,6 +430,39 @@ mod tests {
         assert_eq!(parse_byte_size("16GiB"), Ok(16 * 1024 * 1024 * 1024));
         assert_eq!(parse_byte_size("512MiB"), Ok(512 * 1024 * 1024));
         assert!(parse_byte_size("bad").is_err());
+
+        let hub_migrate =
+            Cli::try_parse_from(["orbyn-compute", "hub", "migrate"]).expect("parse hub migrate");
+        assert!(matches!(
+            hub_migrate.command,
+            Commands::Hub(HubArgs {
+                action: HubSubcommand::Migrate
+            })
+        ));
+        let hub_serve =
+            Cli::try_parse_from(["orbyn-compute", "hub", "serve"]).expect("parse hub serve");
+        assert!(matches!(
+            hub_serve.command,
+            Commands::Hub(HubArgs {
+                action: HubSubcommand::Serve
+            })
+        ));
+
+        let init_if_missing = Cli::try_parse_from([
+            "orbyn-compute",
+            "node",
+            "init",
+            "--role",
+            "client",
+            "--if-missing",
+        ])
+        .expect("parse node init --if-missing");
+        match init_if_missing.command {
+            Commands::Node(NodeArgs {
+                action: NodeSubcommand::Init(init),
+            }) => assert!(init.if_missing),
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 
     #[test]

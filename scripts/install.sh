@@ -64,8 +64,8 @@ tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}"
 mkdir -p "$INSTALL_DIR"
 install -m 0755 "${TMP_DIR}/orbyn-compute" "${INSTALL_DIR}/orbyn-compute"
 
-# Initialize default role=client config (no background sharing enabled by default).
-"${INSTALL_DIR}/orbyn-compute" node init --role client >/dev/null 2>&1 || true
+# Initialize default role=client config if missing (never overwrites existing node-policy.toml).
+"${INSTALL_DIR}/orbyn-compute" node init --role client --if-missing >/dev/null 2>&1 || true
 
 echo "Installed orbyn-compute to ${INSTALL_DIR}/orbyn-compute (default role=client)."
 echo "Next steps:"

@@ -14,6 +14,7 @@ use crate::client::KeyStore;
 use crate::error::NodeError;
 use crate::platform::{clamp_budget_to_host, probe_capabilities, set_restrictive_file_permissions};
 use crate::policy::PolicyManager;
+use crate::worker::WorkerRuntime;
 
 const MAX_IPC_FRAME_BYTES: usize = 256 * 1024;
 
@@ -26,6 +27,7 @@ pub struct DaemonState {
     pub node_status: Arc<RwLock<NodeStatus>>,
     pub docker_available: bool,
     pub shutdown_tx: watch::Sender<bool>,
+    pub worker: Option<WorkerRuntime>,
 }
 
 /// Processes a single [`LocalIpcRequest`] against local daemon state.
@@ -53,6 +55,17 @@ pub async fn handle_ipc_request(req: LocalIpcRequest, state: &DaemonState) -> Lo
             let active_budget = clamp_budget_to_host(&policy.active_budget, &caps);
             let auth = load_auth_view(state.keystore.as_ref());
             let status = *state.node_status.read().await;
+            let active_leases = match state.worker.as_ref() {
+                Some(w) => match w.active_lease_refs() {
+                    Ok(leases) => leases,
+                    Err(e) => {
+                        return LocalIpcResponse::Error {
+                            error: ApiError::new("worker_error", e.to_string()),
+                        };
+                    }
+                },
+                None => Vec::new(),
+            };
             LocalIpcResponse::DaemonStatus {
                 status: Box::new(DaemonStatusView {
                     running: true,
@@ -64,7 +77,7 @@ pub async fn handle_ipc_request(req: LocalIpcRequest, state: &DaemonState) -> Lo
                     capabilities: caps,
                     cache,
                     auth,
-                    active_leases: Vec::new(),
+                    active_leases,
                 }),
             }
         }
@@ -75,6 +88,12 @@ pub async fn handle_ipc_request(req: LocalIpcRequest, state: &DaemonState) -> Lo
                     *st = NodeStatus::Ready;
                 } else {
                     *st = NodeStatus::Paused;
+                    if let Some(w) = state.worker.as_ref() {
+                        w.cancel_all_leases();
+                    }
+                }
+                if let Some(w) = state.worker.as_ref() {
+                    w.trigger_heartbeat();
                 }
                 LocalIpcResponse::PolicyUpdated { policy }
             }
@@ -84,27 +103,49 @@ pub async fn handle_ipc_request(req: LocalIpcRequest, state: &DaemonState) -> Lo
         },
         LocalIpcRequest::UpdateBudget { budget } => {
             match state.policy.apply_budget_update(&budget).await {
-                Ok(policy) => LocalIpcResponse::PolicyUpdated { policy },
+                Ok(policy) => {
+                    if let Some(w) = state.worker.as_ref() {
+                        w.trigger_heartbeat();
+                    }
+                    LocalIpcResponse::PolicyUpdated { policy }
+                }
                 Err(e) => LocalIpcResponse::Error {
                     error: ApiError::new("policy_error", e.to_string()),
                 },
             }
         }
         LocalIpcRequest::ControlNode { action } => match action {
-            NodeControlAction::Pause | NodeControlAction::Drain => {
-                match state.policy.set_sharing(false).await {
-                    Ok(policy) => {
-                        *state.node_status.write().await = NodeStatus::Paused;
-                        LocalIpcResponse::PolicyUpdated { policy }
+            NodeControlAction::Pause => match state.policy.set_sharing(false).await {
+                Ok(policy) => {
+                    *state.node_status.write().await = NodeStatus::Paused;
+                    if let Some(w) = state.worker.as_ref() {
+                        w.cancel_all_leases();
+                        w.trigger_heartbeat();
                     }
-                    Err(e) => LocalIpcResponse::Error {
-                        error: ApiError::new("policy_error", e.to_string()),
-                    },
+                    LocalIpcResponse::PolicyUpdated { policy }
                 }
-            }
+                Err(e) => LocalIpcResponse::Error {
+                    error: ApiError::new("policy_error", e.to_string()),
+                },
+            },
+            NodeControlAction::Drain => match state.policy.set_sharing(false).await {
+                Ok(policy) => {
+                    *state.node_status.write().await = NodeStatus::Paused;
+                    if let Some(w) = state.worker.as_ref() {
+                        w.trigger_heartbeat();
+                    }
+                    LocalIpcResponse::PolicyUpdated { policy }
+                }
+                Err(e) => LocalIpcResponse::Error {
+                    error: ApiError::new("policy_error", e.to_string()),
+                },
+            },
             NodeControlAction::Resume => match state.policy.set_sharing(true).await {
                 Ok(policy) => {
                     *state.node_status.write().await = NodeStatus::Ready;
+                    if let Some(w) = state.worker.as_ref() {
+                        w.trigger_heartbeat();
+                    }
                     LocalIpcResponse::PolicyUpdated { policy }
                 }
                 Err(e) => LocalIpcResponse::Error {
@@ -303,6 +344,7 @@ pub async fn serve_ipc(
         let _ = set_restrictive_file_permissions;
         let mut server = ServerOptions::new()
             .first_pipe_instance(true)
+            .reject_remote_clients(true)
             .create(endpoint)
             .map_err(|source| NodeError::Io {
                 context: "create Windows Named Pipe",
@@ -321,10 +363,13 @@ pub async fn serve_ipc(
                 res = server.connect() => {
                     res.map_err(|source| NodeError::Io { context: "connect Named Pipe", source })?;
                     let connected = server;
-                    server = ServerOptions::new().create(endpoint).map_err(|source| NodeError::Io {
-                        context: "recreate Named Pipe",
-                        source,
-                    })?;
+                    server = ServerOptions::new()
+                        .reject_remote_clients(true)
+                        .create(endpoint)
+                        .map_err(|source| NodeError::Io {
+                            context: "recreate Named Pipe",
+                            source,
+                        })?;
                     let st = state.clone();
                     tokio::spawn(async move {
                         let _ = handle_stream(connected, st).await;
@@ -397,6 +442,7 @@ mod tests {
             node_status: Arc::new(RwLock::new(NodeStatus::Paused)),
             docker_available: false,
             shutdown_tx: shutdown_tx.clone(),
+            worker: None,
         };
 
         #[cfg(unix)]

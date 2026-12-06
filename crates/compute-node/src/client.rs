@@ -15,7 +15,7 @@ use compute_contracts::{
     NodeBudget, NodeControlAction, NodeListResponse, RemoteBudgetUpdateRequest,
     RemoteNodeControlRequest, SubmitJobRequest, SubmitJobResponse,
 };
-use compute_crypto::DeviceKeys;
+use compute_crypto::{DeviceKeys, JobKey};
 use opaque_argon2::{Algorithm, Argon2, Params, Version};
 use opaque_ke::ciphersuite::CipherSuite;
 use opaque_ke::{
@@ -269,6 +269,76 @@ impl KeyStore for MemoryKeyStore {
             .map_err(|_| NodeError::Auth("memory keystore lock poisoned".into()))?;
         *guard = None;
         Ok(())
+    }
+}
+
+/// Persists per-submitted-job 256-bit [`JobKey`]s locally (`0600` on Unix) so
+/// `orbyn-compute logs` and `orbyn-compute artifacts` can decrypt sealed outputs.
+#[derive(Clone, Debug)]
+pub struct FileJobKeyStore {
+    dir: PathBuf,
+}
+
+impl FileJobKeyStore {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    fn key_path(&self, job_id: &str) -> Result<PathBuf, NodeError> {
+        let valid = !job_id.is_empty()
+            && job_id.len() <= 128
+            && job_id
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_'));
+        if !valid {
+            return Err(NodeError::InvalidInput(format!(
+                "invalid job_id `{job_id}` for key store"
+            )));
+        }
+        Ok(self.dir.join(format!("{job_id}.key")))
+    }
+
+    pub fn save_key(&self, job_id: &str, key: &JobKey) -> Result<(), NodeError> {
+        let path = self.key_path(job_id)?;
+        std::fs::create_dir_all(&self.dir).map_err(|source| NodeError::Io {
+            context: "create job-keys directory",
+            source,
+        })?;
+        let encoded = Zeroizing::new(B64.encode(key.as_bytes()));
+        let tmp = path.with_extension("key.tmp");
+        std::fs::write(&tmp, encoded.as_bytes()).map_err(|source| NodeError::Io {
+            context: "write temporary job key",
+            source,
+        })?;
+        set_restrictive_file_permissions(&tmp)?;
+        std::fs::rename(&tmp, &path).map_err(|source| NodeError::Io {
+            context: "commit job key",
+            source,
+        })?;
+        Ok(())
+    }
+
+    pub fn load_key(&self, job_id: &str) -> Result<Option<JobKey>, NodeError> {
+        let path = self.key_path(job_id)?;
+        if !path.exists() {
+            return Ok(None);
+        }
+        let raw =
+            Zeroizing::new(
+                std::fs::read_to_string(&path).map_err(|source| NodeError::Io {
+                    context: "read job key",
+                    source,
+                })?,
+            );
+        let decoded = Zeroizing::new(
+            B64.decode(raw.trim())
+                .map_err(|_| NodeError::Auth("invalid stored job key encoding".into()))?,
+        );
+        let arr: [u8; 32] = decoded
+            .as_slice()
+            .try_into()
+            .map_err(|_| NodeError::Auth("stored job key must be 32 bytes".into()))?;
+        Ok(Some(JobKey::from_bytes(arr)))
     }
 }
 
@@ -604,11 +674,28 @@ impl HubHttpClient {
     pub async fn get_logs(
         &self,
         job_id: &str,
-        cursor: Option<u64>,
+        after: Option<u64>,
     ) -> Result<LogsPageResponse, NodeError> {
-        let path = match cursor {
-            Some(c) => format!("/v1/jobs/{job_id}/logs?cursor={c}"),
-            None => format!("/v1/jobs/{job_id}/logs"),
+        self.get_logs_page(job_id, after, None).await
+    }
+
+    pub async fn get_logs_page(
+        &self,
+        job_id: &str,
+        after: Option<u64>,
+        limit: Option<usize>,
+    ) -> Result<LogsPageResponse, NodeError> {
+        let mut params = Vec::new();
+        if let Some(a) = after {
+            params.push(format!("after={a}"));
+        }
+        if let Some(l) = limit {
+            params.push(format!("limit={l}"));
+        }
+        let path = if params.is_empty() {
+            format!("/v1/jobs/{job_id}/logs")
+        } else {
+            format!("/v1/jobs/{job_id}/logs?{}", params.join("&"))
         };
         self.get_json(&path).await
     }
@@ -811,5 +898,94 @@ mod tests {
         let client = HubHttpClient::new(&format!("http://{addr}"), "tok-1").expect("client");
         let err = client.list_nodes().await.expect_err("must not follow 302");
         assert!(matches!(err, NodeError::Server { status: 302, .. }));
+    }
+
+    #[test]
+    fn file_job_key_store_round_trips_and_rejects_bad_ids() {
+        let dir = std::env::temp_dir().join(format!("orbyn-jks-test-{}", Uuid::new_v4()));
+        let store = FileJobKeyStore::new(&dir);
+        let key = JobKey::generate().expect("gen");
+        store.save_key("job_123-abc", &key).expect("save");
+        assert_eq!(
+            store.load_key("job_123-abc").expect("load"),
+            Some(key.clone())
+        );
+        assert_eq!(store.load_key("job_missing").expect("missing"), None);
+        for bad in ["", "../escape", "a/b", "a:b", "a\\b"] {
+            assert!(store.save_key(bad, &key).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn hub_http_client_get_logs_sends_after_query_param_and_paginates() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let server = tokio::spawn(async move {
+            let mut paths = Vec::new();
+            for page in 0..2 {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut buf = [0u8; 1024];
+                let n = sock.read(&mut buf).await.expect("read");
+                let req_line = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                paths.push(req_line);
+                let body = if page == 0 {
+                    serde_json::to_string(&LogsPageResponse {
+                        job_id: "job-1".into(),
+                        frames: vec![compute_contracts::SealedLogFrameView {
+                            shard_id: "s1".into(),
+                            lease_id: 1,
+                            seq: 1,
+                            sealed_frame_b64: "ZTE".into(),
+                        }],
+                        next_cursor: Some(1),
+                        has_more: true,
+                    })
+                    .expect("json")
+                } else {
+                    serde_json::to_string(&LogsPageResponse {
+                        job_id: "job-1".into(),
+                        frames: vec![compute_contracts::SealedLogFrameView {
+                            shard_id: "s1".into(),
+                            lease_id: 1,
+                            seq: 2,
+                            sealed_frame_b64: "ZTI".into(),
+                        }],
+                        next_cursor: Some(2),
+                        has_more: false,
+                    })
+                    .expect("json")
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.expect("write");
+            }
+            paths
+        });
+
+        let client = HubHttpClient::new(&format!("http://{addr}"), "tok-1").expect("client");
+        let p1 = client
+            .get_logs_page("job-1", None, Some(1))
+            .await
+            .expect("p1");
+        assert!(p1.has_more);
+        let p2 = client
+            .get_logs_page("job-1", p1.next_cursor, Some(1))
+            .await
+            .expect("p2");
+        assert!(!p2.has_more);
+        assert_eq!(p2.frames[0].seq, 2);
+
+        let paths = server.await.expect("server");
+        assert!(paths[0].starts_with("GET /v1/jobs/job-1/logs?limit=1 "));
+        assert!(paths[1].starts_with("GET /v1/jobs/job-1/logs?after=1&limit=1 "));
     }
 }

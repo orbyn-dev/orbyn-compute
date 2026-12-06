@@ -22,7 +22,7 @@ body,
   position: fixed;
   inset: 0 0 auto 0;
   height: var(--sp-28);
-  z-index: 200;
+  z-index: 4;
 }
 
 body {
@@ -123,9 +123,29 @@ button {
   height: var(--sp-32);
   margin-bottom: var(--sp-4);
   padding: 0 var(--sp-10);
+  border: 0;
   border-radius: var(--r-9);
   background: var(--raise);
   color: var(--t3);
+  font-size: var(--fs-13);
+}
+
+button.search {
+  width: 100%;
+  text-align: left;
+  transition: background-color var(--m-fast) var(--m-io), color var(--m-fast) var(--m-io);
+}
+
+button.search:hover {
+  background: var(--sel);
+  color: var(--t2);
+}
+
+button.search kbd {
+  margin-left: auto;
+  font-family: var(--mono);
+  font-size: var(--fs-10-5);
+  color: var(--t4);
 }
 
 .search:focus-within {
@@ -149,54 +169,120 @@ button {
 
 /* App Shell */
 .app {
+  position: relative;
   height: 100dvh;
   display: grid;
-  grid-template-columns: var(--sp-224) minmax(0, 1fr);
+  grid-template-columns: var(--side-w, var(--sp-224)) minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
   min-height: 0;
   background: var(--bg);
+}
+
+.app.side-hidden {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.app.side-hidden .side,
+.app.side-hidden .sbrail {
+  display: none;
+}
+
+.tb {
+  position: absolute;
+  top: 0;
+  left: 0;
+  height: var(--sp-44);
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding-left: var(--sp-10);
+}
+
+:root[data-titlebar="overlay"] .tb {
+  padding-left: var(--sp-80);
+}
+
+.tbi {
+  width: var(--sp-28);
+  height: var(--sp-28);
+  border: 0;
+  border-radius: var(--r-7);
+  background: transparent;
+  color: var(--t3);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  -webkit-app-region: no-drag;
+  transition: background-color var(--m-fast) var(--m-io), color var(--m-fast) var(--m-io);
+}
+
+.tbi:hover {
+  background: var(--raise);
+  color: var(--t1);
 }
 
 .side {
   display: flex;
   flex-direction: column;
   gap: var(--sp-1);
-  padding: var(--sp-12) var(--sp-10) var(--sp-10);
+  padding: var(--sp-52) var(--sp-10) var(--sp-10);
   min-width: 0;
+  overflow: hidden;
 }
 
 :root[data-titlebar="overlay"] .side {
   padding-top: var(--sp-56);
 }
 
-.side-brand {
+.sbrail {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(var(--side-w, var(--sp-224)) - var(--sp-8));
+  width: var(--sp-16);
+  z-index: 6;
+  cursor: col-resize;
+  touch-action: none;
+  -webkit-app-region: no-drag;
   display: flex;
-  align-items: center;
-  gap: var(--sp-8);
-  padding: var(--sp-4) var(--sp-8) var(--sp-12);
-  color: var(--t1);
-  font-weight: var(--fw-medium);
-  font-size: var(--fs-13);
-  letter-spacing: var(--ls-title);
+  justify-content: center;
 }
 
-.side-brand .brand-mark {
-  width: var(--sp-16);
-  height: var(--sp-16);
-  color: var(--t1);
-  flex: none;
+.sbrail::after {
+  content: "";
+  width: var(--bw-2);
+  height: 100%;
+  background: color-mix(in srgb, var(--t1) 60%, transparent);
+  opacity: 0;
+  transition: opacity var(--m-fast) var(--m-io);
+}
+
+.sbrail:hover::after,
+.sbrail:focus-visible::after,
+.sbrail.dragging::after {
+  opacity: 1;
 }
 
 .side-nav {
   display: flex;
   flex-direction: column;
-  gap: var(--sp-2);
+  gap: var(--sp-1);
   flex: 1;
   min-height: 0;
+  overflow-y: auto;
+}
+
+.grp {
+  font-size: var(--fs-11-5);
+  color: var(--t3);
+  padding: var(--sp-14) var(--sp-8) var(--sp-5);
+  font-weight: var(--fw-regular);
 }
 
 .nav {
-  height: var(--sp-30);
+  height: var(--sp-28);
   padding: 0 var(--sp-8);
   border-radius: var(--r-8);
   border: 0;
@@ -204,8 +290,11 @@ button {
   display: flex;
   align-items: center;
   gap: var(--sp-10);
+  font-size: var(--fs-13);
+  font-weight: var(--fw-regular);
   color: var(--t2);
   text-align: left;
+  flex: none;
   transition: background-color var(--m-fast) var(--m-io), color var(--m-fast) var(--m-io);
 }
 
@@ -217,7 +306,7 @@ button {
 .nav.on {
   background: var(--sel);
   color: var(--t1);
-  font-weight: var(--fw-medium);
+  font-weight: var(--fw-regular);
 }
 
 .nav .lbl {
@@ -227,11 +316,23 @@ button {
   white-space: nowrap;
 }
 
+.nav-right {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-6);
+  flex: none;
+}
+
 .nav .n {
   margin-left: auto;
   font-size: var(--fs-11-5);
   color: var(--t3);
   font-variant-numeric: tabular-nums;
+}
+
+.nav-right .n {
+  margin-left: 0;
 }
 
 .nav .n.amber {
@@ -240,49 +341,21 @@ button {
 
 .nav.bottom {
   margin-top: auto;
-  margin-bottom: var(--sp-6);
+  position: sticky;
+  bottom: 0;
+  background: var(--bg);
+  box-shadow: 0 -10px 10px var(--bg);
+  z-index: 1;
 }
 
-.side-foot {
-  margin-top: auto;
-  padding-top: var(--sp-10);
-  border-top: var(--bw) solid var(--line);
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-6);
-}
-
-.side-status {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-8);
-  padding: var(--sp-6) var(--sp-8);
-  border-radius: var(--r-8);
-  background: var(--raise);
-  font-size: var(--fs-12);
-  color: var(--t2);
-}
-
-.side-status .meta {
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-}
-
-.side-status .meta b {
-  font-weight: var(--fw-medium);
+.nav.bottom:hover {
+  background: color-mix(in srgb, var(--raise), var(--bg));
   color: var(--t1);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
-.side-status .meta small {
-  font-size: var(--fs-11);
-  color: var(--t3);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.nav.bottom.on {
+  background: color-mix(in srgb, var(--sel), var(--bg));
+  color: var(--t1);
 }
 
 .dot {
@@ -297,12 +370,105 @@ button {
   background: var(--t1);
 }
 
+.dot.green {
+  background: var(--green);
+}
+
 .dot.amber {
   background: var(--amber);
 }
 
 .dot.red {
   background: var(--red);
+}
+
+/* Command Palette */
+.cmdk-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  -webkit-app-region: no-drag;
+  background: rgba(0, 0, 0, 0.32);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding-top: 14vh;
+}
+
+.cmdk {
+  width: min(480px, calc(100vw - var(--sp-32)));
+  background: var(--main);
+  border: var(--bw) solid var(--line2);
+  border-radius: var(--r-12);
+  box-shadow: var(--sh-pop);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.cmdk-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-8);
+  padding: var(--sp-10) var(--sp-12);
+  border-bottom: var(--bw) solid var(--line);
+  color: var(--t3);
+}
+
+.cmdk-head input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  outline: none;
+  color: var(--t1);
+  font-size: var(--fs-13);
+}
+
+.cmdk-head input::placeholder {
+  color: var(--t3);
+}
+
+.cmdk-list {
+  display: flex;
+  flex-direction: column;
+  padding: var(--sp-6);
+  max-height: 320px;
+  overflow-y: auto;
+  gap: var(--sp-2);
+}
+
+.cmdk-item {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  border-radius: var(--r-8);
+  padding: var(--sp-8) var(--sp-10);
+  display: flex;
+  align-items: center;
+  gap: var(--sp-10);
+  color: var(--t2);
+  text-align: left;
+  font-size: var(--fs-13);
+}
+
+.cmdk-item.on,
+.cmdk-item:hover {
+  background: var(--sel);
+  color: var(--t1);
+}
+
+.cmdk-item .cmdk-hint {
+  margin-left: auto;
+  font-family: var(--mono);
+  font-size: var(--fs-11);
+  color: var(--t3);
+}
+
+.cmdk-empty {
+  padding: var(--sp-14) var(--sp-12);
+  color: var(--t3);
+  font-size: var(--fs-12-5);
 }
 
 /* Main Sheet */
@@ -324,6 +490,11 @@ button {
   border-radius: 0;
 }
 
+.app.side-hidden .sheet {
+  border-left: 0;
+  border-radius: 0;
+}
+
 .ph {
   display: flex;
   align-items: center;
@@ -332,6 +503,30 @@ button {
   min-height: var(--sp-64);
   padding: var(--sp-18) var(--sp-28) var(--sp-10);
   flex: none;
+}
+
+.app.side-hidden .sheet > .ph {
+  padding-left: var(--sp-56);
+}
+
+:root[data-titlebar="overlay"] .app.side-hidden .sheet > .ph {
+  padding-left: var(--sp-176);
+}
+
+.app.side-hidden .sheet > .split > .l {
+  padding-top: var(--sp-52);
+}
+
+:root[data-titlebar="overlay"] .app.side-hidden .sheet > .split > .l {
+  padding-top: var(--sp-56);
+}
+
+.app.side-hidden .sheet > .banner-wrap:first-child {
+  padding-top: var(--sp-52);
+}
+
+:root[data-titlebar="overlay"] .app.side-hidden .sheet > .banner-wrap:first-child {
+  padding-top: var(--sp-56);
 }
 
 .ph h1,

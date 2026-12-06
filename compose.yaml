@@ -1,0 +1,51 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${COMPUTE_POSTGRES_USER:-orbyn_compute}
+      POSTGRES_PASSWORD: ${COMPUTE_POSTGRES_PASSWORD:-orbyn_compute_dev}
+      POSTGRES_DB: ${COMPUTE_POSTGRES_DB:-orbyn_compute}
+    volumes:
+      - compute_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${COMPUTE_POSTGRES_USER:-orbyn_compute} -d ${COMPUTE_POSTGRES_DB:-orbyn_compute}",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  compute-hub:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${COMPUTE_PORT:-19090}:19090"
+    environment:
+      COMPUTE_BIND: 0.0.0.0:19090
+      COMPUTE_DATABASE_URL: ${COMPUTE_DATABASE_URL:-postgres://${COMPUTE_POSTGRES_USER:-orbyn_compute}:${COMPUTE_POSTGRES_PASSWORD:-orbyn_compute_dev}@postgres:5432/${COMPUTE_POSTGRES_DB:-orbyn_compute}}
+      ORBYN_ENGINE_INTERNAL_URL: ${ORBYN_ENGINE_INTERNAL_URL:-https://api.orbyn.dev}
+      ORBYN_ENGINE_INTERNAL_TOKEN: ${ORBYN_ENGINE_INTERNAL_TOKEN:-}
+      COMPUTE_CAS_DIR: /var/lib/orbyn-compute/cas
+      COMPUTE_WEB_DIST_DIR: /srv/orbyn-compute/web
+      COMPUTE_ALLOWED_ORIGINS: ${COMPUTE_ALLOWED_ORIGINS:-http://localhost:19090,http://127.0.0.1:19090}
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - compute_cas_data:/var/lib/orbyn-compute/cas
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:19090/health"]
+      interval: 10s
+      timeout: 3s
+      start_period: 15s
+      retries: 6
+
+volumes:
+  compute_pg_data:
+  compute_cas_data:

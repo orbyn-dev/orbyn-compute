@@ -1,0 +1,7 @@
+services:
+  compute-hub:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      ORBYN_ENGINE_INTERNAL_URL: ${ORBYN_ENGINE_INTERNAL_URL:-http://host.docker.internal:8080}
+      COMPUTE_ALLOWED_ORIGINS: ${COMPUTE_ALLOWED_ORIGINS:-http://localhost:19090,http://127.0.0.1:19090,http://localhost:5174,http://localhost:5175}

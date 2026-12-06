@@ -1,0 +1,15 @@
+.git/
+target/
+desktop/node_modules/
+desktop/dist/
+desktop/src-tauri/target/
+.env
+.env.*
+!.env.staging.example
+tmp/
+*.log
+*.dmg
+*.AppImage
+*.msi
+*.exe
+.DS_Store

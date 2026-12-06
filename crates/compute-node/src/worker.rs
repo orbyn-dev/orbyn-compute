@@ -3998,7 +3998,8 @@ mod tests {
             node_status: Arc::new(AsyncRwLock::new(NodeStatus::Ready)),
             docker_available: false,
             shutdown_tx,
-            worker: Some(runtime),
+            worker: Arc::new(AsyncRwLock::new(Some(runtime))),
+            identity_reload: None,
         };
 
         let resp = handle_ipc_request(LocalIpcRequest::GetDaemonStatus, &state).await;

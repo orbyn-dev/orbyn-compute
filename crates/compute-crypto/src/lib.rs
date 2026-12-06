@@ -3,6 +3,7 @@
 //! Zero OS, disk, or network I/O is performed in this crate.
 
 pub mod cas;
+pub mod shell;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
@@ -22,6 +23,10 @@ pub use cas::{
     CasIntegrityError, MAX_CHUNK_BYTES, ManifestInputFile, PlainChunk, build_merkle_manifest,
     chunk_bytes, compress_chunk, decompress_chunk, validate_relative_path, verify_chunk_bytes,
     verify_file_chunks, verify_merkle_manifest,
+};
+pub use shell::{
+    CONTEXT_SHELL_V1, ShellCipher, ShellEphemeralKeypair, ShellRole, ShellStreamReader,
+    ShellStreamWriter,
 };
 
 /// Length of an XChaCha20-Poly1305 nonce in bytes.

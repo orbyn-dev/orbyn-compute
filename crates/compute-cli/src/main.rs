@@ -42,6 +42,7 @@ use compute_node::platform::{
 use compute_node::policy::{PolicyManager, validate_node_name};
 use compute_node::runner::{ContainerRunner, PolicyRunner, ProcessRunner, SandboxRunner};
 use compute_node::service::{install_service, service_status, uninstall_service};
+use compute_node::shell::{RemoteShellEvent, open_remote_shell};
 use compute_node::worker::{
     EncryptedShardCommand, EnginePeerResolver, PeerKeyResolver, StaticPeerResolver, WorkerConfig,
     WorkerRuntime, decrypt_all_job_logs, download_and_verify_artifacts_with_keys,
@@ -330,11 +331,20 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                             if let Some(max_conc) = set.max_concurrent {
                                 ceiling.max_concurrent_leases = max_conc;
                             }
+                            if let Some(allow_shell) = set.allow_shell {
+                                ceiling.allow_shell = allow_shell;
+                            }
                             let updated = mgr
                                 .update_local_ceiling(snap.role, ceiling, None, None)
                                 .await?;
                             print_output(json_mode, &updated, "updated local hard ceiling");
                         } else {
+                            if set.allow_shell.is_some() {
+                                return Err(
+                                    "--allow-shell requires --ceiling and can only be configured locally"
+                                        .into(),
+                                );
+                            }
                             let mut budget = snap.active_budget.clone();
                             if let Some(cpu) = set.cpu {
                                 budget.max_cpu_cores = cpu;
@@ -1175,6 +1185,70 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 &format!("cancelled job {job_id}"),
             );
         }
+        Commands::Shell(args) => {
+            let store = FileKeyStore::new(&keystore_path);
+            let identity = store
+                .load()?
+                .ok_or("not signed in; run `orbyn-compute login` first")?;
+            let (session, mut events) =
+                open_remote_shell(&identity, &args.device_id, args.image).await?;
+            eprintln!(
+                "Connected E2E-encrypted shell (session {}, sandbox={:?}). Type commands; Ctrl-D to exit.",
+                session.session_id, session.sandbox
+            );
+
+            let mut stdin = tokio::io::stdin();
+            let mut buf = vec![0u8; 4096];
+            let mut stdin_open = true;
+            let mut final_exit: Option<i32> = None;
+
+            loop {
+                tokio::select! {
+                    read_res = tokio::io::AsyncReadExt::read(&mut stdin, &mut buf), if stdin_open => {
+                        match read_res {
+                            Ok(0) => {
+                                stdin_open = false;
+                                let _ = session.close().await;
+                            }
+                            Ok(n) => {
+                                if session.send_input(buf[..n].to_vec()).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!("\n[stdin error: {err}]");
+                                let _ = session.close().await;
+                                break;
+                            }
+                        }
+                    }
+                    ev = events.recv() => {
+                        match ev {
+                            Some(RemoteShellEvent::Output(bytes)) => {
+                                let _ = std::io::stdout().write_all(&bytes);
+                                let _ = std::io::stdout().flush();
+                            }
+                            Some(RemoteShellEvent::Closed { exit_code, reason }) => {
+                                final_exit = exit_code;
+                                if let Some(r) = reason {
+                                    eprintln!("\n[shell closed: {r}]");
+                                }
+                                break;
+                            }
+                            None => break,
+                        }
+                    }
+                }
+            }
+
+            if let Some(code) = final_exit
+                && code != 0
+            {
+                return Ok(ExitCode::from(
+                    u8::try_from(code.clamp(1, 255)).unwrap_or(1),
+                ));
+            }
+        }
         Commands::Queue(queue_args) => {
             let hub = load_hub_client(&keystore_path)?;
             match queue_args.action {
@@ -1895,5 +1969,48 @@ mod tests {
         assert!(out.contains("cpu=37%"), "{out}");
         assert!(out.contains("24.0 GiB / 64.0 GiB"), "{out}");
         assert!(out.contains("leases=2"), "{out}");
+    }
+
+    #[test]
+    fn unit11_shell_and_ceiling_allow_shell_cli_args_parse() {
+        let shell_cli = Cli::try_parse_from([
+            "orbyn-compute",
+            "shell",
+            "dev-gpu-01",
+            "--image",
+            "ubuntu:24.04",
+        ])
+        .expect("parse shell");
+        match shell_cli.command {
+            Commands::Shell(args) => {
+                assert_eq!(args.device_id, "dev-gpu-01");
+                assert_eq!(args.image.as_deref(), Some("ubuntu:24.04"));
+            }
+            other => panic!("expected Shell, got {other:?}"),
+        }
+
+        let lim_cli = Cli::try_parse_from([
+            "orbyn-compute",
+            "node",
+            "limits",
+            "set",
+            "--ceiling",
+            "--allow-shell",
+            "true",
+        ])
+        .expect("parse allow-shell ceiling");
+        match lim_cli.command {
+            Commands::Node(n) => match n.action {
+                NodeSubcommand::Limits(l) => match l.action {
+                    crate::LimitsSubcommand::Set(s) => {
+                        assert!(s.ceiling);
+                        assert_eq!(s.allow_shell, Some(true));
+                    }
+                    other => panic!("expected Set, got {other:?}"),
+                },
+                other => panic!("expected Limits, got {other:?}"),
+            },
+            other => panic!("expected Node, got {other:?}"),
+        }
     }
 }

@@ -17,7 +17,7 @@ use crate::policy::PolicyManager;
 
 const LOG_READ_CHUNK: usize = 16 * 1024;
 const SCRATCH_POLL_INTERVAL: Duration = Duration::from_millis(250);
-const DEFAULT_CONTAINER_IMAGE: &str = "alpine:3.20";
+pub const DEFAULT_CONTAINER_IMAGE: &str = "alpine:3.20";
 
 /// Stream origin of a captured log chunk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,7 +121,7 @@ fn sanitize_container_name(job_id: &str, shard_id: &str, lease_id: u64) -> Strin
     )
 }
 
-fn validate_container_image(image: &str) -> Result<(), NodeError> {
+pub fn validate_container_image(image: &str) -> Result<(), NodeError> {
     if image.is_empty()
         || image.len() > 256
         || image.starts_with('-')

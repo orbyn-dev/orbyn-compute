@@ -464,6 +464,7 @@ pub fn probe_capabilities(
         active_lease_count: None,
         in_quiet_hours: false,
         wol_mac_address: None,
+        allow_shell: false,
     }
 }
 

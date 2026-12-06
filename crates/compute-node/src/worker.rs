@@ -310,7 +310,7 @@ impl PeerKeyResolver for EnginePeerResolver {
 
 /// Worker-owned bounded queue of outbound WS messages that survives WebSocket reconnects.
 #[derive(Clone, Default)]
-struct OutgoingQueue {
+pub(crate) struct OutgoingQueue {
     inner: Arc<Mutex<VecDeque<NodeClientMessage>>>,
     notify: Arc<Notify>,
 }
@@ -330,7 +330,7 @@ impl OutgoingQueue {
         }
     }
 
-    fn push(&self, msg: NodeClientMessage) {
+    pub(crate) fn push(&self, msg: NodeClientMessage) {
         if let Ok(mut guard) = self.inner.lock() {
             Self::evict_one_when_full(&mut guard);
             guard.push_back(msg);
@@ -346,7 +346,7 @@ impl OutgoingQueue {
         self.notify.notify_one();
     }
 
-    fn pop_front(&self) -> Option<NodeClientMessage> {
+    pub(crate) fn pop_front(&self) -> Option<NodeClientMessage> {
         self.inner.lock().ok().and_then(|mut g| g.pop_front())
     }
 }
@@ -703,9 +703,18 @@ pub struct WorkerRuntime {
     pub config: WorkerConfig,
     pub workspace_root: PathBuf,
     active_leases: Arc<Mutex<HashMap<(String, u64), RunningLeaseHandle>>>,
+    shells: crate::shell::ShellManager,
     outgoing: OutgoingQueue,
     heartbeat_wake: Arc<Notify>,
     preempted: Arc<AtomicBool>,
+}
+
+struct ShellCloseOnDrop<'a>(&'a crate::shell::ShellManager);
+
+impl Drop for ShellCloseOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.close_all();
+    }
 }
 
 impl WorkerRuntime {
@@ -730,6 +739,7 @@ impl WorkerRuntime {
             config,
             workspace_root,
             active_leases: Arc::new(Mutex::new(HashMap::new())),
+            shells: crate::shell::ShellManager::default(),
             outgoing: OutgoingQueue::default(),
             heartbeat_wake: Arc::new(Notify::new()),
             preempted: Arc::new(AtomicBool::new(false)),
@@ -911,6 +921,7 @@ impl WorkerRuntime {
         }
 
         // 4. Steady-state bidirectional loop.
+        let _shell_guard = ShellCloseOnDrop(&self.shells);
         let mut hb_tick = tokio::time::interval(self.config.heartbeat_interval);
         hb_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut politeness_tick = tokio::time::interval(self.config.politeness_poll_interval);
@@ -1058,6 +1069,7 @@ impl WorkerRuntime {
             is_within_quiet_hours(&snap.quiet_hours, chrono::Local::now().hour() as u8);
         caps.in_quiet_hours = in_quiet_hours;
         caps.wol_mac_address = snap.wol_mac_address.clone();
+        caps.allow_shell = snap.ceiling.allow_shell;
 
         let mut budget = clamp_budget_to_host(&snap.active_budget, &caps);
         if should_preempt || in_quiet_hours {
@@ -1175,6 +1187,34 @@ impl WorkerRuntime {
                         }
                     }
                 }
+            }
+            NodeServerMessage::ShellOpen {
+                session_id,
+                requester_device_id,
+                client_ephemeral_x25519_pub_b64,
+                image,
+            } => {
+                let snap = self.policy.snapshot().await;
+                self.shells
+                    .open_session(
+                        &snap,
+                        self.outgoing.clone(),
+                        session_id,
+                        requester_device_id,
+                        client_ephemeral_x25519_pub_b64,
+                        image,
+                    )
+                    .await;
+            }
+            NodeServerMessage::ShellInput {
+                session_id,
+                seq,
+                ciphertext_b64,
+            } => {
+                self.shells.handle_input(&session_id, seq, ciphertext_b64);
+            }
+            NodeServerMessage::ShellClose { session_id } => {
+                self.shells.close_session(&session_id);
             }
             NodeServerMessage::Control { action } => match action {
                 NodeControlAction::Pause => {

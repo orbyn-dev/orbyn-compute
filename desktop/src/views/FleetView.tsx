@@ -1,5 +1,6 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../components/Icon";
+import { TerminalDrawer } from "../components/TerminalDrawer";
 import { bridge, type ComputeBridge } from "../lib/bridge";
 import {
   formatBytes,
@@ -34,6 +35,7 @@ export function FleetView({
   const [actionBusyId, setActionBusyId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [budgetDraft, setBudgetDraft] = useState<NodeBudget | null>(null);
+  const [shellNode, setShellNode] = useState<RegisteredNode | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const requestSeqRef = useRef(0);
   const inFlightCountRef = useRef(0);
@@ -279,7 +281,7 @@ export function FleetView({
                     <col />
                     <col />
                     <col />
-                    <col style={{ width: "248px" }} />
+                    <col style={{ width: "304px" }} />
                   </colgroup>
                   <thead>
                     <tr>
@@ -426,6 +428,18 @@ export function FleetView({
                                         >
                                           Drain
                                         </button>
+                                        {node.capabilities.allow_shell && (
+                                          <button
+                                            type="button"
+                                            className="btn"
+                                            disabled={busy}
+                                            aria-label={`Shell ${displayName}`}
+                                            onClick={() => setShellNode(node)}
+                                          >
+                                            <Icon name="term" small />
+                                            Shell
+                                          </button>
+                                        )}
                                       </>
                                     ) : node.status === "offline" &&
                                       node.capabilities.wol_mac_address ? (
@@ -603,6 +617,13 @@ export function FleetView({
             </div>
           )}
         </div>
+      )}
+      {shellNode && (
+        <TerminalDrawer
+          node={shellNode}
+          bridgeApi={bridgeApi}
+          onClose={() => setShellNode(null)}
+        />
       )}
     </>
   );

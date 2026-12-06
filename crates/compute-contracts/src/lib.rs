@@ -614,4 +614,56 @@ mod tests {
             wake_msg
         );
     }
+
+    #[test]
+    fn unit11_shell_contracts_serde_compat() {
+        let ceiling: NodeCeiling = serde_json::from_str("{}").expect("default ceiling");
+        assert!(!ceiling.allow_shell);
+        let caps: NodeCapabilities = serde_json::from_str("{}").expect("default caps");
+        assert!(!caps.allow_shell);
+
+        let client_open = ClientShellMessage::Open {
+            client_ephemeral_x25519_pub_b64: "pub".into(),
+            image: Some("alpine:3.20".into()),
+        };
+        let open_json = serde_json::to_string(&client_open).expect("ser client open");
+        assert_eq!(
+            serde_json::from_str::<ClientShellMessage>(&open_json).expect("de client open"),
+            client_open
+        );
+
+        let hub_ready = HubShellMessage::Ready {
+            session_id: "sh-1".into(),
+            node_ephemeral_x25519_pub_b64: "npub".into(),
+            sandbox: SandboxKind::Container,
+        };
+        let ready_json = serde_json::to_string(&hub_ready).expect("ser hub ready");
+        assert_eq!(
+            serde_json::from_str::<HubShellMessage>(&ready_json).expect("de hub ready"),
+            hub_ready
+        );
+
+        let node_open = NodeServerMessage::ShellOpen {
+            session_id: "sh-1".into(),
+            requester_device_id: "dev-1".into(),
+            client_ephemeral_x25519_pub_b64: "cpub".into(),
+            image: None,
+        };
+        let node_open_json = serde_json::to_string(&node_open).expect("ser node open");
+        assert_eq!(
+            serde_json::from_str::<NodeServerMessage>(&node_open_json).expect("de node open"),
+            node_open
+        );
+
+        let node_closed = NodeClientMessage::ShellClosed {
+            session_id: "sh-1".into(),
+            exit_code: Some(0),
+            reason: None,
+        };
+        let node_closed_json = serde_json::to_string(&node_closed).expect("ser node closed");
+        assert_eq!(
+            serde_json::from_str::<NodeClientMessage>(&node_closed_json).expect("de node closed"),
+            node_closed
+        );
+    }
 }

@@ -7,8 +7,8 @@ use ts_rs::TS;
 
 use crate::{
     ApiError, CasDigest, DeviceRole, FailurePolicy, JobKind, JobPriority, JobSpec, JobState,
-    LeaseGrant, NodeBudget, NodeCapabilities, NodeStatus, RegisteredNode, RetryPolicy, ShardSpec,
-    ShardState,
+    LeaseGrant, NodeBudget, NodeCapabilities, NodeStatus, RegisteredNode, RetryPolicy, SandboxKind,
+    ShardSpec, ShardState,
 };
 
 /// Per-recipient wrapped symmetric job key sent on submission and forwarded to the assigned node.
@@ -208,6 +208,26 @@ pub enum NodeClientMessage {
         #[ts(optional)]
         message: Option<String>,
     },
+    ShellReady {
+        session_id: String,
+        node_ephemeral_x25519_pub_b64: String,
+        sandbox: SandboxKind,
+    },
+    ShellOutput {
+        session_id: String,
+        #[ts(type = "number")]
+        seq: u64,
+        ciphertext_b64: String,
+    },
+    ShellClosed {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        exit_code: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        reason: Option<String>,
+    },
     Pong {
         #[ts(type = "number")]
         ts_unix_ms: u64,
@@ -285,6 +305,23 @@ pub enum NodeServerMessage {
     WakeLanPeer {
         target_device_id: String,
         mac_address: String,
+    },
+    ShellOpen {
+        session_id: String,
+        requester_device_id: String,
+        client_ephemeral_x25519_pub_b64: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        image: Option<String>,
+    },
+    ShellInput {
+        session_id: String,
+        #[ts(type = "number")]
+        seq: u64,
+        ciphertext_b64: String,
+    },
+    ShellClose {
+        session_id: String,
     },
     Ping {
         #[ts(type = "number")]
@@ -572,4 +609,53 @@ pub struct WakeNodeResponse {
     pub target_device_id: String,
     pub mac_address: String,
     pub relayed_via_nodes: u32,
+}
+
+/// Client-to-Hub WebSocket messages on `GET /v1/nodes/{device_id}/shell`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[ts(export)]
+pub enum ClientShellMessage {
+    Open {
+        client_ephemeral_x25519_pub_b64: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        image: Option<String>,
+    },
+    Input {
+        #[ts(type = "number")]
+        seq: u64,
+        ciphertext_b64: String,
+    },
+    Close,
+}
+
+/// Hub-to-Client WebSocket messages on `GET /v1/nodes/{device_id}/shell`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[ts(export)]
+pub enum HubShellMessage {
+    Ready {
+        session_id: String,
+        node_ephemeral_x25519_pub_b64: String,
+        sandbox: SandboxKind,
+    },
+    Output {
+        session_id: String,
+        #[ts(type = "number")]
+        seq: u64,
+        ciphertext_b64: String,
+    },
+    Closed {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        exit_code: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        reason: Option<String>,
+    },
+    Error {
+        error: ApiError,
+    },
 }

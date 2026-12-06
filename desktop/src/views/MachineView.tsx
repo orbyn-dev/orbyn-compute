@@ -761,7 +761,8 @@ export function MachineView({
             <div className="ctrl mono t2">
               {ceiling.max_cpu_cores} {ceiling.max_cpu_cores === 1 ? "core" : "cores"} (
               {ceiling.max_cpu_percent}%) · {formatBytes(ceiling.max_memory_bytes)} RAM ·{" "}
-              {sandboxLabel(ceiling.max_sandbox)} max
+              {sandboxLabel(ceiling.max_sandbox)} max ·{" "}
+              {ceiling.allow_shell ? "Shell allowed" : "Shell disabled"}
             </div>
           </div>
         </div>

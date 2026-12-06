@@ -21,12 +21,17 @@ import type {
   RegisteredNode,
   RunJobRequest,
   ServiceStatusView,
+  ShellClosedEvent,
+  ShellOutputEvent,
+  ShellSessionInfo,
   SignInAccountRequest,
   TelemetrySample,
   WakeNodeResponse,
 } from "./types";
 
 export const POLICY_UPDATED_EVENT = "orbyn://policy-updated";
+export const SHELL_OUTPUT_EVENT = "orbyn://shell-output";
+export const SHELL_CLOSED_EVENT = "orbyn://shell-closed";
 
 export interface ComputeBridge {
   showWindow: (background?: string) => Promise<void>;
@@ -64,6 +69,11 @@ export interface ComputeBridge {
   listMcpClients: () => Promise<McpClientStatus[]>;
   configureMcpClient: (clientId: string) => Promise<McpClientStatus>;
   removeMcpClient: (clientId: string) => Promise<McpClientStatus>;
+  openShellSession: (deviceId: string, image?: string) => Promise<ShellSessionInfo>;
+  sendShellInput: (sessionId: string, data: string) => Promise<void>;
+  closeShellSession: (sessionId: string) => Promise<void>;
+  onShellOutput: (cb: (payload: ShellOutputEvent) => void) => Promise<() => void>;
+  onShellClosed: (cb: (payload: ShellClosedEvent) => void) => Promise<() => void>;
   onPolicyUpdated: (cb: (policy: NodePolicyFile) => void) => Promise<() => void>;
 }
 
@@ -118,6 +128,7 @@ function buildDemoDaemonStatus(): DaemonStatusView {
       allow_bridge_network: false,
       max_job_timeout_secs: 1800,
       max_concurrent_leases: 4,
+      allow_shell: true,
     },
     active_budget: {
       sharing_enabled: true,
@@ -156,6 +167,7 @@ function buildDemoDaemonStatus(): DaemonStatusView {
       gpu_usage_percent: 14,
       active_lease_count: 1,
       in_quiet_hours: false,
+      allow_shell: true,
     },
     cache: {
       data_dir: "~/.local/share/orbyn-compute",
@@ -218,6 +230,7 @@ function buildDemoFleetNodes(local: DaemonStatusView): RegisteredNode[] {
         vram_used_bytes: 10 * PREVIEW_GIB,
         active_lease_count: 0,
         in_quiet_hours: true,
+        allow_shell: false,
       },
       budget: {
         sharing_enabled: false,
@@ -260,6 +273,7 @@ function buildDemoFleetNodes(local: DaemonStatusView): RegisteredNode[] {
         active_lease_count: 0,
         in_quiet_hours: false,
         wol_mac_address: "AA:BB:CC:DD:EE:11",
+        allow_shell: false,
       },
       budget: {
         sharing_enabled: false,
@@ -291,6 +305,10 @@ export function previewBridge(): ComputeBridge {
   let serviceInstalled = false;
   let demoMcpClients: McpClientStatus[] = defaultMcpClients(true);
   let demoJobSeq = 4;
+  let demoShellSeq = 0;
+  const demoShellSessions = new Map<string, { deviceId: string }>();
+  const demoShellOutputListeners = new Set<(ev: ShellOutputEvent) => void>();
+  const demoShellClosedListeners = new Set<(ev: ShellClosedEvent) => void>();
   const demoArtifactsByJob: Record<string, JobArtifactEntry[]> = {
     job_demo_00: [
       {
@@ -770,6 +788,78 @@ export function previewBridge(): ComputeBridge {
       }
       return structuredClone(updated);
     },
+    openShellSession: async (deviceId) => {
+      const target = nodes.find((n) => n.device_id === deviceId);
+      if (!target || target.status !== "ready" || !target.capabilities.allow_shell) {
+        throw new Error("Remote shell is disabled on this node.");
+      }
+      const sessionId = `sh_demo_${++demoShellSeq}`;
+      demoShellSessions.set(sessionId, { deviceId });
+      const info: ShellSessionInfo = {
+        session_id: sessionId,
+        device_id: deviceId,
+        sandbox: target.budget.sandbox,
+      };
+      setTimeout(() => {
+        if (!demoShellSessions.has(sessionId)) return;
+        const banner = `orbyn-compute E2E shell (${target.name}, ${target.budget.sandbox} sandbox)\nType 'help', 'uname -a', 'whoami', 'ls', or 'exit'.\n`;
+        for (const cb of demoShellOutputListeners) {
+          cb({ session_id: sessionId, data: banner });
+        }
+      }, 25);
+      return info;
+    },
+    sendShellInput: async (sessionId, data) => {
+      const entry = demoShellSessions.get(sessionId);
+      if (!entry) {
+        throw new Error("Shell session is closed.");
+      }
+      const target = nodes.find((n) => n.device_id === entry.deviceId);
+      const cmd = data.trim();
+      if (cmd === "exit") {
+        demoShellSessions.delete(sessionId);
+        for (const cb of demoShellClosedListeners) {
+          cb({ session_id: sessionId, exit_code: 0, reason: "Exited cleanly" });
+        }
+        return;
+      }
+      let reply = "";
+      if (cmd === "help") {
+        reply = "Demo commands: help, uname -a, whoami, pwd, ls, echo <text>, exit\n";
+      } else if (cmd === "uname -a") {
+        reply = `Darwin ${target?.name ?? "mac-local"} 25.0.0 Darwin Kernel Version 25.0.0 arm64\n`;
+      } else if (cmd === "whoami") {
+        reply = "orbyn-worker\n";
+      } else if (cmd === "pwd") {
+        reply = "/workspace\n";
+      } else if (cmd === "ls") {
+        reply = "Cargo.toml  Cargo.lock  crates/  desktop/  docs/  migrations/\n";
+      } else if (cmd.startsWith("echo ")) {
+        reply = `${cmd.slice(5)}\n`;
+      } else if (cmd) {
+        reply = `${cmd}: command executed in demo sandbox\n`;
+      }
+      if (reply) {
+        for (const cb of demoShellOutputListeners) {
+          cb({ session_id: sessionId, data: reply });
+        }
+      }
+    },
+    closeShellSession: async (sessionId) => {
+      demoShellSessions.delete(sessionId);
+    },
+    onShellOutput: async (cb) => {
+      demoShellOutputListeners.add(cb);
+      return () => {
+        demoShellOutputListeners.delete(cb);
+      };
+    },
+    onShellClosed: async (cb) => {
+      demoShellClosedListeners.add(cb);
+      return () => {
+        demoShellClosedListeners.delete(cb);
+      };
+    },
     onPolicyUpdated: async () => () => undefined,
   };
 }
@@ -847,6 +937,7 @@ export function previewDaemonStatus(): DaemonStatusView {
       allow_bridge_network: false,
       max_job_timeout_secs: 1800,
       max_concurrent_leases: 2,
+      allow_shell: false,
     },
     active_budget: {
       sharing_enabled: false,
@@ -885,6 +976,7 @@ export function previewDaemonStatus(): DaemonStatusView {
       gpu_usage_percent: 12,
       active_lease_count: 0,
       in_quiet_hours: false,
+      allow_shell: false,
     },
     cache: {
       data_dir: "~/.local/share/orbyn-compute",
@@ -1115,6 +1207,55 @@ export const bridge: ComputeBridge = {
       throw new Error("Launch the desktop app to modify local agent MCP files.");
     }
     return invoke<McpClientStatus>("remove_mcp_client", { clientId });
+  },
+  openShellSession: async (deviceId, image) => {
+    if (isDemoPreview()) {
+      return demoBridge().openShellSession(deviceId, image);
+    }
+    if (!isTauriRuntime()) {
+      throw new Error("Launch the desktop app to open an E2E-encrypted remote shell.");
+    }
+    return invoke<ShellSessionInfo>("open_shell_session", { deviceId, image });
+  },
+  sendShellInput: async (sessionId, data) => {
+    if (isDemoPreview()) {
+      return demoBridge().sendShellInput(sessionId, data);
+    }
+    if (!isTauriRuntime()) {
+      throw new Error("Launch the desktop app to send shell input.");
+    }
+    return invoke<void>("send_shell_input", { sessionId, data });
+  },
+  closeShellSession: async (sessionId) => {
+    if (isDemoPreview()) {
+      return demoBridge().closeShellSession(sessionId);
+    }
+    if (!isTauriRuntime()) {
+      return;
+    }
+    return invoke<void>("close_shell_session", { sessionId });
+  },
+  onShellOutput: async (cb) => {
+    if (isDemoPreview()) {
+      return demoBridge().onShellOutput(cb);
+    }
+    if (!isTauriRuntime()) {
+      return () => undefined;
+    }
+    return listen<ShellOutputEvent>(SHELL_OUTPUT_EVENT, (event) => {
+      cb(event.payload);
+    });
+  },
+  onShellClosed: async (cb) => {
+    if (isDemoPreview()) {
+      return demoBridge().onShellClosed(cb);
+    }
+    if (!isTauriRuntime()) {
+      return () => undefined;
+    }
+    return listen<ShellClosedEvent>(SHELL_CLOSED_EVENT, (event) => {
+      cb(event.payload);
+    });
   },
   onPolicyUpdated: async (cb) => {
     if (!isTauriRuntime()) {

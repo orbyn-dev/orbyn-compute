@@ -121,7 +121,7 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     const cols = Array.from(table.querySelectorAll("colgroup col")).map((col) =>
       (col as HTMLElement).style.width || "auto",
     );
-    expect(cols).toEqual(["auto", "96px", "auto", "auto", "auto", "248px"]);
+    expect(cols).toEqual(["auto", "96px", "auto", "auto", "auto", "304px"]);
     const headers = within(table)
       .getAllByRole("columnheader")
       .map((th) => th.textContent);
@@ -1743,5 +1743,101 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("gates Shell button on Ready + allow_shell, displays Local Hard Ceiling shell status, and drives TerminalDrawer", async () => {
+    const allowedDaemon = makeDaemonStatus({
+      ceiling: {
+        ...makeDaemonStatus().ceiling,
+        allow_shell: true,
+      },
+      capabilities: {
+        ...makeDaemonStatus().capabilities,
+        allow_shell: true,
+      },
+    });
+    const mvBridge = makeMockBridge(allowedDaemon);
+    const { unmount: unmountMachine } = render(
+      <MachineView daemon={allowedDaemon} onDaemonChange={vi.fn()} bridgeApi={mvBridge} />,
+    );
+    expect(screen.getByText(/Shell allowed/i)).toBeInTheDocument();
+    unmountMachine();
+
+    const fleetBridge = makeMockBridge(allowedDaemon);
+    let emitOut: ((ev: { session_id: string; data: string }) => void) | null = null;
+    vi.mocked(fleetBridge.onShellOutput).mockImplementation(async (cb) => {
+      emitOut = cb;
+      return () => {
+        emitOut = null;
+      };
+    });
+    vi.mocked(fleetBridge.openShellSession).mockResolvedValue({
+      session_id: "sh_ui_1",
+      device_id: "node_shell_ok",
+      sandbox: "container",
+    });
+    vi.mocked(fleetBridge.sendShellInput).mockImplementation(async (sid, data) => {
+      emitOut?.({ session_id: sid, data: `out:${data}` });
+    });
+    vi.mocked(fleetBridge.listFleetNodes).mockResolvedValue({
+      nodes: [
+        {
+          device_id: "node_shell_ok",
+          name: "opt-in-box",
+          role: "node",
+          status: "ready",
+          capabilities: { ...allowedDaemon.capabilities, allow_shell: true },
+          budget: allowedDaemon.active_budget,
+        },
+        {
+          device_id: "node_shell_off",
+          name: "locked-box",
+          role: "node",
+          status: "ready",
+          capabilities: { ...allowedDaemon.capabilities, allow_shell: false },
+          budget: allowedDaemon.active_budget,
+        },
+        {
+          device_id: "node_shell_paused",
+          name: "paused-box",
+          role: "node",
+          status: "paused",
+          capabilities: { ...allowedDaemon.capabilities, allow_shell: true },
+          budget: allowedDaemon.active_budget,
+        },
+      ],
+    });
+
+    render(<FleetView daemon={allowedDaemon} bridgeApi={fleetBridge} />);
+    const shellBtn = await screen.findByRole("button", { name: "Shell opt-in-box" });
+    expect(shellBtn).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Shell locked-box" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Shell paused-box" })).not.toBeInTheDocument();
+
+    await userEvent.click(shellBtn);
+    const dialog = await screen.findByRole("dialog", { name: /Remote shell — opt-in-box/i });
+    expect(within(dialog).getByText("X25519 + XChaCha20")).toBeInTheDocument();
+    expect(within(dialog).getByText("Container")).toBeInTheDocument();
+    expect(fleetBridge.openShellSession).toHaveBeenCalledWith("node_shell_ok");
+
+    const cmdInput = within(dialog).getByLabelText("Shell command");
+    await userEvent.type(cmdInput, "uname -a{Enter}");
+    expect(fleetBridge.sendShellInput).toHaveBeenCalledWith("sh_ui_1", "uname -a\n");
+    const outputEl = within(dialog).getByLabelText("Terminal output");
+    expect(outputEl).toHaveTextContent("$ uname -a");
+    expect(outputEl).toHaveTextContent("out:uname -a");
+
+    // ArrowUp recalls previous command; Clear clears transcript; Disconnect closes session.
+    fireEvent.keyDown(cmdInput, { key: "ArrowUp" });
+    expect(cmdInput).toHaveValue("uname -a");
+    fireEvent.keyDown(cmdInput, { key: "ArrowDown" });
+    expect(cmdInput).toHaveValue("");
+
+    await userEvent.click(within(dialog).getByRole("button", { name: "Clear" }));
+    expect(outputEl).not.toHaveTextContent("out:uname -a");
+
+    await userEvent.click(within(dialog).getByRole("button", { name: "Disconnect" }));
+    expect(fleetBridge.closeShellSession).toHaveBeenCalledWith("sh_ui_1");
+    expect(screen.queryByRole("dialog", { name: /Remote shell/i })).not.toBeInTheDocument();
   });
 });

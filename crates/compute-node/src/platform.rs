@@ -14,9 +14,11 @@ use sysinfo::{Disks, System};
 use crate::error::NodeError;
 
 const SUBPROCESS_TIMEOUT: Duration = Duration::from_millis(1500);
+const TELEMETRY_CACHE_TTL: Duration = Duration::from_millis(900);
+const MAX_SUBPROCESS_STDOUT_BYTES: usize = 512 * 1024;
 const MIB: u64 = 1024 * 1024;
 
-static SYSTEM_PROBE: OnceLock<Mutex<System>> = OnceLock::new();
+static SYSTEM_PROBE: OnceLock<Mutex<CachedTelemetryProbe>> = OnceLock::new();
 
 #[cfg(target_os = "macos")]
 static MACOS_GPU_CACHE: OnceLock<Vec<String>> = OnceLock::new();
@@ -24,21 +26,38 @@ static MACOS_GPU_CACHE: OnceLock<Vec<String>> = OnceLock::new();
 #[cfg(not(target_os = "macos"))]
 static NVIDIA_SMI_MISSING: AtomicBool = AtomicBool::new(false);
 
-fn cached_system() -> &'static Mutex<System> {
-    SYSTEM_PROBE.get_or_init(|| {
-        let mut sys = System::new();
-        sys.refresh_cpu_usage();
-        sys.refresh_memory();
-        Mutex::new(sys)
-    })
-}
-
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct GpuTelemetry {
     pub gpu_devices: Vec<String>,
     pub total_vram_bytes: u64,
     pub gpu_usage_percent: Option<u8>,
     pub vram_used_bytes: Option<u64>,
+}
+
+#[derive(Clone)]
+struct OsTelemetrySnapshot {
+    cpu_cores: u32,
+    total_memory_bytes: u64,
+    memory_used_bytes: Option<u64>,
+    cpu_usage_percent: Option<u8>,
+    gpu: GpuTelemetry,
+}
+
+struct CachedTelemetryProbe {
+    sys: System,
+    last_sampled: Option<(Instant, OsTelemetrySnapshot)>,
+}
+
+fn cached_system() -> &'static Mutex<CachedTelemetryProbe> {
+    SYSTEM_PROBE.get_or_init(|| {
+        let mut sys = System::new();
+        sys.refresh_cpu_usage();
+        sys.refresh_memory();
+        Mutex::new(CachedTelemetryProbe {
+            sys,
+            last_sampled: None,
+        })
+    })
 }
 
 fn run_bounded_command(
@@ -54,33 +73,50 @@ fn run_bounded_command(
         .spawn()
         .map_err(|e| e.kind())?;
 
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return Ok(None);
+    // Drain stdout concurrently so outputs larger than OS pipe buffers cannot deadlock wait.
+    let stdout_handle = child.stdout.take().map(|mut stdout| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                match stdout.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if buf.len() < MAX_SUBPROCESS_STDOUT_BYTES {
+                            let take = n.min(MAX_SUBPROCESS_STDOUT_BYTES - buf.len());
+                            buf.extend_from_slice(&chunk[..take]);
+                        }
+                    }
                 }
-                let mut out = String::new();
-                if let Some(mut stdout) = child.stdout.take() {
-                    let _ = stdout.read_to_string(&mut out);
-                }
-                return Ok(Some(out));
             }
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
+
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
             Ok(None) => {
                 if start.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Ok(None);
+                    break None;
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Ok(None);
+                break None;
             }
         }
+    };
+
+    let output = stdout_handle.and_then(|h| h.join().ok());
+    match status {
+        Some(s) if s.success() => Ok(output),
+        _ => Ok(None),
     }
 }
 
@@ -298,24 +334,37 @@ pub fn probe_capabilities(
     warm_cas_digests: Vec<String>,
     disk_pressure: bool,
 ) -> NodeCapabilities {
-    let (cpu_cores, total_memory_bytes, memory_used_bytes, cpu_usage_percent) = {
-        let mut sys = cached_system().lock().unwrap_or_else(|e| e.into_inner());
-        sys.refresh_cpu_usage();
-        sys.refresh_memory();
-
-        let cores = u32::try_from(sys.cpus().len().max(1)).unwrap_or(u32::MAX);
-        let total_mem = sys.total_memory();
-        let used_mem = Some(sys.used_memory());
-        let cpu_raw = sys.global_cpu_usage();
-        let cpu_pct = if cpu_raw.is_finite() {
-            Some(cpu_raw.round().clamp(0.0, 100.0) as u8)
+    let snapshot = {
+        let mut probe = cached_system().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((sampled_at, cached)) = probe.last_sampled.as_ref()
+            && sampled_at.elapsed() < TELEMETRY_CACHE_TTL
+        {
+            cached.clone()
         } else {
-            None
-        };
-        (cores, total_mem, used_mem, cpu_pct)
-    };
+            probe.sys.refresh_cpu_usage();
+            probe.sys.refresh_memory();
 
-    let gpu = probe_gpu_telemetry();
+            let cpu_cores = u32::try_from(probe.sys.cpus().len().max(1)).unwrap_or(u32::MAX);
+            let total_memory_bytes = probe.sys.total_memory();
+            let memory_used_bytes = Some(probe.sys.used_memory());
+            let cpu_raw = probe.sys.global_cpu_usage();
+            let cpu_usage_percent = if cpu_raw.is_finite() {
+                Some(cpu_raw.round().clamp(0.0, 100.0) as u8)
+            } else {
+                None
+            };
+            let gpu = probe_gpu_telemetry();
+            let fresh = OsTelemetrySnapshot {
+                cpu_cores,
+                total_memory_bytes,
+                memory_used_bytes,
+                cpu_usage_percent,
+                gpu,
+            };
+            probe.last_sampled = Some((Instant::now(), fresh.clone()));
+            fresh
+        }
+    };
 
     let mut runtimes = Vec::new();
     if docker_available {
@@ -327,20 +376,20 @@ pub fn probe_capabilities(
         os: current_os().to_string(),
         arch: current_arch().to_string(),
         runtimes,
-        cpu_cores,
-        total_memory_bytes,
-        gpu_devices: gpu.gpu_devices,
-        total_vram_bytes: gpu.total_vram_bytes,
+        cpu_cores: snapshot.cpu_cores,
+        total_memory_bytes: snapshot.total_memory_bytes,
+        gpu_devices: snapshot.gpu.gpu_devices,
+        total_vram_bytes: snapshot.gpu.total_vram_bytes,
         on_battery: false,
         user_idle: false,
         disk_pressure,
         has_container_runtime: docker_available,
         warm_cas_digests,
         lan_endpoint: None,
-        cpu_usage_percent,
-        memory_used_bytes,
-        gpu_usage_percent: gpu.gpu_usage_percent,
-        vram_used_bytes: gpu.vram_used_bytes,
+        cpu_usage_percent: snapshot.cpu_usage_percent,
+        memory_used_bytes: snapshot.memory_used_bytes,
+        gpu_usage_percent: snapshot.gpu.gpu_usage_percent,
+        vram_used_bytes: snapshot.gpu.vram_used_bytes,
         active_lease_count: None,
     }
 }
@@ -414,5 +463,21 @@ mod tests {
             "Graphics/Displays:\n  Apple M4 Pro:\n    Chipset Model: Apple M4 Pro\n    Type: GPU\n",
         );
         assert_eq!(displays, vec!["Apple M4 Pro"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_bounded_command_drains_large_stdout_without_pipe_deadlock() {
+        let out = run_bounded_command(
+            "sh",
+            &[
+                "-c",
+                "dd if=/dev/zero bs=1024 count=96 2>/dev/null | tr '\\0' 'a'",
+            ],
+            Duration::from_secs(2),
+        )
+        .expect("spawn ok")
+        .expect("output present");
+        assert_eq!(out.len(), 96 * 1024);
     }
 }

@@ -91,6 +91,15 @@ pub fn load_policy(path: &Path) -> Result<NodePolicyFile, NodeError> {
     let clamped = clamp_budget(policy.role, &policy.ceiling, &requested)?;
     policy.sharing_enabled = clamped.sharing_enabled;
     policy.active_budget = clamped;
+    if let Some(raw_name) = policy.node_name.take() {
+        match validate_node_name(&raw_name) {
+            Ok(valid) => policy.node_name = Some(valid),
+            Err(err) => {
+                tracing::warn!(error = %err, "ignoring invalid node_name in node-policy.toml");
+                policy.node_name = None;
+            }
+        }
+    }
     Ok(policy)
 }
 
@@ -291,6 +300,16 @@ mod tests {
         assert!(mgr.set_node_name("bad\x00name").await.is_err());
         assert!(mgr.set_node_name(&"a".repeat(65)).await.is_err());
         assert!(validate_node_name(&"a".repeat(64)).is_ok());
+
+        // Invalid hand-edited node_name on disk is ignored on load so unrelated saves succeed.
+        let raw_toml = std::fs::read_to_string(&path).expect("read toml");
+        let corrupted_toml = raw_toml.replace("studio-m4", "bad\\nname");
+        std::fs::write(&path, corrupted_toml).expect("write corrupted toml");
+        let loaded_sanitized = load_policy(&path).expect("load_policy tolerates invalid node_name");
+        assert_eq!(loaded_sanitized.node_name, None);
+        let mgr_reloaded =
+            PolicyManager::load_or_init(path.clone(), "/tmp/orbyn-data").expect("reload mgr");
+        assert!(mgr_reloaded.set_sharing(false).await.is_ok());
 
         assert_eq!(
             effective_node_name(Some("custom-node"), Some("id-name")),

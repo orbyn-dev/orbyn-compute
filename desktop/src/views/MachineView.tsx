@@ -82,6 +82,9 @@ function clampDraftToCeiling(budget: NodeBudget, daemon: DaemonStatusView): Node
   };
 }
 
+const clampPercent = (val: number | undefined): number | undefined =>
+  val === undefined || !Number.isFinite(val) ? undefined : Math.min(100, Math.max(0, Math.round(val)));
+
 export function MachineView({
   daemon,
   onDaemonChange,
@@ -251,15 +254,15 @@ export function MachineView({
 
   const tone = nodeStatusTone(daemon.status);
   const processAllowed = ceiling.max_sandbox === "process";
-  const cpuPct = daemon.capabilities.cpu_usage_percent;
+  const cpuPct = clampPercent(daemon.capabilities.cpu_usage_percent);
   const memUsed = daemon.capabilities.memory_used_bytes;
   const memTotal = daemon.capabilities.total_memory_bytes;
   const memPct =
     memUsed !== undefined && memTotal > 0
-      ? Math.min(100, Math.round((memUsed / memTotal) * 100))
+      ? Math.min(100, Math.max(0, Math.round((memUsed / memTotal) * 100)))
       : undefined;
   const gpuDevices = daemon.capabilities.gpu_devices;
-  const gpuPct = daemon.capabilities.gpu_usage_percent;
+  const gpuPct = clampPercent(daemon.capabilities.gpu_usage_percent);
   const vramUsed = daemon.capabilities.vram_used_bytes;
   const vramTotal = daemon.capabilities.total_vram_bytes;
   const leaseCount = daemon.capabilities.active_lease_count ?? daemon.active_leases.length;

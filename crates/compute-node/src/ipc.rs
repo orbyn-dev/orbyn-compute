@@ -47,11 +47,21 @@ pub async fn handle_ipc_request(req: LocalIpcRequest, state: &DaemonState) -> Lo
                     };
                 }
             };
-            let mut caps = probe_capabilities(
-                state.docker_available,
-                state.cache.warm_digests(),
-                cache.disk_pressure,
-            );
+            let docker_available = state.docker_available;
+            let warm_digests = state.cache.warm_digests();
+            let disk_pressure = cache.disk_pressure;
+            let mut caps = match tokio::task::spawn_blocking(move || {
+                probe_capabilities(docker_available, warm_digests, disk_pressure)
+            })
+            .await
+            {
+                Ok(caps) => caps,
+                Err(e) => {
+                    return LocalIpcResponse::Error {
+                        error: ApiError::new("probe_error", e.to_string()),
+                    };
+                }
+            };
             let active_budget = clamp_budget_to_host(&policy.active_budget, &caps);
             let auth = load_auth_view(state.keystore.as_ref());
             let status = *state.node_status.read().await;

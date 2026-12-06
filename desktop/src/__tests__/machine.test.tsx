@@ -322,4 +322,36 @@ describe("MachineView role guards, ceiling clamping, and local IPC", () => {
     expect(onDaemonChange).toHaveBeenCalledWith(expect.objectContaining({ node_name: "studio-main" }));
     expect(screen.getByRole("status")).toHaveTextContent('Node renamed to "studio-main".');
   });
+
+  it("preserves unsaved inline node name input across live telemetry refreshes", async () => {
+    const initial = makeDaemonStatus({
+      node_name: "studio-m4",
+      capabilities: {
+        ...makeDaemonStatus().capabilities,
+        cpu_usage_percent: 20,
+      },
+    });
+    const bridgeApi = makeMockBridge(initial);
+    const { rerender } = render(
+      <MachineView daemon={initial} onDaemonChange={vi.fn()} bridgeApi={bridgeApi} />,
+    );
+
+    const nameInput = screen.getByLabelText("Node name");
+    await userEvent.clear(nameInput);
+    await userEvent.type(nameInput, "unsaved-draft");
+    expect(nameInput).toHaveValue("unsaved-draft");
+
+    // Simulate a 2s telemetry refresh arriving while the user is still typing.
+    const refreshed = makeDaemonStatus({
+      node_name: "studio-m4",
+      capabilities: {
+        ...makeDaemonStatus().capabilities,
+        cpu_usage_percent: 58,
+      },
+    });
+    rerender(<MachineView daemon={refreshed} onDaemonChange={vi.fn()} bridgeApi={bridgeApi} />);
+
+    expect(screen.getByLabelText("Node name")).toHaveValue("unsaved-draft");
+    expect(within(screen.getByLabelText("Live telemetry")).getByText("58%")).toBeInTheDocument();
+  });
 });

@@ -701,35 +701,6 @@ input[type="range"].range {
   flex-direction: column;
 }
 
-.tr {
-  display: grid;
-  align-items: center;
-  gap: var(--sp-12);
-  min-height: var(--sp-44);
-  border-top: var(--bw) solid var(--line);
-  padding: var(--sp-8) var(--sp-4);
-}
-
-.tr.h {
-  color: var(--t3);
-  font-size: var(--fs-11-5);
-  border-top: 0;
-  min-height: var(--sp-26);
-  padding: 0 var(--sp-4);
-}
-
-.tr:last-child {
-  border-bottom: var(--bw) solid var(--line);
-}
-
-.tr-fleet {
-  grid-template-columns: minmax(150px, 1.4fr) 110px 96px minmax(110px, 1fr) minmax(110px, 1fr) auto;
-}
-
-.tr-shards {
-  grid-template-columns: minmax(110px, 1fr) 110px minmax(100px, 1fr) 72px 72px;
-}
-
 .srow {
   display: flex;
   align-items: center;
@@ -955,6 +926,14 @@ input[type="range"].range {
   table-layout: fixed;
 }
 
+.fleet-table {
+  min-width: 820px;
+}
+
+.shards-table {
+  min-width: 500px;
+}
+
 .data-table th,
 .data-table td {
   text-align: left;
@@ -1007,7 +986,7 @@ input[type="range"].range {
   align-items: center;
   justify-content: flex-end;
   gap: var(--sp-6);
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
 }
 
 .truncate {
@@ -1083,10 +1062,6 @@ input[type="range"].range {
 
   .grid2 {
     grid-template-columns: minmax(0, 1fr);
-  }
-
-  .tr-fleet {
-    grid-template-columns: minmax(120px, 1fr) auto;
   }
 }
 

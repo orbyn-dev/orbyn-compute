@@ -21,6 +21,9 @@ import type {
 
 const GIB = 1024 ** 3;
 
+const clampPercent = (val: number | undefined): number | undefined =>
+  val === undefined || !Number.isFinite(val) ? undefined : Math.min(100, Math.max(0, Math.round(val)));
+
 export function FleetView({
   daemon,
   bridgeApi = bridge,
@@ -35,31 +38,40 @@ export function FleetView({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [budgetDraft, setBudgetDraft] = useState<NodeBudget | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const refreshInFlightRef = useRef(false);
+  const requestSeqRef = useRef(0);
+  const inFlightCountRef = useRef(0);
 
   const loggedIn = Boolean(daemon?.auth.logged_in);
 
   const refresh = useCallback(
     async (silent = false) => {
       if (!loggedIn) {
+        requestSeqRef.current += 1;
         setNodes([]);
         setError(null);
+        setLoading(false);
         return;
       }
-      if (refreshInFlightRef.current) return;
-      refreshInFlightRef.current = true;
+      if (silent && inFlightCountRef.current > 0) {
+        return;
+      }
+      const seq = ++requestSeqRef.current;
+      inFlightCountRef.current += 1;
       if (!silent) {
         setLoading(true);
+        setError(null);
       }
-      setError(null);
       try {
         const resp = await bridgeApi.listFleetNodes();
+        if (seq !== requestSeqRef.current) return;
         setNodes(resp.nodes);
+        setError(null);
       } catch (err) {
+        if (seq !== requestSeqRef.current) return;
         setError(err instanceof Error ? err.message : String(err));
       } finally {
-        refreshInFlightRef.current = false;
-        if (!silent) {
+        inFlightCountRef.current = Math.max(0, inFlightCountRef.current - 1);
+        if (!silent && seq === requestSeqRef.current) {
           setLoading(false);
         }
       }
@@ -240,12 +252,12 @@ export function FleetView({
                 <table className="data-table fleet-table">
                   <colgroup>
                     <col />
-                    <col style={{ width: "68px" }} />
-                    <col style={{ width: "90px" }} />
+                    <col style={{ width: "72px" }} />
+                    <col style={{ width: "96px" }} />
                     <col />
                     <col />
                     <col />
-                    <col style={{ width: "188px" }} />
+                    <col style={{ width: "244px" }} />
                   </colgroup>
                   <thead>
                     <tr>
@@ -267,15 +279,15 @@ export function FleetView({
                       const displayName = node.name.trim()
                         ? node.name
                         : shortId(node.device_id, 14);
-                      const cpuPct = node.capabilities.cpu_usage_percent;
+                      const cpuPct = clampPercent(node.capabilities.cpu_usage_percent);
                       const memUsed = node.capabilities.memory_used_bytes;
                       const memTotal = node.capabilities.total_memory_bytes;
                       const memPct =
                         memUsed !== undefined && memTotal > 0
-                          ? Math.min(100, Math.round((memUsed / memTotal) * 100))
+                          ? Math.min(100, Math.max(0, Math.round((memUsed / memTotal) * 100)))
                           : undefined;
                       const gpus = node.capabilities.gpu_devices;
-                      const gpuPct = node.capabilities.gpu_usage_percent;
+                      const gpuPct = clampPercent(node.capabilities.gpu_usage_percent);
                       const vramUsed = node.capabilities.vram_used_bytes;
                       const vramTotal = node.capabilities.total_vram_bytes;
                       const leaseCount = node.capabilities.active_lease_count ?? 0;

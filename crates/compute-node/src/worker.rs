@@ -1022,11 +1022,13 @@ impl WorkerRuntime {
         self.preempted.store(should_preempt, Ordering::SeqCst);
 
         let disk_pressure = self.cache.disk_pressure(snap.ceiling.min_free_disk_bytes);
-        let mut caps = probe_capabilities(
-            self.config.docker_available,
-            self.cache.warm_digests(),
-            disk_pressure,
-        );
+        let docker_available = self.config.docker_available;
+        let warm_digests = self.cache.warm_digests();
+        let mut caps = tokio::task::spawn_blocking(move || {
+            probe_capabilities(docker_available, warm_digests, disk_pressure)
+        })
+        .await
+        .map_err(|e| NodeError::Ipc(format!("capability probe task failed: {e}")))?;
         caps.user_idle = user_idle;
         caps.on_battery = on_battery;
         caps.lan_endpoint = self.config.lan_endpoint.clone();

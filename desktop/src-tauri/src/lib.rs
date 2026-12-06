@@ -267,7 +267,13 @@ pub async fn fetch_daemon_status(
 ) -> DaemonStatusView {
     match send_ipc_request(endpoint, &LocalIpcRequest::GetDaemonStatus).await {
         Ok(LocalIpcResponse::DaemonStatus { status }) => *status,
-        _ => build_offline_status(config_dir, fallback_data_dir),
+        _ => {
+            let cfg = config_dir.to_path_buf();
+            let data = fallback_data_dir.to_path_buf();
+            tokio::task::spawn_blocking(move || build_offline_status(&cfg, &data))
+                .await
+                .unwrap_or_default()
+        }
     }
 }
 

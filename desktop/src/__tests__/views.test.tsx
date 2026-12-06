@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { App } from "../App";
@@ -523,6 +523,110 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
           configurable: true,
           value: originalTauri,
         });
+      }
+    }
+  });
+
+  it("pauses polling when hidden, cleans up timers on unmount, and prevents stale poll races", async () => {
+    vi.useFakeTimers();
+    const originalTauri = (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+    const originalVisibility = Object.getOwnPropertyDescriptor(document, "visibilityState");
+    let visibility: DocumentVisibilityState = "visible";
+
+    Object.defineProperty(window, "__TAURI_INTERNALS__", {
+      configurable: true,
+      value: {},
+    });
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => visibility,
+    });
+
+    try {
+      const online = makeDaemonStatus({ node_name: "initial-node" });
+      const bridgeApi = makeMockBridge(online);
+      const { unmount } = render(<App bridgeApi={bridgeApi} />);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(bridgeApi.getDaemonStatus).toHaveBeenCalledTimes(1);
+
+      // Hidden tab pauses 2s polling.
+      visibility = "hidden";
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(bridgeApi.getDaemonStatus).toHaveBeenCalledTimes(1);
+
+      // Returning to visible triggers immediate refresh and resumes polling.
+      visibility = "visible";
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.advanceTimersByTimeAsync(1);
+      expect(bridgeApi.getDaemonStatus).toHaveBeenCalledTimes(2);
+
+      // Unmount stops all timers cleanly.
+      unmount();
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(bridgeApi.getDaemonStatus).toHaveBeenCalledTimes(2);
+
+      // FleetView: silent 3s poll does not clear existing Hub unreachable banner before resolving,
+      // and stale in-flight silent poll cannot overwrite a newer explicit refresh.
+      let resolveStaleSilent!: (val: { nodes: [] }) => void;
+      vi.mocked(bridgeApi.listFleetNodes)
+        .mockRejectedValueOnce(new Error("hub down"))
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveStaleSilent = resolve;
+            }),
+        )
+        .mockResolvedValueOnce({
+          nodes: [
+            {
+              device_id: "dev_fresh_01",
+              name: "fresh-node",
+              role: "node",
+              status: "ready",
+              capabilities: online.capabilities,
+              budget: online.active_budget,
+            },
+          ],
+        });
+
+      const fleet = render(<FleetView daemon={online} bridgeApi={bridgeApi} />);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20);
+      });
+      expect(fleet.getByRole("alert")).toHaveTextContent("hub down");
+
+      // Advance 3s to fire silent poll (stays pending); alert must NOT flicker away while pending.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3000);
+      });
+      expect(fleet.getByRole("alert")).toHaveTextContent("hub down");
+
+      // Trigger manual Refresh (non-silent) while silent poll is still pending.
+      await act(async () => {
+        fireEvent.click(fleet.getByRole("button", { name: "Refresh" }));
+        await vi.advanceTimersByTimeAsync(20);
+      });
+      expect(fleet.getByText("fresh-node")).toBeInTheDocument();
+
+      // Now resolve the older silent poll with empty nodes; it must be discarded.
+      await act(async () => {
+        resolveStaleSilent({ nodes: [] });
+        await vi.advanceTimersByTimeAsync(20);
+      });
+      expect(fleet.getByText("fresh-node")).toBeInTheDocument();
+      fleet.unmount();
+    } finally {
+      vi.useRealTimers();
+      if (originalTauri === undefined) {
+        delete (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+      } else {
+        Object.defineProperty(window, "__TAURI_INTERNALS__", {
+          configurable: true,
+          value: originalTauri,
+        });
+      }
+      if (originalVisibility) {
+        Object.defineProperty(document, "visibilityState", originalVisibility);
       }
     }
   });

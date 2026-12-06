@@ -37,6 +37,10 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
+    /// Create a new Orbyn account via OPAQUE and register this compute device.
+    Signup(SignupArgs),
+    /// Verify your pending account email code (or resend a fresh code).
+    VerifyEmail(VerifyEmailArgs),
     /// Sign in to Orbyn Engine via OPAQUE and register this compute device.
     Login(LoginArgs),
     /// Pair this machine using a 60-second single-use pairing code from another signed-in device.
@@ -149,6 +153,34 @@ pub enum HubSubcommand {
     Migrate,
     /// Start the Compute Hub HTTP/WebSocket coordinator and scheduler.
     Serve,
+}
+
+#[derive(Args, Debug)]
+pub struct SignupArgs {
+    #[arg(long, default_value = "https://api.orbyn.dev")]
+    pub engine: String,
+    #[arg(long, default_value = "https://compute.orbyn.dev")]
+    pub hub: String,
+    #[arg(long)]
+    pub email: String,
+    #[arg(long)]
+    pub password: Option<String>,
+    #[arg(long, default_value = "ORBYN_PASSWORD")]
+    pub password_env: String,
+    #[arg(long)]
+    pub invite: Option<String>,
+    #[arg(long)]
+    pub device_name: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct VerifyEmailArgs {
+    /// 8-character email verification code (`XXXX-XXXX`).
+    #[arg(long, required_unless_present = "resend", conflicts_with = "resend")]
+    pub code: Option<String>,
+    /// Resend a fresh verification code for the pending sign-up.
+    #[arg(long, conflicts_with = "code")]
+    pub resend: bool,
 }
 
 #[derive(Args, Debug)]

@@ -692,6 +692,7 @@ button.search kbd {
 }
 
 .segx button[aria-pressed="true"],
+.segx button[aria-selected="true"],
 .segx button.on {
   background: var(--main);
   color: var(--t1);

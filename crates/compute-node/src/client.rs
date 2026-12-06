@@ -1,7 +1,9 @@
 //! Engine authentication (`opaque-ke` 4.0 + `orbyn/device-login/v2`), Hub HTTP client, and local KeyStore.
 
 use std::fmt;
+use std::fs::{File, OpenOptions};
 use std::future::Future;
+use std::io::Write as _;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -22,8 +24,9 @@ use compute_crypto::{DeviceKeys, JobKey, sign_scoped_http_auth};
 use opaque_argon2::{Algorithm, Argon2, Params, Version};
 use opaque_ke::ciphersuite::CipherSuite;
 use opaque_ke::{
-    ClientLogin, ClientLoginFinishParameters, CredentialResponse, Identifiers, Ristretto255,
-    TripleDh,
+    ClientLogin, ClientLoginFinishParameters, ClientRegistration,
+    ClientRegistrationFinishParameters, CredentialResponse, Identifiers, RegistrationResponse,
+    Ristretto255, TripleDh,
 };
 use opaque_rand_core::OsRng;
 use reqwest::Url;
@@ -39,6 +42,7 @@ const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_JSON_BODY: u64 = 16 * 1024 * 1024;
 const OPAQUE_LOGIN_CONTEXT: &[u8] = b"orbyn/opaque-login/v1";
 const DEVICE_LOGIN_V2_CONTEXT: &str = "orbyn/device-login/v2";
+pub const DEVICE_REGISTER_V2_CONTEXT: &str = "orbyn/device-register/v2";
 
 /// Matching `orbyn-engine`'s OPAQUE 4.0 ciphersuite (`Ristretto255` + `TripleDh/Sha512` + `Argon2id`).
 pub struct OrbynOpaqueSuite;
@@ -176,6 +180,11 @@ pub trait KeyStore: Send + Sync {
     fn load(&self) -> Result<Option<StoredDeviceIdentity>, NodeError>;
     fn save(&self, identity: &StoredDeviceIdentity) -> Result<(), NodeError>;
     fn clear(&self) -> Result<(), NodeError>;
+
+    /// Returns the sibling `pending-signup.json` path for file-backed stores.
+    fn pending_signup_path(&self) -> Option<PathBuf> {
+        None
+    }
 }
 
 /// File-backed [`KeyStore`] writing `identity.json` with `0600` permissions on Unix.
@@ -194,50 +203,219 @@ impl FileKeyStore {
     }
 }
 
+fn ensure_safe_secret_parent(parent: &Path) -> Result<(), NodeError> {
+    if parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+    match std::fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(NodeError::InvalidInput(format!(
+                    "refusing to use symlink or non-directory keystore path `{}`",
+                    parent.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir_all(parent)
+            .map_err(|source| NodeError::Io {
+                context: "create keystore directory",
+                source,
+            }),
+        Err(source) => Err(NodeError::Io {
+            context: "stat keystore directory",
+            source,
+        }),
+    }
+}
+
+fn write_restricted_json_file(
+    path: &Path,
+    bytes: &[u8],
+    context: &'static str,
+) -> Result<(), NodeError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    ensure_safe_secret_parent(parent)?;
+
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(NodeError::InvalidInput(format!(
+                    "refusing to overwrite symlink or non-regular file `{}`",
+                    path.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => return Err(NodeError::Io { context, source }),
+    }
+
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("secret.json");
+    let tmp = parent.join(format!(".{name}.{}.tmp", Uuid::new_v4()));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file: File = opts
+        .open(&tmp)
+        .map_err(|source| NodeError::Io { context, source })?;
+
+    let write_res = (|| -> Result<(), NodeError> {
+        file.write_all(bytes)
+            .map_err(|source| NodeError::Io { context, source })?;
+        file.sync_all()
+            .map_err(|source| NodeError::Io { context, source })?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+
+    if let Err(err) = set_restrictive_file_permissions(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(source) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(NodeError::Io { context, source });
+    }
+    Ok(())
+}
+
+fn read_restricted_json_file(
+    path: &Path,
+    context: &'static str,
+) -> Result<Option<Zeroizing<String>>, NodeError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        match std::fs::symlink_metadata(parent) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(NodeError::InvalidInput(format!(
+                        "refusing to read inside symlink or non-directory `{}`",
+                        parent.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => return Err(NodeError::Io { context, source }),
+        }
+    }
+
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(NodeError::InvalidInput(format!(
+                    "refusing to read symlink or non-regular file `{}`",
+                    path.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(NodeError::Io { context, source }),
+    }
+
+    let raw = Zeroizing::new(
+        std::fs::read_to_string(path).map_err(|source| NodeError::Io { context, source })?,
+    );
+    Ok(Some(raw))
+}
+
+fn remove_restricted_json_file(path: &Path, context: &'static str) -> Result<(), NodeError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => std::fs::remove_file(path).map_err(|source| NodeError::Io { context, source }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(NodeError::Io { context, source }),
+    }
+}
+
 impl KeyStore for FileKeyStore {
     fn load(&self) -> Result<Option<StoredDeviceIdentity>, NodeError> {
-        if !self.path.exists() {
+        let Some(raw) = read_restricted_json_file(&self.path, "read identity.json")? else {
             return Ok(None);
-        }
-        let raw = Zeroizing::new(std::fs::read_to_string(&self.path).map_err(|source| {
-            NodeError::Io {
-                context: "read identity.json",
-                source,
-            }
-        })?);
+        };
         let parsed: StoredDeviceIdentity = serde_json::from_str(&raw)?;
         Ok(Some(parsed))
     }
 
     fn save(&self, identity: &StoredDeviceIdentity) -> Result<(), NodeError> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent).map_err(|source| NodeError::Io {
-                context: "create keystore directory",
-                source,
-            })?;
-        }
         let json = Zeroizing::new(serde_json::to_vec_pretty(identity)?);
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, json.as_slice()).map_err(|source| NodeError::Io {
-            context: "write temporary identity.json",
-            source,
-        })?;
-        set_restrictive_file_permissions(&tmp)?;
-        std::fs::rename(&tmp, &self.path).map_err(|source| NodeError::Io {
-            context: "commit identity.json",
-            source,
-        })?;
-        Ok(())
+        write_restricted_json_file(&self.path, json.as_slice(), "write identity.json")
     }
 
     fn clear(&self) -> Result<(), NodeError> {
-        if self.path.exists() {
-            std::fs::remove_file(&self.path).map_err(|source| NodeError::Io {
-                context: "remove identity.json",
-                source,
-            })?;
-        }
-        Ok(())
+        remove_restricted_json_file(&self.path, "remove identity.json")
+    }
+
+    fn pending_signup_path(&self) -> Option<PathBuf> {
+        self.path
+            .parent()
+            .map(|dir| dir.join("pending-signup.json"))
+    }
+}
+
+/// Pending email verification sign-up snapshot persisted in Rust (`0600` on Unix) until
+/// `/v1/accounts/email/verify` exchanges `signup_id` + code for a trusted device session.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct PendingSignupIdentity {
+    pub signup_id: String,
+    pub email: String,
+    pub device_name: String,
+    pub engine_url: String,
+    pub hub_url: String,
+    /// Base64url-encoded 64-byte `DeviceKeys` (`signing || agreement`) that signed `register/finish`.
+    pub device_keys_b64: String,
+}
+
+impl fmt::Debug for PendingSignupIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingSignupIdentity")
+            .field("signup_id", &"[REDACTED]")
+            .field("email", &self.email)
+            .field("device_name", &self.device_name)
+            .field("engine_url", &self.engine_url)
+            .field("hub_url", &self.hub_url)
+            .field("device_keys_b64", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// File-backed store for [`PendingSignupIdentity`] (`pending-signup.json`, `0600` on Unix).
+#[derive(Clone, Debug)]
+pub struct FilePendingSignupStore {
+    path: PathBuf,
+}
+
+impl FilePendingSignupStore {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    pub fn load(&self) -> Result<Option<PendingSignupIdentity>, NodeError> {
+        let Some(raw) = read_restricted_json_file(&self.path, "read pending-signup.json")? else {
+            return Ok(None);
+        };
+        let parsed: PendingSignupIdentity = serde_json::from_str(&raw)?;
+        Ok(Some(parsed))
+    }
+
+    pub fn save(&self, pending: &PendingSignupIdentity) -> Result<(), NodeError> {
+        let json = Zeroizing::new(serde_json::to_vec_pretty(pending)?);
+        write_restricted_json_file(&self.path, json.as_slice(), "write pending-signup.json")
+    }
+
+    pub fn clear(&self) -> Result<(), NodeError> {
+        remove_restricted_json_file(&self.path, "remove pending-signup.json")
     }
 }
 
@@ -499,10 +677,85 @@ pub trait EngineAuthClient: Send + Sync {
         hub_url: &'a str,
     ) -> BoxFuture<'a, Result<StoredDeviceIdentity, NodeError>>;
 
+    fn signup<'a>(
+        &'a self,
+        _email: &'a str,
+        _password: &'a str,
+        _device_name: &'a str,
+        _hub_url: &'a str,
+        _invite_code: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<PendingSignupIdentity, NodeError>> {
+        Box::pin(async {
+            Err(NodeError::Auth(
+                "account signup not implemented for this engine client".into(),
+            ))
+        })
+    }
+
+    fn verify_email<'a>(
+        &'a self,
+        _pending: &'a PendingSignupIdentity,
+        _code: &'a str,
+    ) -> BoxFuture<'a, Result<StoredDeviceIdentity, NodeError>> {
+        Box::pin(async {
+            Err(NodeError::Auth(
+                "email verification not implemented for this engine client".into(),
+            ))
+        })
+    }
+
+    fn resend_verification_code<'a>(
+        &'a self,
+        _signup_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), NodeError>> {
+        Box::pin(async {
+            Err(NodeError::Auth(
+                "resend verification code not implemented for this engine client".into(),
+            ))
+        })
+    }
+
     fn list_devices<'a>(
         &'a self,
         bearer_token: &'a str,
     ) -> BoxFuture<'a, Result<Vec<EngineDeviceRecord>, NodeError>>;
+}
+
+#[derive(Serialize)]
+struct RegisterStartBody<'a> {
+    email: &'a str,
+    registration_request: &'a str,
+}
+
+#[derive(Deserialize)]
+struct RegisterStartedBody {
+    registration_response: String,
+}
+
+#[derive(Serialize)]
+struct RegisterFinishBody<'a> {
+    email: &'a str,
+    registration_upload: &'a str,
+    device: NewDeviceBody<'a>,
+    device_signature: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    invite: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+struct SignUpPendingBody {
+    signup_id: String,
+}
+
+#[derive(Serialize)]
+struct EmailVerifyBody<'a> {
+    signup_id: &'a str,
+    code: &'a str,
+}
+
+#[derive(Serialize)]
+struct EmailResendBody<'a> {
+    signup_id: &'a str,
 }
 
 #[derive(Serialize)]
@@ -551,6 +804,29 @@ fn push_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
+/// Builds the exact `orbyn/device-register/v2` payload signed by `DeviceKeys` for `app = "compute"`.
+pub fn build_device_register_v2_message(
+    email: &str,
+    upload: &[u8],
+    keys: &DeviceKeys,
+    device_name: &str,
+    platform: &str,
+) -> Vec<u8> {
+    let pub_key = keys.public();
+    let trimmed = device_name.trim();
+    let mut out = Vec::with_capacity(
+        16 + email.len() + upload.len() + 64 + 24 + trimmed.len() + platform.len() + 7,
+    );
+    push_len_prefixed(&mut out, email.as_bytes());
+    push_len_prefixed(&mut out, upload);
+    out.extend_from_slice(&pub_key.signing);
+    out.extend_from_slice(&pub_key.agreement);
+    push_len_prefixed(&mut out, trimmed.as_bytes());
+    push_len_prefixed(&mut out, platform.as_bytes());
+    push_len_prefixed(&mut out, b"compute");
+    out
+}
+
 /// Builds the exact `orbyn/device-login/v2` payload signed by `DeviceKeys` for `app = "compute"`.
 pub fn build_device_login_v2_message(
     login_id: &str,
@@ -572,6 +848,23 @@ pub fn build_device_login_v2_message(
     Ok(out)
 }
 
+/// Normalizes and validates an email address matching `orbyn-auth-client::normalize_email`.
+pub fn normalize_email(email: &str) -> Option<String> {
+    let email = email.trim().to_lowercase();
+    if email.is_empty() || email.len() > 254 {
+        return None;
+    }
+    let (local, domain) = email.split_once('@')?;
+    let valid = !local.is_empty()
+        && local.len() <= 64
+        && !domain.is_empty()
+        && !domain.contains('@')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && email.chars().all(|c| !c.is_whitespace() && !c.is_control());
+    valid.then_some(email)
+}
+
 /// Real `reqwest` (rustls-only, no redirects, no proxy) client for `orbyn-engine`.
 #[derive(Clone)]
 pub struct HttpEngineClient {
@@ -587,6 +880,156 @@ impl HttpEngineClient {
 
     pub fn base_url(&self) -> &str {
         &self.base
+    }
+
+    /// Calls `POST /v1/accounts/register/start` and returns raw OPAQUE `registration_response` bytes.
+    pub async fn signup_start(
+        &self,
+        email: &str,
+        registration_request: &[u8],
+    ) -> Result<Vec<u8>, NodeError> {
+        let normalized_email = normalize_email(email).ok_or_else(|| {
+            NodeError::InvalidInput("account email must be a valid email address".into())
+        })?;
+        let req_b64 = B64.encode(registration_request);
+        let body_bytes = Zeroizing::new(serde_json::to_vec(&RegisterStartBody {
+            email: &normalized_email,
+            registration_request: &req_b64,
+        })?);
+        let resp = self
+            .client
+            .post(format!("{}/v1/accounts/register/start", self.base))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body_bytes.as_slice().to_vec())
+            .send()
+            .await
+            .map_err(|e| NodeError::Transport(e.to_string()))?;
+        let (status, resp_body) = read_bounded_response(resp).await?;
+        let resp_body = Zeroizing::new(resp_body);
+        if !(200..300).contains(&status) {
+            return Err(map_server_error(status, &resp_body));
+        }
+        let started: RegisterStartedBody = serde_json::from_slice(&resp_body)?;
+        B64.decode(&started.registration_response)
+            .map_err(|_| NodeError::Auth("invalid registration_response base64".into()))
+    }
+
+    /// Calls `POST /v1/accounts/register/finish` using `orbyn/device-register/v2` (`app = "compute"`)
+    /// and returns the pending `signup_id`.
+    pub async fn signup_finish(
+        &self,
+        email: &str,
+        registration_upload: &[u8],
+        keys: &DeviceKeys,
+        device_name: &str,
+        invite_code: Option<&str>,
+    ) -> Result<String, NodeError> {
+        let normalized_email = normalize_email(email).ok_or_else(|| {
+            NodeError::InvalidInput("account email must be a valid email address".into())
+        })?;
+        let platform = current_os();
+        let msg = Zeroizing::new(build_device_register_v2_message(
+            &normalized_email,
+            registration_upload,
+            keys,
+            device_name,
+            platform,
+        ));
+        let sig = keys.sign(DEVICE_REGISTER_V2_CONTEXT, &msg);
+        let pub_key = keys.public();
+
+        let upload_b64 = B64.encode(registration_upload);
+        let signing_b64 = B64.encode(pub_key.signing);
+        let agreement_b64 = B64.encode(pub_key.agreement);
+        let sig_b64 = B64.encode(sig);
+        let invite = invite_code.map(str::trim).filter(|s| !s.is_empty());
+
+        let finish_body = Zeroizing::new(serde_json::to_vec(&RegisterFinishBody {
+            email: &normalized_email,
+            registration_upload: &upload_b64,
+            device: NewDeviceBody {
+                name: device_name.trim(),
+                platform,
+                signing_key: &signing_b64,
+                agreement_key: &agreement_b64,
+                app: "compute",
+            },
+            device_signature: &sig_b64,
+            invite,
+        })?);
+        let resp = self
+            .client
+            .post(format!("{}/v1/accounts/register/finish", self.base))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(finish_body.as_slice().to_vec())
+            .send()
+            .await
+            .map_err(|e| NodeError::Transport(e.to_string()))?;
+        let (status, resp_body) = read_bounded_response(resp).await?;
+        let resp_body = Zeroizing::new(resp_body);
+        if !(200..300).contains(&status) {
+            return Err(map_server_error(status, &resp_body));
+        }
+        let pending: SignUpPendingBody = serde_json::from_slice(&resp_body)?;
+        Ok(pending.signup_id)
+    }
+
+    /// Calls `POST /v1/accounts/email/verify` and upgrades [`PendingSignupIdentity`] into a
+    /// trusted [`StoredDeviceIdentity`].
+    pub async fn verify_email(
+        &self,
+        pending: &PendingSignupIdentity,
+        code: &str,
+    ) -> Result<StoredDeviceIdentity, NodeError> {
+        let req_body = Zeroizing::new(serde_json::to_vec(&EmailVerifyBody {
+            signup_id: pending.signup_id.trim(),
+            code: code.trim(),
+        })?);
+        let resp = self
+            .client
+            .post(format!("{}/v1/accounts/email/verify", self.base))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(req_body.as_slice().to_vec())
+            .send()
+            .await
+            .map_err(|e| NodeError::Transport(e.to_string()))?;
+        let (status, resp_body) = read_bounded_response(resp).await?;
+        let resp_body = Zeroizing::new(resp_body);
+        if !(200..300).contains(&status) {
+            return Err(map_server_error(status, &resp_body));
+        }
+        let session: SessionCreatedBody = serde_json::from_slice(&resp_body)?;
+        Ok(StoredDeviceIdentity {
+            account_id: session.account_id,
+            device_id: session.device_id,
+            device_name: pending.device_name.clone(),
+            email: pending.email.clone(),
+            engine_url: pending.engine_url.clone(),
+            hub_url: pending.hub_url.clone(),
+            session_token: session.token,
+            device_keys_b64: pending.device_keys_b64.clone(),
+        })
+    }
+
+    /// Calls `POST /v1/accounts/email/resend` for a pending sign-up (`204 No Content`).
+    pub async fn resend_verification_code(&self, signup_id: &str) -> Result<(), NodeError> {
+        let req_body = Zeroizing::new(serde_json::to_vec(&EmailResendBody {
+            signup_id: signup_id.trim(),
+        })?);
+        let resp = self
+            .client
+            .post(format!("{}/v1/accounts/email/resend", self.base))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(req_body.as_slice().to_vec())
+            .send()
+            .await
+            .map_err(|e| NodeError::Transport(e.to_string()))?;
+        let (status, resp_body) = read_bounded_response(resp).await?;
+        let resp_body = Zeroizing::new(resp_body);
+        if !(200..300).contains(&status) {
+            return Err(map_server_error(status, &resp_body));
+        }
+        Ok(())
     }
 }
 
@@ -607,16 +1050,25 @@ async fn read_bounded_response(resp: reqwest::Response) -> Result<(u16, Vec<u8>)
 
 fn map_server_error(status: u16, body: &[u8]) -> NodeError {
     if let Ok(err) = serde_json::from_slice::<ApiError>(body) {
+        let message = if status == 428 || err.code == "proof_required" {
+            "Signup rate-limit proof required by server; wait a moment and retry".to_owned()
+        } else {
+            err.message
+        };
         return NodeError::Server {
             status,
             code: err.code,
-            message: err.message,
+            message,
         };
     }
     NodeError::Server {
         status,
         code: "server_error".into(),
-        message: String::from_utf8_lossy(body).into_owned(),
+        message: if status == 428 {
+            "Signup rate-limit proof required by server; wait a moment and retry".to_owned()
+        } else {
+            String::from_utf8_lossy(body).into_owned()
+        },
     }
 }
 
@@ -630,24 +1082,27 @@ impl EngineAuthClient for HttpEngineClient {
     ) -> BoxFuture<'a, Result<StoredDeviceIdentity, NodeError>> {
         Box::pin(async move {
             let _ = validate_base_url(hub_url)?;
-            let normalized_email = email.trim().to_ascii_lowercase();
+            let normalized_email = normalize_email(email).ok_or_else(|| {
+                NodeError::InvalidInput("account email must be a valid email address".into())
+            })?;
             let start = ClientLogin::<OrbynOpaqueSuite>::start(&mut OsRng, password.as_bytes())
                 .map_err(|_| NodeError::Auth("OPAQUE login start failed".into()))?;
             let cred_req_b64 = B64.encode(start.message.serialize());
 
-            let start_body = serde_json::to_vec(&LoginStartBody {
+            let start_body = Zeroizing::new(serde_json::to_vec(&LoginStartBody {
                 email: &normalized_email,
                 credential_request: &cred_req_b64,
-            })?;
+            })?);
             let start_resp = self
                 .client
                 .post(format!("{}/v1/sessions/login/start", self.base))
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(start_body)
+                .body(start_body.as_slice().to_vec())
                 .send()
                 .await
                 .map_err(|e| NodeError::Transport(e.to_string()))?;
             let (status, body) = read_bounded_response(start_resp).await?;
+            let body = Zeroizing::new(body);
             if !(200..300).contains(&status) {
                 return Err(map_server_error(status, &body));
             }
@@ -686,7 +1141,7 @@ impl EngineAuthClient for HttpEngineClient {
             let agreement_b64 = B64.encode(pub_key.agreement);
             let sig_b64 = B64.encode(sig);
 
-            let finish_body = serde_json::to_vec(&LoginFinishBody {
+            let finish_body = Zeroizing::new(serde_json::to_vec(&LoginFinishBody {
                 login_id: &started.login_id,
                 credential_finalization: &finalization_b64,
                 device: NewDeviceBody {
@@ -697,16 +1152,17 @@ impl EngineAuthClient for HttpEngineClient {
                     app: "compute",
                 },
                 device_signature: &sig_b64,
-            })?;
+            })?);
             let finish_resp = self
                 .client
                 .post(format!("{}/v1/sessions/login/finish", self.base))
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(finish_body)
+                .body(finish_body.as_slice().to_vec())
                 .send()
                 .await
                 .map_err(|e| NodeError::Transport(e.to_string()))?;
             let (status, body) = read_bounded_response(finish_resp).await?;
+            let body = Zeroizing::new(body);
             if !(200..300).contains(&status) {
                 return Err(map_server_error(status, &body));
             }
@@ -724,6 +1180,76 @@ impl EngineAuthClient for HttpEngineClient {
                 device_keys_b64: B64.encode(keys_bytes.as_slice()),
             })
         })
+    }
+
+    fn signup<'a>(
+        &'a self,
+        email: &'a str,
+        password: &'a str,
+        device_name: &'a str,
+        hub_url: &'a str,
+        invite_code: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<PendingSignupIdentity, NodeError>> {
+        Box::pin(async move {
+            let _ = validate_base_url(hub_url)?;
+            let normalized_email = normalize_email(email).ok_or_else(|| {
+                NodeError::InvalidInput("account email must be a valid email address".into())
+            })?;
+            let start =
+                ClientRegistration::<OrbynOpaqueSuite>::start(&mut OsRng, password.as_bytes())
+                    .map_err(|_| NodeError::Auth("OPAQUE signup start failed".into()))?;
+            let reg_resp_bytes = self
+                .signup_start(&normalized_email, &start.message.serialize())
+                .await?;
+            let reg_resp =
+                RegistrationResponse::<OrbynOpaqueSuite>::deserialize(&reg_resp_bytes)
+                    .map_err(|_| NodeError::Auth("invalid OPAQUE registration_response".into()))?;
+            let ksf = opaque_ksf();
+            let finish = start
+                .state
+                .finish(
+                    &mut OsRng,
+                    password.as_bytes(),
+                    reg_resp,
+                    ClientRegistrationFinishParameters::new(Identifiers::default(), Some(&ksf)),
+                )
+                .map_err(|_| NodeError::Auth("OPAQUE signup finish failed".into()))?;
+            let keys = DeviceKeys::generate()?;
+            let upload_bytes = finish.message.serialize();
+            let signup_id = self
+                .signup_finish(
+                    &normalized_email,
+                    &upload_bytes,
+                    &keys,
+                    device_name,
+                    invite_code,
+                )
+                .await?;
+            let keys_bytes = keys.to_bytes();
+            Ok(PendingSignupIdentity {
+                signup_id,
+                email: normalized_email,
+                device_name: device_name.trim().to_string(),
+                engine_url: self.base.clone(),
+                hub_url: hub_url.trim_end_matches('/').to_string(),
+                device_keys_b64: B64.encode(keys_bytes.as_slice()),
+            })
+        })
+    }
+
+    fn verify_email<'a>(
+        &'a self,
+        pending: &'a PendingSignupIdentity,
+        code: &'a str,
+    ) -> BoxFuture<'a, Result<StoredDeviceIdentity, NodeError>> {
+        Box::pin(async move { HttpEngineClient::verify_email(self, pending, code).await })
+    }
+
+    fn resend_verification_code<'a>(
+        &'a self,
+        signup_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), NodeError>> {
+        Box::pin(async move { HttpEngineClient::resend_verification_code(self, signup_id).await })
     }
 
     fn list_devices<'a>(
@@ -1525,5 +2051,278 @@ mod tests {
         let paths = server.await.expect("server");
         assert!(paths[0].starts_with("GET /v1/jobs/job-1/logs?limit=1 "));
         assert!(paths[1].starts_with("GET /v1/jobs/job-1/logs?after=1&limit=1 "));
+    }
+
+    #[tokio::test]
+    async fn unit14_http_engine_signup_verify_and_resend_round_trip() {
+        use compute_crypto::DevicePublic;
+        use opaque_ke::{RegistrationRequest, ServerRegistration, ServerSetup};
+
+        async fn read_http_req(sock: &mut tokio::net::TcpStream) -> (String, serde_json::Value) {
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 2048];
+            let header_end;
+            loop {
+                let n = sock.read(&mut buf).await.expect("read");
+                assert!(n > 0, "unexpected EOF before headers");
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = pos + 4;
+                    break;
+                }
+            }
+            let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+            let req_line = head.lines().next().unwrap_or("").to_string();
+            let content_len: usize = head
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    if k.eq_ignore_ascii_case("content-length") {
+                        v.trim().parse().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            while raw.len() < header_end + content_len {
+                let n = sock.read(&mut buf).await.expect("read body");
+                assert!(n > 0, "unexpected EOF in body");
+                raw.extend_from_slice(&buf[..n]);
+            }
+            let json = serde_json::from_slice(&raw[header_end..header_end + content_len])
+                .expect("json request body");
+            (req_line, json)
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let server = tokio::spawn(async move {
+            let server_setup = ServerSetup::<OrbynOpaqueSuite>::new(&mut OsRng);
+            let signup_id = Uuid::new_v4().to_string();
+
+            // 1. POST /v1/accounts/register/start
+            let (mut sock, _) = listener.accept().await.expect("accept start");
+            let (line, body) = read_http_req(&mut sock).await;
+            assert!(line.starts_with("POST /v1/accounts/register/start "));
+            assert_eq!(body["email"], "alice@orbyn.dev");
+            let req_bytes = B64
+                .decode(body["registration_request"].as_str().expect("reg_req"))
+                .expect("b64");
+            let reg_req = RegistrationRequest::<OrbynOpaqueSuite>::deserialize(&req_bytes)
+                .expect("deserialize reg_req");
+            let started = ServerRegistration::<OrbynOpaqueSuite>::start(
+                &server_setup,
+                reg_req,
+                b"alice@orbyn.dev",
+            )
+            .expect("server start");
+            let resp_json = serde_json::json!({
+                "registration_response": B64.encode(started.message.serialize()),
+            })
+            .to_string();
+            sock.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                    resp_json.len(),
+                    resp_json
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("write start");
+
+            // 2. POST /v1/accounts/register/finish
+            let (mut sock, _) = listener.accept().await.expect("accept finish");
+            let (line, body) = read_http_req(&mut sock).await;
+            assert!(line.starts_with("POST /v1/accounts/register/finish "));
+            assert_eq!(body["email"], "alice@orbyn.dev");
+            assert_eq!(body["invite"], "INVITE-2026");
+            assert_eq!(body["device"]["app"], "compute");
+            assert_eq!(body["device"]["name"], "workstation");
+            let upload_bytes = B64
+                .decode(body["registration_upload"].as_str().expect("upload"))
+                .expect("upload b64");
+            let signing: [u8; 32] = B64
+                .decode(body["device"]["signing_key"].as_str().expect("sk"))
+                .expect("sk b64")
+                .try_into()
+                .expect("32b sk");
+            let agreement: [u8; 32] = B64
+                .decode(body["device"]["agreement_key"].as_str().expect("ak"))
+                .expect("ak b64")
+                .try_into()
+                .expect("32b ak");
+            let sig: [u8; 64] = B64
+                .decode(body["device_signature"].as_str().expect("sig"))
+                .expect("sig b64")
+                .try_into()
+                .expect("64b sig");
+            let dev_pub = DevicePublic { signing, agreement };
+            let platform = body["device"]["platform"].as_str().expect("platform");
+            let mut signed_msg = Vec::new();
+            push_len_prefixed(&mut signed_msg, b"alice@orbyn.dev");
+            push_len_prefixed(&mut signed_msg, &upload_bytes);
+            signed_msg.extend_from_slice(&signing);
+            signed_msg.extend_from_slice(&agreement);
+            push_len_prefixed(&mut signed_msg, b"workstation");
+            push_len_prefixed(&mut signed_msg, platform.as_bytes());
+            push_len_prefixed(&mut signed_msg, b"compute");
+            compute_crypto::verify_signature(
+                &dev_pub,
+                DEVICE_REGISTER_V2_CONTEXT,
+                &signed_msg,
+                &sig,
+            )
+            .expect("valid v2 device signature");
+            let finish_json = serde_json::json!({ "signup_id": signup_id }).to_string();
+            sock.write_all(
+                format!(
+                    "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                    finish_json.len(),
+                    finish_json
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("write finish");
+
+            // 3. POST /v1/accounts/email/resend
+            let (mut sock, _) = listener.accept().await.expect("accept resend");
+            let (line, body) = read_http_req(&mut sock).await;
+            assert!(line.starts_with("POST /v1/accounts/email/resend "));
+            assert_eq!(body["signup_id"], signup_id);
+            sock.write_all(
+                b"HTTP/1.1 204 No Content\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            )
+            .await
+            .expect("write resend");
+
+            // 4. POST /v1/accounts/email/verify
+            let (mut sock, _) = listener.accept().await.expect("accept verify");
+            let (line, body) = read_http_req(&mut sock).await;
+            assert!(line.starts_with("POST /v1/accounts/email/verify "));
+            assert_eq!(body["signup_id"], signup_id);
+            assert_eq!(body["code"], "K7QM-R4TW");
+            let verify_json = serde_json::json!({
+                "token": "session-tok-unit14",
+                "account_id": "acct-unit14",
+                "device_id": "dev-unit14",
+                "device_state": "trusted",
+                "expires_at": "2027-01-01T00:00:00Z"
+            })
+            .to_string();
+            sock.write_all(
+                format!(
+                    "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                    verify_json.len(),
+                    verify_json
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("write verify");
+        });
+
+        let client = HttpEngineClient::new(&format!("http://{addr}")).expect("engine client");
+        let pending = client
+            .signup(
+                "  Alice@Orbyn.DEV ",
+                "correct horse battery staple",
+                "workstation",
+                "https://compute.orbyn.dev/",
+                Some(" INVITE-2026 "),
+            )
+            .await
+            .expect("signup");
+        let dbg = format!("{pending:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains(&pending.signup_id));
+        assert!(!dbg.contains(&pending.device_keys_b64));
+
+        client
+            .resend_verification_code(&pending.signup_id)
+            .await
+            .expect("resend");
+        let identity = client
+            .verify_email(&pending, " K7QM-R4TW ")
+            .await
+            .expect("verify");
+        assert_eq!(identity.account_id, "acct-unit14");
+        assert_eq!(identity.device_id, "dev-unit14");
+        assert_eq!(identity.session_token, "session-tok-unit14");
+        assert_eq!(identity.hub_url, "https://compute.orbyn.dev");
+
+        server.await.expect("server task");
+    }
+
+    #[test]
+    fn unit14_pending_signup_store_permissions_symlinks_and_unicode_email() {
+        // Unicode email normalization parity with orbyn-auth-client::normalize_email.
+        assert_eq!(
+            normalize_email("  Üser@Orbyn.DEV ").as_deref(),
+            Some("üser@orbyn.dev")
+        );
+        assert_eq!(normalize_email(".bad"), None);
+        assert_eq!(normalize_email("a@.example.com"), None);
+        assert_eq!(normalize_email("a@example.com."), None);
+        assert_eq!(normalize_email("a@b@c.com"), None);
+        assert_eq!(normalize_email("a b@example.com"), None);
+        let long_local = format!("{}@example.com", "x".repeat(65));
+        assert_eq!(normalize_email(&long_local), None);
+
+        // 428 proof_required maps to clear human-readable hint.
+        let err_428 = map_server_error(428, br#"{"code":"proof_required","message":"solve pow"}"#);
+        match err_428 {
+            NodeError::Server {
+                status, message, ..
+            } => {
+                assert_eq!(status, 428);
+                assert!(message.contains("wait a moment and retry"), "{message}");
+            }
+            other => panic!("expected Server, got {other:?}"),
+        }
+
+        let dir = std::env::temp_dir().join(format!("orbyn-secret-store-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let pending_path = dir.join("pending-signup.json");
+        let store = FilePendingSignupStore::new(&pending_path);
+        let sample = PendingSignupIdentity {
+            signup_id: "signup-secret-id".into(),
+            email: "dev@orbyn.dev".into(),
+            device_name: "mac".into(),
+            engine_url: "https://api.orbyn.dev".into(),
+            hub_url: "https://compute.orbyn.dev".into(),
+            device_keys_b64: "c2VjcmV0".into(),
+        };
+        store.save(&sample).expect("save");
+        assert_eq!(store.load().expect("load"), Some(sample.clone()));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(&pending_path)
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+
+            // Symlink target must be rejected on load and save, and cleanly removed by clear().
+            let target = dir.join("outside.json");
+            std::fs::write(&target, b"{}").expect("outside");
+            let sym_path = dir.join("sym-pending.json");
+            std::os::unix::fs::symlink(&target, &sym_path).expect("symlink");
+            let sym_store = FilePendingSignupStore::new(&sym_path);
+            assert!(matches!(sym_store.load(), Err(NodeError::InvalidInput(_))));
+            assert!(matches!(
+                sym_store.save(&sample),
+                Err(NodeError::InvalidInput(_))
+            ));
+            sym_store.clear().expect("clear removes symlink");
+            assert!(std::fs::symlink_metadata(&sym_path).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

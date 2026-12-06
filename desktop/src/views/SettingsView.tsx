@@ -77,14 +77,18 @@ export function SettingsView({
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const [authMode, setAuthMode] = useState<"signin" | "signup">("signin");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [inviteCode, setInviteCode] = useState("");
   const [engineUrl, setEngineUrl] = useState("https://api.orbyn.dev");
   const [hubUrl, setHubUrl] = useState(() =>
     webMode ? defaultWebHubUrl() : "https://compute.orbyn.dev",
   );
   const [webToken, setWebToken] = useState("");
   const [deviceName, setDeviceName] = useState("");
+  const [pendingVerifyEmail, setPendingVerifyEmail] = useState<string | null>(null);
+  const [verifyCode, setVerifyCode] = useState("");
 
   const [pairingSuggestedName, setPairingSuggestedName] = useState("");
   const [pairingBusy, setPairingBusy] = useState(false);
@@ -181,7 +185,21 @@ export function SettingsView({
   }, []);
 
   const selectSection = (next: SettingsSection) => {
+    if (next !== "account") {
+      setPassword("");
+      setInviteCode("");
+      setVerifyCode("");
+      setWebToken("");
+    }
     setSection(next);
+    setError(null);
+    setNotice(null);
+  };
+
+  const switchAuthMode = (next: "signin" | "signup") => {
+    setAuthMode(next);
+    setPassword("");
+    setInviteCode("");
     setError(null);
     setNotice(null);
   };
@@ -236,8 +254,106 @@ export function SettingsView({
         device_name: deviceName.trim() || undefined,
       });
       setPassword("");
+      setPendingVerifyEmail(null);
+      setVerifyCode("");
       await onRefreshDaemon();
       setNotice(`Signed in as ${summary.email} (${summary.device_name}).`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      authLockRef.current = false;
+      setBusy(false);
+    }
+  };
+
+  const handleSignUp = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (authLockRef.current) return;
+    authLockRef.current = true;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const summary = await bridgeApi.signUpAccount({
+        email: email.trim(),
+        password,
+        engine_url: engineUrl.trim(),
+        hub_url: hubUrl.trim(),
+        device_name: deviceName.trim() || undefined,
+        invite_code: inviteCode.trim() || undefined,
+      });
+      setPassword("");
+      setInviteCode("");
+      if (summary.email_verified) {
+        setPendingVerifyEmail(null);
+        setVerifyCode("");
+        await onRefreshDaemon();
+        setNotice(`Account created and signed in as ${summary.email} (${summary.device_name}).`);
+      } else {
+        setPendingVerifyEmail(summary.email);
+        setVerifyCode("");
+        await onRefreshDaemon();
+        setNotice(
+          `Verification code sent to ${summary.email}. Enter the 8-character code from your inbox.`,
+        );
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      authLockRef.current = false;
+      setBusy(false);
+    }
+  };
+
+  const handleVerifyEmail = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (authLockRef.current) return;
+    authLockRef.current = true;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const summary = await bridgeApi.verifyAccountEmail(verifyCode.trim());
+      setVerifyCode("");
+      setPendingVerifyEmail(null);
+      await onRefreshDaemon();
+      setNotice(`Email verified! Signed in as ${summary.email} (${summary.device_name}).`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      authLockRef.current = false;
+      setBusy(false);
+    }
+  };
+
+  const handleResendVerification = async () => {
+    if (authLockRef.current) return;
+    authLockRef.current = true;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await bridgeApi.resendVerificationEmail();
+      setNotice("Sent a fresh 8-character verification code to your email.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      authLockRef.current = false;
+      setBusy(false);
+    }
+  };
+
+  const handleCancelVerification = async () => {
+    if (authLockRef.current) return;
+    authLockRef.current = true;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await bridgeApi.signOutAccount(true);
+      setPendingVerifyEmail(null);
+      setVerifyCode("");
+      await onRefreshDaemon();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -373,6 +489,10 @@ export function SettingsView({
     : 0;
 
   const auth = daemon?.auth;
+  const effectivePendingEmail =
+    !auth?.logged_in && !webMode
+      ? (pendingVerifyEmail ?? auth?.pending_signup_email ?? null)
+      : null;
   const pairingEmailMissing =
     webMode && Boolean(auth?.logged_in) && !(auth?.account_id?.includes("@") ?? false);
   const query = find.trim().toLowerCase();
@@ -711,93 +831,275 @@ export function SettingsView({
               ) : (
                 <>
                   <div className="bh">
-                    <b>Sign In to Orbyn</b>
-                    <span>Runs OPAQUE login natively inside Rust; credentials are never stored in browser storage</span>
-                  </div>
-                  <form className="card auth-form" onSubmit={(e) => void handleSignIn(e)}>
-                    <div className="auth-form-grid">
-                      <label>
-                        <span>Email</span>
-                        <input
-                          className="field"
-                          type="email"
-                          required
-                          placeholder="you@example.com"
-                          value={email}
-                          onChange={(e) => setEmail(e.target.value)}
-                          disabled={busy || !canWriteLocal}
-                        />
-                      </label>
-                      <label>
-                        <span>Password</span>
-                        <input
-                          className="field"
-                          type="password"
-                          required
-                          placeholder="Account password"
-                          value={password}
-                          onChange={(e) => setPassword(e.target.value)}
-                          disabled={busy || !canWriteLocal}
-                        />
-                      </label>
-                      <label>
-                        <span>Engine URL</span>
-                        <input
-                          className="field mono"
-                          type="url"
-                          required
-                          value={engineUrl}
-                          onChange={(e) => setEngineUrl(e.target.value)}
-                          disabled={busy || !canWriteLocal}
-                        />
-                      </label>
-                      <label>
-                        <span>Hub URL</span>
-                        <input
-                          className="field mono"
-                          type="url"
-                          required
-                          value={hubUrl}
-                          onChange={(e) => setHubUrl(e.target.value)}
-                          disabled={busy || !canWriteLocal}
-                        />
-                      </label>
-                      <label className="auth-form-span">
-                        <span>Device Name (optional)</span>
-                        <input
-                          className="field"
-                          type="text"
-                          placeholder="e.g. mac-studio"
-                          value={deviceName}
-                          onChange={(e) => setDeviceName(e.target.value)}
-                          disabled={busy || !canWriteLocal}
-                        />
-                      </label>
+                    <div>
+                      <b>
+                        {effectivePendingEmail
+                          ? "Verify Email"
+                          : authMode === "signup"
+                            ? "Create Orbyn Account"
+                            : "Sign In to Orbyn"}
+                      </b>
+                      <div className="t3" style={{ fontSize: "var(--fs-12)", marginTop: "2px" }}>
+                        {effectivePendingEmail
+                          ? `Enter the 8-character verification code sent to ${effectivePendingEmail}`
+                          : authMode === "signup"
+                            ? "Runs OPAQUE registration natively inside Rust; credentials are never stored in browser storage"
+                            : "Runs OPAQUE login natively inside Rust; credentials are never stored in browser storage"}
+                      </div>
                     </div>
-                    <div className="auth-form-foot">
-                      <button
-                        type="submit"
-                        className="btn"
-                        disabled={busy || !canWriteLocal || !email.trim() || !password}
+                    {!effectivePendingEmail && (
+                      <div
+                        className="segx"
+                        role="tablist"
+                        aria-label="Account authentication mode"
                       >
-                        <Icon name="key" small />
-                        {busy ? "Signing in..." : "Sign In"}
-                      </button>
-                      {!canWriteLocal && (
-                        <span className="inline-note">
-                          Launch the desktop app to sign in.
-                        </span>
-                      )}
-                    </div>
-                  </form>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={authMode === "signin"}
+                          disabled={busy}
+                          onClick={() => switchAuthMode("signin")}
+                        >
+                          Sign In
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={authMode === "signup"}
+                          disabled={busy}
+                          onClick={() => switchAuthMode("signup")}
+                        >
+                          Create Account
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {effectivePendingEmail ? (
+                    <form className="card auth-form" onSubmit={(e) => void handleVerifyEmail(e)}>
+                      <div className="auth-form-grid">
+                        <label className="auth-form-span">
+                          <span>8-character verification code</span>
+                          <input
+                            aria-label="Verification Code"
+                            className="field mono"
+                            type="text"
+                            autoComplete="one-time-code"
+                            spellCheck={false}
+                            required
+                            placeholder="XXXX-XXXX"
+                            value={verifyCode}
+                            onChange={(e) => setVerifyCode(e.target.value)}
+                            disabled={busy || !canWriteLocal}
+                          />
+                        </label>
+                      </div>
+                      <div className="auth-form-foot">
+                        <button
+                          type="submit"
+                          className="btn"
+                          disabled={busy || !canWriteLocal || !verifyCode.trim()}
+                        >
+                          <Icon name="check2" small />
+                          {busy ? "Verifying..." : "Verify Email"}
+                        </button>
+                        <button
+                          type="button"
+                          className="ghost"
+                          disabled={busy || !canWriteLocal}
+                          onClick={() => void handleResendVerification()}
+                        >
+                          Resend Code
+                        </button>
+                        <button
+                          type="button"
+                          className="ghost"
+                          disabled={busy || !canWriteLocal}
+                          onClick={() => void handleCancelVerification()}
+                        >
+                          Back
+                        </button>
+                      </div>
+                    </form>
+                  ) : authMode === "signup" ? (
+                    <form className="card auth-form" onSubmit={(e) => void handleSignUp(e)}>
+                      <div className="auth-form-grid">
+                        <label>
+                          <span>Email</span>
+                          <input
+                            className="field"
+                            type="email"
+                            required
+                            placeholder="you@example.com"
+                            value={email}
+                            onChange={(e) => setEmail(e.target.value)}
+                            disabled={busy || !canWriteLocal}
+                          />
+                        </label>
+                        <label>
+                          <span>Password</span>
+                          <input
+                            className="field"
+                            type="password"
+                            required
+                            placeholder="Choose a strong password"
+                            value={password}
+                            onChange={(e) => setPassword(e.target.value)}
+                            disabled={busy || !canWriteLocal}
+                          />
+                        </label>
+                        <label>
+                          <span>Invite Code (optional)</span>
+                          <input
+                            className="field mono"
+                            type="text"
+                            autoComplete="off"
+                            spellCheck={false}
+                            placeholder="Required on invite-only staging"
+                            value={inviteCode}
+                            onChange={(e) => setInviteCode(e.target.value)}
+                            disabled={busy || !canWriteLocal}
+                          />
+                        </label>
+                        <label>
+                          <span>Device Name (optional)</span>
+                          <input
+                            className="field"
+                            type="text"
+                            placeholder="e.g. mac-studio"
+                            value={deviceName}
+                            onChange={(e) => setDeviceName(e.target.value)}
+                            disabled={busy || !canWriteLocal}
+                          />
+                        </label>
+                        <label>
+                          <span>Engine URL</span>
+                          <input
+                            className="field mono"
+                            type="url"
+                            required
+                            value={engineUrl}
+                            onChange={(e) => setEngineUrl(e.target.value)}
+                            disabled={busy || !canWriteLocal}
+                          />
+                        </label>
+                        <label>
+                          <span>Hub URL</span>
+                          <input
+                            className="field mono"
+                            type="url"
+                            required
+                            value={hubUrl}
+                            onChange={(e) => setHubUrl(e.target.value)}
+                            disabled={busy || !canWriteLocal}
+                          />
+                        </label>
+                      </div>
+                      <div className="auth-form-foot">
+                        <button
+                          type="submit"
+                          className="btn"
+                          disabled={busy || !canWriteLocal || !email.trim() || !password}
+                        >
+                          <Icon name="key" small />
+                          {busy ? "Creating Account..." : "Create Account"}
+                        </button>
+                        {!canWriteLocal && (
+                          <span className="inline-note">
+                            Launch the desktop app to create an account.
+                          </span>
+                        )}
+                      </div>
+                    </form>
+                  ) : (
+                    <form className="card auth-form" onSubmit={(e) => void handleSignIn(e)}>
+                      <div className="auth-form-grid">
+                        <label>
+                          <span>Email</span>
+                          <input
+                            className="field"
+                            type="email"
+                            required
+                            placeholder="you@example.com"
+                            value={email}
+                            onChange={(e) => setEmail(e.target.value)}
+                            disabled={busy || !canWriteLocal}
+                          />
+                        </label>
+                        <label>
+                          <span>Password</span>
+                          <input
+                            className="field"
+                            type="password"
+                            required
+                            placeholder="Account password"
+                            value={password}
+                            onChange={(e) => setPassword(e.target.value)}
+                            disabled={busy || !canWriteLocal}
+                          />
+                        </label>
+                        <label>
+                          <span>Engine URL</span>
+                          <input
+                            className="field mono"
+                            type="url"
+                            required
+                            value={engineUrl}
+                            onChange={(e) => setEngineUrl(e.target.value)}
+                            disabled={busy || !canWriteLocal}
+                          />
+                        </label>
+                        <label>
+                          <span>Hub URL</span>
+                          <input
+                            className="field mono"
+                            type="url"
+                            required
+                            value={hubUrl}
+                            onChange={(e) => setHubUrl(e.target.value)}
+                            disabled={busy || !canWriteLocal}
+                          />
+                        </label>
+                        <label className="auth-form-span">
+                          <span>Device Name (optional)</span>
+                          <input
+                            className="field"
+                            type="text"
+                            placeholder="e.g. mac-studio"
+                            value={deviceName}
+                            onChange={(e) => setDeviceName(e.target.value)}
+                            disabled={busy || !canWriteLocal}
+                          />
+                        </label>
+                      </div>
+                      <div className="auth-form-foot">
+                        <button
+                          type="submit"
+                          className="btn"
+                          disabled={busy || !canWriteLocal || !email.trim() || !password}
+                        >
+                          <Icon name="key" small />
+                          {busy ? "Signing in..." : "Sign In"}
+                        </button>
+                        {!canWriteLocal && (
+                          <span className="inline-note">
+                            Launch the desktop app to sign in.
+                          </span>
+                        )}
+                      </div>
+                    </form>
+                  )}
 
                   <div className="card">
                     <p className="t2" style={{ fontSize: "var(--fs-12-5)" }}>
                       Or authenticate from a terminal using the CLI:
                     </p>
                     <pre className="term">
-                      orbyn-compute login --email you@example.com --engine https://api.orbyn.dev --hub
-                      https://compute.orbyn.dev
+                      {effectivePendingEmail
+                        ? "orbyn-compute verify-email --code XXXX-XXXX"
+                        : authMode === "signup"
+                          ? "orbyn-compute signup --email you@example.com --engine https://api.orbyn.dev --hub https://compute.orbyn.dev"
+                          : "orbyn-compute login --email you@example.com --engine https://api.orbyn.dev --hub https://compute.orbyn.dev"}
                     </pre>
                   </div>
                 </>

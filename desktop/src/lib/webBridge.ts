@@ -338,6 +338,11 @@ export function createWebBridge(deps: WebBridgeDeps): ComputeBridge {
       activeSession = null;
       return "Disconnected web session (in-memory token cleared).";
     },
+    signUpAccount: async () => desktopRequired("OPAQUE account registration"),
+    verifyAccountEmail: async () =>
+      desktopRequired("verifying an email code with local device keys"),
+    resendVerificationEmail: async () =>
+      desktopRequired("resending account verification emails"),
     signInAccount: async () => desktopRequired("OPAQUE device registration"),
     signOutAccount: async () => {
       sessionSeq += 1;

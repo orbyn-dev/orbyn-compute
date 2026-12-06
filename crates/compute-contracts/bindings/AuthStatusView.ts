@@ -3,4 +3,4 @@
 /**
  * Local Orbyn Engine / Hub authentication state reported over daemon IPC.
  */
-export type AuthStatusView = { logged_in: boolean, account_id?: string, device_id?: string, device_name?: string, engine_url?: string, hub_url?: string, };
+export type AuthStatusView = { logged_in: boolean, account_id?: string, device_id?: string, device_name?: string, engine_url?: string, hub_url?: string, pending_signup_email?: string, };

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,7 +10,7 @@ use compute_contracts::{
     AuthStatusView, CacheStatusView, CreatePairingCodeRequest, CreatePairingCodeResponse,
     DaemonStatusView, DeviceRole, JobPriority, JobStatusResponse, LocalIpcRequest,
     LocalIpcResponse, NodeBudget, NodeControlAction, NodeListResponse, NodePolicyFile, NodeStatus,
-    QueueStatusResponse, QuietHoursPolicy, WakeNodeResponse,
+    QueueStatusResponse, QuietHoursPolicy, SandboxKind, WakeNodeResponse,
 };
 use compute_crypto::JobKey;
 use compute_node::cache::CasStore;
@@ -35,10 +36,12 @@ use compute_node::policy::{
     default_policy, effective_node_name, load_policy, normalize_mac_address,
     quiet_hours_active_now, save_policy, validate_node_name, validate_quiet_hours,
 };
+use compute_node::runner::validate_container_image;
 use compute_node::service::{
     ServiceStatusView, install_service, resolve_daemon_executable, service_status_report,
     uninstall_service,
 };
+use compute_node::shell::{RemoteShellEvent, RemoteShellSession, open_remote_shell};
 use compute_node::worker::{DecryptedLogEntry, decrypt_log_page};
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "macos")]
@@ -58,7 +61,10 @@ const MIN_WIDTH: f64 = 900.0;
 const MIN_HEIGHT: f64 = 600.0;
 const DEV_URL: &str = "http://localhost:5174";
 const POLICY_EVENT: &str = "orbyn://policy-updated";
+const SHELL_OUTPUT_EVENT: &str = "orbyn://shell-output";
+const SHELL_CLOSED_EVENT: &str = "orbyn://shell-closed";
 const MAX_TRACKED_JOBS: usize = 50;
+const MAX_UI_SHELL_SESSIONS: usize = 8;
 
 #[cfg(target_os = "macos")]
 const TRAFFIC_LIGHT_X: f64 = 16.0;
@@ -89,6 +95,92 @@ pub struct DecryptedLogsPage {
     pub entries: Vec<DecryptedLogEntry>,
     pub next_cursor: Option<u64>,
     pub has_more: bool,
+}
+
+/// Open interactive shell session summary returned by `open_shell_session`.
+#[derive(Clone, Debug, Serialize)]
+pub struct ShellSessionInfo {
+    pub session_id: String,
+    pub device_id: String,
+    pub sandbox: SandboxKind,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ShellOutputPayload {
+    session_id: String,
+    data: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ShellClosedPayload {
+    session_id: String,
+    exit_code: Option<i32>,
+    reason: Option<String>,
+}
+
+/// Managed registry holding active E2E-encrypted UI remote shell handles.
+#[derive(Default)]
+struct ShellSessionRegistry {
+    sessions: std::sync::Mutex<HashMap<String, RemoteShellSession>>,
+}
+
+impl ShellSessionRegistry {
+    fn ensure_capacity(&self) -> Result<(), String> {
+        let guard = self
+            .sessions
+            .lock()
+            .map_err(|_| "shell session registry poisoned".to_string())?;
+        if guard.len() >= MAX_UI_SHELL_SESSIONS {
+            return Err(format!(
+                "maximum open shell tabs reached ({MAX_UI_SHELL_SESSIONS})"
+            ));
+        }
+        Ok(())
+    }
+
+    fn insert(&self, session: RemoteShellSession) -> Result<(), String> {
+        let mut guard = self
+            .sessions
+            .lock()
+            .map_err(|_| "shell session registry poisoned".to_string())?;
+        if guard.len() >= MAX_UI_SHELL_SESSIONS {
+            return Err(format!(
+                "maximum open shell tabs reached ({MAX_UI_SHELL_SESSIONS})"
+            ));
+        }
+        guard.insert(session.session_id.clone(), session);
+        Ok(())
+    }
+
+    fn get(&self, session_id: &str) -> Result<Option<RemoteShellSession>, String> {
+        let guard = self
+            .sessions
+            .lock()
+            .map_err(|_| "shell session registry poisoned".to_string())?;
+        Ok(guard.get(session_id).cloned())
+    }
+
+    fn remove(&self, session_id: &str) -> Option<RemoteShellSession> {
+        self.sessions
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.remove(session_id))
+    }
+}
+
+fn validate_shell_open_inputs(
+    device_id: &str,
+    image: Option<&str>,
+) -> Result<(String, Option<String>), String> {
+    let device_id = validate_id("device_id", device_id)?.to_owned();
+    let clean_image = match image.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(img) => {
+            validate_container_image(img).map_err(|e| e.to_string())?;
+            Some(img.to_owned())
+        }
+        None => None,
+    };
+    Ok((device_id, clean_image))
 }
 
 /// Ready-to-paste MCP client configuration for AI coding agents.
@@ -277,6 +369,7 @@ fn build_offline_status(config_dir: &Path, fallback_data_dir: &Path) -> DaemonSt
     capabilities.active_lease_count = Some(0);
     capabilities.in_quiet_hours = quiet_hours_active_now(&policy.quiet_hours);
     capabilities.wol_mac_address = policy.wol_mac_address.clone();
+    capabilities.allow_shell = policy.ceiling.allow_shell;
     let telemetry_history = telemetry_history_snapshot();
     let active_budget = clamp_budget_to_host(&policy.active_budget, &capabilities);
     policy.sharing_enabled = false;
@@ -692,6 +785,114 @@ async fn wake_node(device_id: String) -> Result<WakeNodeResponse, String> {
         .await
         .map_err(|e| e.to_string())??;
     hub.wake_node(&device_id).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn open_shell_session(
+    app: AppHandle,
+    state: tauri::State<'_, ShellSessionRegistry>,
+    device_id: String,
+    image: Option<String>,
+) -> Result<ShellSessionInfo, String> {
+    let (device_id, clean_image) = validate_shell_open_inputs(&device_id, image.as_deref())?;
+    state.ensure_capacity()?;
+    let cfg = default_config_dir();
+    let identity = tokio::task::spawn_blocking(move || load_identity_required(&cfg))
+        .await
+        .map_err(|e| e.to_string())??;
+    let (session, mut events) = open_remote_shell(&identity, &device_id, clean_image)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let info = ShellSessionInfo {
+        session_id: session.session_id.clone(),
+        device_id: session.device_id.clone(),
+        sandbox: session.sandbox,
+    };
+    if let Err(err) = state.insert(session.clone()) {
+        let _ = session.close().await;
+        return Err(err);
+    }
+
+    let app_handle = app.clone();
+    let sid = session.session_id.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut closed_emitted = false;
+        while let Some(ev) = events.recv().await {
+            match ev {
+                RemoteShellEvent::Output(bytes) => {
+                    let _ = app_handle.emit(
+                        SHELL_OUTPUT_EVENT,
+                        ShellOutputPayload {
+                            session_id: sid.clone(),
+                            data: String::from_utf8_lossy(&bytes).into_owned(),
+                        },
+                    );
+                }
+                RemoteShellEvent::Closed { exit_code, reason } => {
+                    let _ = app_handle.emit(
+                        SHELL_CLOSED_EVENT,
+                        ShellClosedPayload {
+                            session_id: sid.clone(),
+                            exit_code,
+                            reason,
+                        },
+                    );
+                    closed_emitted = true;
+                    break;
+                }
+            }
+        }
+        if let Some(reg) = app_handle.try_state::<ShellSessionRegistry>() {
+            reg.remove(&sid);
+        }
+        if !closed_emitted {
+            let _ = app_handle.emit(
+                SHELL_CLOSED_EVENT,
+                ShellClosedPayload {
+                    session_id: sid,
+                    exit_code: None,
+                    reason: None,
+                },
+            );
+        }
+    });
+
+    Ok(info)
+}
+
+#[tauri::command]
+async fn send_shell_input(
+    state: tauri::State<'_, ShellSessionRegistry>,
+    session_id: String,
+    data: String,
+) -> Result<(), String> {
+    let session_id = validate_id("session_id", &session_id)?.to_owned();
+    if data.is_empty() {
+        return Ok(());
+    }
+    if data.len() > 64 * 1024 {
+        return Err("shell input exceeds 64 KiB frame limit".into());
+    }
+    let session = state
+        .get(&session_id)?
+        .ok_or_else(|| "shell session is closed or unknown".to_string())?;
+    session
+        .send_input(data.into_bytes())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn close_shell_session(
+    state: tauri::State<'_, ShellSessionRegistry>,
+    session_id: String,
+) -> Result<(), String> {
+    let session_id = validate_id("session_id", &session_id)?.to_owned();
+    if let Some(session) = state.remove(&session_id) {
+        session.close().await.map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1210,6 +1411,9 @@ pub fn run() {
             set_quiet_hours,
             set_wol_mac,
             wake_node,
+            open_shell_session,
+            send_shell_input,
+            close_shell_session,
             prune_cache,
             logout,
             sign_in_account,
@@ -1262,6 +1466,7 @@ pub fn run() {
 
             let boot_settled = Arc::new(AtomicBool::new(false));
             app.manage(WindowShownFlag(Arc::clone(&boot_settled)));
+            app.manage(ShellSessionRegistry::default());
 
             let main_win = window.build()?;
             let win_clone = main_win.clone();
@@ -1951,5 +2156,21 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unit11_shell_ipc_validation_and_registry() {
+        assert!(validate_shell_open_inputs("", None).is_err());
+        assert!(validate_shell_open_inputs("../bad", None).is_err());
+        assert!(validate_shell_open_inputs("dev-1", Some("--privileged")).is_err());
+        let (dev, img) = validate_shell_open_inputs("dev-1", Some("  alpine:3.20  ")).expect("ok");
+        assert_eq!(dev, "dev-1");
+        assert_eq!(img.as_deref(), Some("alpine:3.20"));
+
+        let (_dev2, empty_img) = validate_shell_open_inputs("dev-1", Some("   ")).expect("empty");
+        assert_eq!(empty_img, None);
+
+        let registry = ShellSessionRegistry::default();
+        assert!(registry.ensure_capacity().is_ok());
     }
 }

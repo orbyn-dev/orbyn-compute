@@ -344,7 +344,7 @@ stateDiagram-v2
 
 ### `orbyn-compute` compatibility
 
-- All Hub HTTP/WS routes are versioned under `/v1/...` (including authenticated `POST /v1/pairing/codes`, IP-rate-limited `POST /v1/pairing/redeem` backed by BLAKE3-hashed single-use rows in `migrations/0006_pairing_codes.sql`, and `POST /v1/nodes/{id}/wake` Wake-on-LAN relay).
+- All Hub HTTP/WS routes are versioned under `/v1/...` (including authenticated `POST /v1/pairing/codes`, IP-rate-limited `POST /v1/pairing/redeem` backed by BLAKE3-hashed single-use rows in `migrations/0006_pairing_codes.sql`, `POST /v1/nodes/{id}/wake` Wake-on-LAN relay, and opt-in `GET /v1/nodes/{id}/shell` E2E-encrypted interactive shell WS proxy backed by `X25519` + `HKDF-BLAKE3` + `XChaCha20-Poly1305`, enabled strictly by local `ceiling.allow_shell = true` via `node limits set --ceiling --allow-shell true` and exposed via `orbyn-compute shell` and Desktop's `TerminalDrawer`).
 - Wire structs use `#[serde(default)]` for additive fields and ignore unknown fields on read so older nodes and newer Hubs coexist cleanly during rolling updates.
 - `node-policy.toml` carries `schema_version = 1` with explicit forward-migration errors if an older binary encounters a newer policy schema.
 - Postgres schema uses sequential forward-only SQLx migrations (`migrations/0001_...` through `0006_pairing_codes.sql`).

@@ -28,6 +28,7 @@ export type { WakeNodeResponse } from "../../../crates/compute-contracts/binding
 
 import type { CacheStatusView } from "../../../crates/compute-contracts/bindings/CacheStatusView";
 import type { JobPriority } from "../../../crates/compute-contracts/bindings/JobPriority";
+import type { SandboxKind } from "../../../crates/compute-contracts/bindings/SandboxKind";
 
 export interface PruneCacheResult {
   reclaimed_bytes: number;
@@ -97,6 +98,23 @@ export interface AuthSummary {
   email: string;
   engine_url: string;
   hub_url: string;
+}
+
+export interface ShellSessionInfo {
+  session_id: string;
+  device_id: string;
+  sandbox: SandboxKind;
+}
+
+export interface ShellOutputEvent {
+  session_id: string;
+  data: string;
+}
+
+export interface ShellClosedEvent {
+  session_id: string;
+  exit_code?: number | null;
+  reason?: string | null;
 }
 
 export interface McpClientStatus {

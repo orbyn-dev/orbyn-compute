@@ -70,6 +70,8 @@ pub enum Commands {
     Artifacts(ArtifactsArgs),
     /// Cancel a running or queued job.
     Cancel { job_id: String },
+    /// Open an interactive E2E-encrypted remote shell on an opt-in node.
+    Shell(ShellArgs),
     /// Inspect or control the account job queue and job priority.
     Queue(QueueArgs),
     /// Run or migrate the self-hosted Compute Hub coordinator.
@@ -433,6 +435,18 @@ pub struct LimitsSetArgs {
     /// Maximum concurrent shard leases allowed on this node (`1..=64`).
     #[arg(long)]
     pub max_concurrent: Option<u32>,
+    /// Explicitly allow or disallow interactive E2E-encrypted remote shells (`--ceiling` only).
+    #[arg(long)]
+    pub allow_shell: Option<bool>,
+}
+
+#[derive(Args, Debug)]
+pub struct ShellArgs {
+    /// Target device ID (must have `allow_shell = true` in its local hard ceiling).
+    pub device_id: String,
+    /// Optional container image when the target node enforces `container` sandbox (default `alpine:3.20`).
+    #[arg(long)]
+    pub image: Option<String>,
 }
 
 #[derive(Args, Debug)]

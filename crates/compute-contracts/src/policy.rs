@@ -121,6 +121,8 @@ pub struct NodeCeiling {
     pub max_job_timeout_secs: u64,
     #[serde(default = "default_max_concurrent_leases")]
     pub max_concurrent_leases: u32,
+    #[serde(default)]
+    pub allow_shell: bool,
 }
 
 impl Default for NodeCeiling {
@@ -140,6 +142,7 @@ impl Default for NodeCeiling {
             allow_bridge_network: false,
             max_job_timeout_secs: 1800,
             max_concurrent_leases: default_max_concurrent_leases(),
+            allow_shell: false,
         }
     }
 }
@@ -243,6 +246,8 @@ pub struct NodeCapabilities {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub wol_mac_address: Option<String>,
+    #[serde(default)]
+    pub allow_shell: bool,
 }
 
 fn default_quiet_start() -> u8 {

@@ -6,23 +6,24 @@ use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, State};
 use axum::http::HeaderMap;
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Utc;
 use compute_contracts::{
-    ActiveLeaseRef, ApiError, DeviceRole, NodeClientMessage, NodeConnectChallenge,
-    NodeConnectProof, NodeServerMessage, NodeStatus,
+    ActiveLeaseRef, ApiError, ClientShellMessage, DeviceRole, HubShellMessage, NodeClientMessage,
+    NodeConnectChallenge, NodeConnectProof, NodeServerMessage, NodeStatus,
 };
 use compute_crypto::verify_scoped_worker_cert;
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{mpsc, watch};
+use uuid::Uuid;
 
 use crate::HubState;
-use crate::auth::{DeviceState, VerifyError, extract_bearer};
+use crate::auth::{AuthUser, DeviceState, VerifyError, extract_bearer};
 use crate::db;
 use crate::error::HubError;
 
@@ -31,6 +32,15 @@ const MAX_WS_PER_ACCOUNT: usize = 128;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_PROOF_MAX_SKEW_SECS: i64 = 300;
 const OUTBOUND_CHANNEL_CAP: usize = 256;
+const SHELL_RELAY_CHANNEL_CAP: usize = 128;
+const MAX_SHELL_SESSIONS_PER_ACCOUNT: usize = 16;
+
+#[derive(Clone)]
+struct ShellRelayEntry {
+    account_id: String,
+    target_device_id: String,
+    tx: mpsc::Sender<HubShellMessage>,
+}
 
 #[derive(Clone)]
 struct LiveEntry {
@@ -46,6 +56,7 @@ struct LiveEntry {
 pub struct LiveNodes {
     next_conn_id: AtomicU64,
     by_device: RwLock<HashMap<String, LiveEntry>>,
+    shell_sessions: RwLock<HashMap<String, ShellRelayEntry>>,
 }
 
 impl LiveNodes {
@@ -173,6 +184,110 @@ impl LiveNodes {
         relayed
     }
 
+    /// Returns `true` if `device_id` is currently connected and belongs to `account_id`.
+    pub fn is_connected_for_account(&self, account_id: &str, device_id: &str) -> bool {
+        let Ok(guard) = self.by_device.read() else {
+            return false;
+        };
+        guard
+            .get(device_id)
+            .is_some_and(|e| e.account_id == account_id)
+    }
+
+    /// Registers an E2E shell relay channel between a client WS and `target_device_id`.
+    pub fn register_shell_session(
+        &self,
+        account_id: &str,
+        target_device_id: &str,
+    ) -> Result<(String, mpsc::Receiver<HubShellMessage>), &'static str> {
+        let mut guard = self
+            .shell_sessions
+            .write()
+            .map_err(|_| "shell session registry lock poisoned")?;
+        let acct_count = guard
+            .values()
+            .filter(|entry| entry.account_id == account_id)
+            .count();
+        if acct_count >= MAX_SHELL_SESSIONS_PER_ACCOUNT {
+            return Err("too many active shell sessions on this account");
+        }
+        let session_id = format!("sh_{}", Uuid::new_v4().simple());
+        let (tx, rx) = mpsc::channel(SHELL_RELAY_CHANNEL_CAP);
+        guard.insert(
+            session_id.clone(),
+            ShellRelayEntry {
+                account_id: account_id.to_owned(),
+                target_device_id: target_device_id.to_owned(),
+                tx,
+            },
+        );
+        Ok((session_id, rx))
+    }
+
+    /// Removes a shell relay session unconditionally.
+    pub fn unregister_shell_session(&self, session_id: &str) {
+        if let Ok(mut guard) = self.shell_sessions.write() {
+            guard.remove(session_id);
+        }
+    }
+
+    /// Forwards a node's [`HubShellMessage`] to the matching client WS only if `from_device_id`
+    /// owns that shell session.
+    pub fn forward_shell_to_client(
+        &self,
+        from_device_id: &str,
+        session_id: &str,
+        msg: HubShellMessage,
+    ) {
+        let is_closed = matches!(msg, HubShellMessage::Closed { .. });
+        let sender = if is_closed {
+            self.shell_sessions.write().ok().and_then(|mut guard| {
+                if guard
+                    .get(session_id)
+                    .is_some_and(|e| e.target_device_id == from_device_id)
+                {
+                    guard.remove(session_id).map(|e| e.tx)
+                } else {
+                    None
+                }
+            })
+        } else {
+            self.shell_sessions.read().ok().and_then(|guard| {
+                guard
+                    .get(session_id)
+                    .filter(|e| e.target_device_id == from_device_id)
+                    .map(|e| e.tx.clone())
+            })
+        };
+        if let Some(tx) = sender {
+            let _ = tx.try_send(msg);
+        }
+    }
+
+    /// Notifies and removes any active shell relay sessions attached to `device_id` on disconnect.
+    pub fn close_shells_for_node(&self, device_id: &str) {
+        let orphaned: Vec<(String, mpsc::Sender<HubShellMessage>)> = {
+            let Ok(mut guard) = self.shell_sessions.write() else {
+                return;
+            };
+            let ids: Vec<String> = guard
+                .iter()
+                .filter(|(_, entry)| entry.target_device_id == device_id)
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| guard.remove(&id).map(|entry| (id, entry.tx)))
+                .collect()
+        };
+        for (session_id, tx) in orphaned {
+            let _ = tx.try_send(HubShellMessage::Closed {
+                session_id,
+                exit_code: None,
+                reason: Some("target node disconnected".to_owned()),
+            });
+        }
+    }
+
     /// Pushes `CancelShard` to every affected live node.
     pub fn send_cancellations(&self, targets: &[db::ActiveCancelTarget]) {
         for t in targets {
@@ -197,6 +312,355 @@ pub(crate) async fn ws_upgrade(
     ws.max_message_size(MAX_WS_FRAME_BYTES)
         .max_frame_size(MAX_WS_FRAME_BYTES)
         .on_upgrade(move |socket| handle_socket(socket, state, upgrade_bearer))
+}
+
+/// Client-facing WebSocket relay for opt-in E2E-encrypted interactive remote shells.
+pub(crate) async fn shell_ws_upgrade(
+    State(state): State<HubState>,
+    AuthUser(session): AuthUser,
+    headers: HeaderMap,
+    Path(device_id): Path<String>,
+    ws: WebSocketUpgrade,
+) -> Result<Response, HubError> {
+    let upgrade_bearer = extract_bearer(&headers)
+        .map(str::to_owned)
+        .ok_or(HubError::Unauthorized)?;
+    let node = db::get_account_node(&state.pool, &session.account_id, &device_id)
+        .await?
+        .ok_or(HubError::NotFound)?;
+    if !state
+        .live_nodes
+        .is_connected_for_account(&session.account_id, &device_id)
+    {
+        return Err(HubError::NotFound);
+    }
+    if !node.capabilities.allow_shell {
+        return Err(HubError::Forbidden(
+            "Remote shell is disabled by the target node's local hard ceiling.".into(),
+        ));
+    }
+    if node.status != NodeStatus::Ready
+        || !node.budget.sharing_enabled
+        || node.capabilities.in_quiet_hours
+    {
+        return Err(HubError::Forbidden(
+            "Remote shell requires the target node to be online, actively sharing, and outside quiet hours."
+                .into(),
+        ));
+    }
+
+    Ok(ws
+        .max_message_size(MAX_WS_FRAME_BYTES)
+        .max_frame_size(MAX_WS_FRAME_BYTES)
+        .on_upgrade(move |socket| {
+            handle_shell_proxy(
+                socket,
+                state,
+                upgrade_bearer,
+                session.account_id,
+                session.device_id,
+                device_id,
+            )
+        }))
+}
+
+async fn send_client_shell_msg(
+    sink: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    msg: &HubShellMessage,
+) -> Result<(), ()> {
+    let json = serde_json::to_string(msg).map_err(|_| ())?;
+    sink.send(Message::Text(json.into())).await.map_err(|_| ())
+}
+
+async fn handle_shell_proxy(
+    socket: WebSocket,
+    state: HubState,
+    upgrade_bearer: String,
+    account_id: String,
+    requester_device_id: String,
+    target_device_id: String,
+) {
+    let (mut sink, mut stream) = socket.split();
+
+    let (session_id, mut node_rx) = match state
+        .live_nodes
+        .register_shell_session(&account_id, &target_device_id)
+    {
+        Ok(pair) => pair,
+        Err(reason) => {
+            let _ = send_client_shell_msg(
+                &mut sink,
+                &HubShellMessage::Error {
+                    error: ApiError::new("too_many_shell_sessions", reason),
+                },
+            )
+            .await;
+            return;
+        }
+    };
+
+    // 1. Expect initial ClientShellMessage::Open within handshake timeout.
+    let (client_pub_b64, image, signed_at_unix, client_signature_b64) =
+        match tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.next()).await {
+            Ok(Some(Ok(Message::Text(txt)))) => {
+                match serde_json::from_str::<ClientShellMessage>(&txt) {
+                    Ok(ClientShellMessage::Open {
+                        client_ephemeral_x25519_pub_b64,
+                        image,
+                        signed_at_unix,
+                        client_signature_b64,
+                    }) => (
+                        client_ephemeral_x25519_pub_b64,
+                        image,
+                        signed_at_unix,
+                        client_signature_b64,
+                    ),
+                    Ok(_) | Err(_) => {
+                        let _ = send_client_shell_msg(
+                            &mut sink,
+                            &HubShellMessage::Error {
+                                error: ApiError::new(
+                                    "invalid_message",
+                                    "First client shell message must be Open.",
+                                ),
+                            },
+                        )
+                        .await;
+                        state.live_nodes.unregister_shell_session(&session_id);
+                        return;
+                    }
+                }
+            }
+            _ => {
+                state.live_nodes.unregister_shell_session(&session_id);
+                return;
+            }
+        };
+
+    // 2. Forward opaque encrypted + signed open request to target node.
+    if !state.live_nodes.send_to(
+        &target_device_id,
+        NodeServerMessage::ShellOpen {
+            session_id: session_id.clone(),
+            account_id,
+            requester_device_id,
+            client_ephemeral_x25519_pub_b64: client_pub_b64,
+            image,
+            signed_at_unix,
+            client_signature_b64,
+        },
+    ) {
+        let _ = send_client_shell_msg(
+            &mut sink,
+            &HubShellMessage::Closed {
+                session_id: session_id.clone(),
+                exit_code: None,
+                reason: Some("target node is offline".to_owned()),
+            },
+        )
+        .await;
+        state.live_nodes.unregister_shell_session(&session_id);
+        return;
+    }
+
+    // 3. Bidirectional opaque relay loop with handshake deadline, idle WS liveness,
+    // and periodic caller session revocation re-checks.
+    let mut ready_received = false;
+    let ready_deadline = tokio::time::sleep(HANDSHAKE_TIMEOUT);
+    tokio::pin!(ready_deadline);
+
+    let mut last_rx = Instant::now();
+    let mut transient_outage_since: Option<Instant> = None;
+    let mut ping_interval = tokio::time::interval(state.config.ws_ping_interval());
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ping_interval.tick().await;
+
+    let mut recheck_interval = tokio::time::interval(state.config.session_recheck_interval());
+    recheck_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    recheck_interval.tick().await;
+
+    let mut notify_node_close = true;
+    loop {
+        tokio::select! {
+            _ = &mut ready_deadline, if !ready_received => {
+                let _ = send_client_shell_msg(
+                    &mut sink,
+                    &HubShellMessage::Closed {
+                        session_id: session_id.clone(),
+                        exit_code: None,
+                        reason: Some("shell handshake timed out".to_owned()),
+                    },
+                )
+                .await;
+                break;
+            }
+            from_node = node_rx.recv() => {
+                let Some(msg) = from_node else {
+                    break;
+                };
+                if matches!(msg, HubShellMessage::Ready { .. }) {
+                    ready_received = true;
+                }
+                let is_closed = matches!(msg, HubShellMessage::Closed { .. });
+                if send_client_shell_msg(&mut sink, &msg).await.is_err() {
+                    break;
+                }
+                if is_closed {
+                    notify_node_close = false;
+                    break;
+                }
+            }
+            inbound = stream.next() => {
+                match inbound {
+                    Some(Ok(Message::Text(txt))) => {
+                        last_rx = Instant::now();
+                        match serde_json::from_str::<ClientShellMessage>(&txt) {
+                            Ok(ClientShellMessage::Input { seq, ciphertext_b64 }) => {
+                                if !state.live_nodes.send_to(
+                                    &target_device_id,
+                                    NodeServerMessage::ShellInput {
+                                        session_id: session_id.clone(),
+                                        seq,
+                                        ciphertext_b64,
+                                    },
+                                ) {
+                                    let _ = send_client_shell_msg(
+                                        &mut sink,
+                                        &HubShellMessage::Closed {
+                                            session_id: session_id.clone(),
+                                            exit_code: None,
+                                            reason: Some("target node disconnected".to_owned()),
+                                        },
+                                    )
+                                    .await;
+                                    notify_node_close = false;
+                                    break;
+                                }
+                            }
+                            Ok(ClientShellMessage::Close) => {
+                                break;
+                            }
+                            Ok(ClientShellMessage::Open { .. }) | Err(_) => {
+                                let _ = send_client_shell_msg(
+                                    &mut sink,
+                                    &HubShellMessage::Error {
+                                        error: ApiError::new(
+                                            "invalid_message",
+                                            "Unexpected client shell frame.",
+                                        ),
+                                    },
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        last_rx = Instant::now();
+                        if sink.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) => {
+                        last_rx = Instant::now();
+                    }
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(Message::Binary(_))) => {
+                        let _ = send_client_shell_msg(
+                            &mut sink,
+                            &HubShellMessage::Error {
+                                error: ApiError::new(
+                                    "invalid_message",
+                                    "Binary WS frames are not supported.",
+                                ),
+                            },
+                        )
+                        .await;
+                    }
+                }
+            }
+            _ = ping_interval.tick() => {
+                if last_rx.elapsed() >= state.config.ws_idle_timeout() {
+                    let _ = send_client_shell_msg(
+                        &mut sink,
+                        &HubShellMessage::Closed {
+                            session_id: session_id.clone(),
+                            exit_code: None,
+                            reason: Some("shell session idle timeout".to_owned()),
+                        },
+                    )
+                    .await;
+                    let _ = sink
+                        .send(Message::Close(Some(CloseFrame {
+                            code: 1001,
+                            reason: "idle timeout".into(),
+                        })))
+                        .await;
+                    break;
+                }
+                if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break;
+                }
+            }
+            _ = recheck_interval.tick() => {
+                match state.verifier.check_session(&upgrade_bearer).await {
+                    Ok(checked) if checked.device_state == DeviceState::Trusted => {
+                        transient_outage_since = None;
+                    }
+                    Ok(_) | Err(VerifyError::Unauthorized) => {
+                        let _ = send_client_shell_msg(
+                            &mut sink,
+                            &HubShellMessage::Error {
+                                error: ApiError::new(
+                                    "unauthorized",
+                                    "Caller session revoked or no longer trusted.",
+                                ),
+                            },
+                        )
+                        .await;
+                        let _ = sink
+                            .send(Message::Close(Some(CloseFrame {
+                                code: 1008,
+                                reason: "unauthorized".into(),
+                            })))
+                            .await;
+                        break;
+                    }
+                    Err(VerifyError::TransientUnavailable(_)) => {
+                        let started = transient_outage_since.get_or_insert_with(Instant::now);
+                        if started.elapsed() >= state.config.engine_outage_grace() {
+                            let _ = send_client_shell_msg(
+                                &mut sink,
+                                &HubShellMessage::Error {
+                                    error: ApiError::new(
+                                        "engine_unavailable",
+                                        "Authentication service unreachable past grace window.",
+                                    ),
+                                },
+                            )
+                            .await;
+                            let _ = sink
+                                .send(Message::Close(Some(CloseFrame {
+                                    code: 1013,
+                                    reason: "engine_unavailable".into(),
+                                })))
+                                .await;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if notify_node_close {
+        let _ = state.live_nodes.send_to(
+            &target_device_id,
+            NodeServerMessage::ShellClose {
+                session_id: session_id.clone(),
+            },
+        );
+    }
+    state.live_nodes.unregister_shell_session(&session_id);
 }
 
 async fn send_msg(
@@ -736,8 +1200,11 @@ async fn handle_socket(socket: WebSocket, state: HubState, upgrade_bearer: Optio
 
 async fn cleanup_disconnect(state: &HubState, device_id: &str, conn_id: u64, revoked: bool) {
     let was_active = state.live_nodes.unregister(device_id, conn_id);
-    if was_active && !revoked {
-        let _ = db::update_node_status(&state.pool, device_id, NodeStatus::Offline).await;
+    if was_active {
+        state.live_nodes.close_shells_for_node(device_id);
+        if !revoked {
+            let _ = db::update_node_status(&state.pool, device_id, NodeStatus::Offline).await;
+        }
     }
 }
 
@@ -1023,6 +1490,53 @@ async fn handle_client_message(
                 .await;
             }
         },
+        NodeClientMessage::ShellReady {
+            session_id,
+            node_ephemeral_x25519_pub_b64,
+            sandbox,
+            node_signature_b64,
+        } => {
+            state.live_nodes.forward_shell_to_client(
+                device_id,
+                &session_id,
+                HubShellMessage::Ready {
+                    session_id: session_id.clone(),
+                    node_ephemeral_x25519_pub_b64,
+                    sandbox,
+                    node_signature_b64,
+                },
+            );
+        }
+        NodeClientMessage::ShellOutput {
+            session_id,
+            seq,
+            ciphertext_b64,
+        } => {
+            state.live_nodes.forward_shell_to_client(
+                device_id,
+                &session_id,
+                HubShellMessage::Output {
+                    session_id: session_id.clone(),
+                    seq,
+                    ciphertext_b64,
+                },
+            );
+        }
+        NodeClientMessage::ShellClosed {
+            session_id,
+            exit_code,
+            reason,
+        } => {
+            state.live_nodes.forward_shell_to_client(
+                device_id,
+                &session_id,
+                HubShellMessage::Closed {
+                    session_id: session_id.clone(),
+                    exit_code,
+                    reason,
+                },
+            );
+        }
         NodeClientMessage::ShardFailed {
             job_id,
             shard_id,

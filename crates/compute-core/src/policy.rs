@@ -360,6 +360,7 @@ mod tests {
             allow_bridge_network: false,
             max_job_timeout_secs: 1800,
             max_concurrent_leases: 4,
+            allow_shell: false,
         }
     }
 

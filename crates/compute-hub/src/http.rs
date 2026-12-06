@@ -175,6 +175,7 @@ pub fn router(state: HubState) -> Router {
         .route("/health", get(health))
         .route("/ready", get(ready))
         .route("/v1/nodes/ws", get(ws::ws_upgrade))
+        .route("/v1/nodes/{id}/shell", get(ws::shell_ws_upgrade))
         .merge(json_routes)
         .merge(cas_routes)
         .fallback(not_found)

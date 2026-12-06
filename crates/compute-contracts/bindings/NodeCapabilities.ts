@@ -3,4 +3,4 @@
 /**
  * Hardware, runtime, and local state reported by a node.
  */
-export type NodeCapabilities = { os: string, arch: string, runtimes: Array<string>, cpu_cores: number, total_memory_bytes: number, gpu_devices: Array<string>, total_vram_bytes: number, on_battery: boolean, user_idle: boolean, disk_pressure: boolean, has_container_runtime: boolean, warm_cas_digests: Array<string>, lan_endpoint?: string, cpu_usage_percent?: number, memory_used_bytes?: number, gpu_usage_percent?: number, vram_used_bytes?: number, active_lease_count?: number, in_quiet_hours: boolean, wol_mac_address?: string, };
+export type NodeCapabilities = { os: string, arch: string, runtimes: Array<string>, cpu_cores: number, total_memory_bytes: number, gpu_devices: Array<string>, total_vram_bytes: number, on_battery: boolean, user_idle: boolean, disk_pressure: boolean, has_container_runtime: boolean, warm_cas_digests: Array<string>, lan_endpoint?: string, cpu_usage_percent?: number, memory_used_bytes?: number, gpu_usage_percent?: number, vram_used_bytes?: number, active_lease_count?: number, in_quiet_hours: boolean, wol_mac_address?: string, allow_shell: boolean, };

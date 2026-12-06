@@ -14,6 +14,8 @@ pub enum HubError {
     Unauthorized,
     #[error("device is pending approval and not trusted")]
     DeviceNotTrusted,
+    #[error("forbidden: {0}")]
+    Forbidden(String),
     #[error("authentication service is temporarily unavailable")]
     EngineUnavailable,
     #[error("client-role device cannot enable compute sharing")]
@@ -65,6 +67,9 @@ impl IntoResponse for HubError {
                 StatusCode::FORBIDDEN,
                 ApiError::new("device_not_trusted", "This device is not trusted yet."),
             ),
+            Self::Forbidden(msg) => {
+                api_error(StatusCode::FORBIDDEN, ApiError::new("shell_disabled", msg))
+            }
             Self::EngineUnavailable => api_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 ApiError::new(

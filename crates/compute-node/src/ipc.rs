@@ -85,6 +85,7 @@ pub async fn handle_ipc_request(req: LocalIpcRequest, state: &DaemonState) -> Lo
             let local_hour = chrono::Local::now().hour() as u8;
             caps.in_quiet_hours = is_within_quiet_hours(&policy.quiet_hours, local_hour);
             caps.wol_mac_address = policy.wol_mac_address.clone();
+            caps.allow_shell = policy.ceiling.allow_shell;
             let telemetry_history = telemetry_history_snapshot();
             let node_name = Some(effective_node_name(
                 policy.node_name.as_deref(),
@@ -117,6 +118,7 @@ pub async fn handle_ipc_request(req: LocalIpcRequest, state: &DaemonState) -> Lo
                     *st = NodeStatus::Paused;
                     if let Some(w) = state.worker.as_ref() {
                         w.cancel_all_leases();
+                        w.close_all_shells();
                     }
                 }
                 if let Some(w) = state.worker.as_ref() {

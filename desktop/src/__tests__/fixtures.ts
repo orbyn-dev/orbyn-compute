@@ -33,6 +33,7 @@ export function makeDaemonStatus(overrides: Partial<DaemonStatusView> = {}): Dae
       allow_bridge_network: false,
       max_job_timeout_secs: 1800,
       max_concurrent_leases: 4,
+      allow_shell: false,
     },
     active_budget: {
       sharing_enabled: true,
@@ -70,6 +71,7 @@ export function makeDaemonStatus(overrides: Partial<DaemonStatusView> = {}): Dae
       memory_used_bytes: 16 * GIB,
       active_lease_count: 0,
       in_quiet_hours: false,
+      allow_shell: false,
     },
     cache: {
       data_dir: "/tmp/orbyn-compute",
@@ -345,6 +347,15 @@ export function makeMockBridge(
       configured: false,
       detail: "Detected",
     })),
+    openShellSession: vi.fn(async (deviceId: string) => ({
+      session_id: "sh_mock_1",
+      device_id: deviceId,
+      sandbox: "container" as const,
+    })),
+    sendShellInput: vi.fn(async () => undefined),
+    closeShellSession: vi.fn(async () => undefined),
+    onShellOutput: vi.fn(async () => () => undefined),
+    onShellClosed: vi.fn(async () => () => undefined),
     onPolicyUpdated: vi.fn(async () => () => undefined),
   };
 }

@@ -12,16 +12,20 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Utc;
 use compute_contracts::{
-    ActiveLeaseRef, CasDigest, CasMissingRequest, CasMissingResponse, CreatePairingCodeRequest,
-    CreatePairingCodeResponse, DeviceRole, FailurePolicy, JobKind, JobListResponse, JobPriority,
-    JobSpec, JobState, JobStatusResponse, LogsPageResponse, NodeBudget, NodeCapabilities,
-    NodeClientMessage, NodeConnectProof, NodeControlAction, NodeListResponse, NodeServerMessage,
-    NodeStatus, PolitenessMode, QueueStatusResponse, RedeemPairingCodeRequest,
-    RedeemPairingCodeResponse, RemoteBudgetUpdateRequest, RemoteNodeControlRequest, RetryPolicy,
-    SandboxKind, ShardConstraints, ShardEdge, ShardSpec, ShardState, SubmitJobRequest,
-    SubmitJobResponse, UpdateJobPriorityRequest, WakeNodeResponse, WrappedKeyEnvelope,
+    ActiveLeaseRef, CasDigest, CasMissingRequest, CasMissingResponse, ClientShellMessage,
+    CreatePairingCodeRequest, CreatePairingCodeResponse, DeviceRole, FailurePolicy,
+    HubShellMessage, JobKind, JobListResponse, JobPriority, JobSpec, JobState, JobStatusResponse,
+    LogsPageResponse, NodeBudget, NodeCapabilities, NodeClientMessage, NodeConnectProof,
+    NodeControlAction, NodeListResponse, NodeServerMessage, NodeStatus, PolitenessMode,
+    QueueStatusResponse, RedeemPairingCodeRequest, RedeemPairingCodeResponse,
+    RemoteBudgetUpdateRequest, RemoteNodeControlRequest, RetryPolicy, SandboxKind,
+    ShardConstraints, ShardEdge, ShardSpec, ShardState, SubmitJobRequest, SubmitJobResponse,
+    UpdateJobPriorityRequest, WakeNodeResponse, WrappedKeyEnvelope,
 };
-use compute_crypto::{DeviceKeys, MAX_CHUNK_BYTES, sign_connect_proof};
+use compute_crypto::{
+    DeviceKeys, MAX_CHUNK_BYTES, ShellCipher, ShellEphemeralKeypair, ShellRole, sign_connect_proof,
+    sign_shell_open, sign_shell_ready, verify_shell_open, verify_shell_ready,
+};
 use compute_hub::{
     DeviceState, HubConfig, HubError, HubState, MockSessionVerifier, VerifiedSession, connect_pool,
     db, migrate, router, scheduler,
@@ -2896,4 +2900,420 @@ async fn unit10_wake_on_lan_relay_and_account_isolation() {
 
     let _ = ws_a1_peer.close(None).await;
     let _ = ws_a2_peer.close(None).await;
+}
+
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn unit11_opt_in_e2e_encrypted_shell_relay() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let _guard = db_guard().lock().await;
+    let (url, pool) = setup_clean_db().await;
+    let mut cfg = test_config(url, temp_cas_dir("unit11-shell"));
+    cfg.session_recheck_secs = 1;
+    let hub = start_hub_with_config(cfg, pool).await;
+
+    let acct1_caller = register_device(&hub.verifier, "tok-a1-cli", "acct-1", "cli-laptop");
+    let a1_node_keys = register_device(&hub.verifier, "tok-a1-node", "acct-1", "node-shell");
+    let _acct2_caller = register_device(&hub.verifier, "tok-a2-cli", "acct-2", "acct2-laptop");
+
+    // 1. Offline node -> 404 Not Found.
+    let ws_base = hub.base_url.replacen("http://", "ws://", 1);
+    let make_req = |token: &str, dev: &str| {
+        let mut req = format!("{ws_base}/v1/nodes/{dev}/shell")
+            .into_client_request()
+            .expect("ws req");
+        req.headers_mut().insert(
+            "Authorization",
+            format!("Bearer {token}").parse().expect("header"),
+        );
+        req
+    };
+
+    let offline_err = tokio_tungstenite::connect_async(make_req("tok-a1-cli", "node-shell"))
+        .await
+        .expect_err("offline node must fail");
+    match offline_err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        }
+        other => panic!("expected HTTP 404, got {other:?}"),
+    }
+
+    // Connect node-shell with allow_shell = false (default).
+    let (mut ws_node, _, _) = connect_and_auth_node(
+        &hub,
+        "tok-a1-node",
+        "acct-1",
+        "node-shell",
+        &a1_node_keys,
+        DeviceRole::Node,
+        ready_budget(true),
+        vec![],
+    )
+    .await;
+
+    // 2. Cross-account caller -> 404 Not Found.
+    let cross_err = tokio_tungstenite::connect_async(make_req("tok-a2-cli", "node-shell"))
+        .await
+        .expect_err("cross account must fail");
+    match cross_err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        }
+        other => panic!("expected HTTP 404, got {other:?}"),
+    }
+
+    // 3. Same-account caller when allow_shell == false -> 403 Forbidden.
+    let disabled_err = tokio_tungstenite::connect_async(make_req("tok-a1-cli", "node-shell"))
+        .await
+        .expect_err("disabled shell must return 403");
+    match disabled_err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        }
+        other => panic!("expected HTTP 403, got {other:?}"),
+    }
+
+    // 3b. Opt-in allow_shell = true but paused (sharing_enabled = false) -> 403 Forbidden.
+    let mut caps = ready_caps();
+    caps.allow_shell = true;
+    send_ws_msg(
+        &mut ws_node,
+        &NodeClientMessage::Heartbeat {
+            capabilities: caps.clone(),
+            active_budget: ready_budget(false),
+            active_leases: vec![],
+            device_name: Some("node-shell".into()),
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let paused_err = tokio_tungstenite::connect_async(make_req("tok-a1-cli", "node-shell"))
+        .await
+        .expect_err("paused node must reject shell with 403");
+    match paused_err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        }
+        other => panic!("expected HTTP 403, got {other:?}"),
+    }
+
+    // 4. Node advertises allow_shell = true + sharing_enabled = true -> E2E + mutual auth succeeds.
+    send_ws_msg(
+        &mut ws_node,
+        &NodeClientMessage::Heartbeat {
+            capabilities: caps,
+            active_budget: ready_budget(true),
+            active_leases: vec![],
+            device_name: Some("node-shell".into()),
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let (mut ws_cli, _) = tokio_tungstenite::connect_async(make_req("tok-a1-cli", "node-shell"))
+        .await
+        .expect("opt-in shell ws connect");
+
+    let client_kp = ShellEphemeralKeypair::generate().expect("client kp");
+    let client_pub = client_kp.public_b64();
+    let signed_at_unix = Utc::now().timestamp();
+    let image = Some("alpine:3.20".to_owned());
+    let client_signature_b64 = sign_shell_open(
+        &acct1_caller,
+        "acct-1",
+        "cli-laptop",
+        "node-shell",
+        &client_pub,
+        image.as_deref(),
+        signed_at_unix,
+    );
+    let open_json = serde_json::to_string(&ClientShellMessage::Open {
+        client_ephemeral_x25519_pub_b64: client_pub.clone(),
+        image,
+        signed_at_unix,
+        client_signature_b64,
+    })
+    .expect("ser open");
+    ws_cli
+        .send(Message::Text(open_json.into()))
+        .await
+        .expect("send open");
+
+    let node_open = tokio::time::timeout(Duration::from_secs(2), next_ws_msg(&mut ws_node))
+        .await
+        .expect("node receives ShellOpen");
+    let (session_id, client_pub_from_hub) = match node_open {
+        NodeServerMessage::ShellOpen {
+            session_id,
+            account_id,
+            requester_device_id,
+            client_ephemeral_x25519_pub_b64,
+            image,
+            signed_at_unix: ts,
+            client_signature_b64,
+        } => {
+            assert_eq!(account_id, "acct-1");
+            assert_eq!(requester_device_id, "cli-laptop");
+            assert_eq!(image.as_deref(), Some("alpine:3.20"));
+            verify_shell_open(
+                &acct1_caller.public().signing,
+                &account_id,
+                &requester_device_id,
+                "node-shell",
+                &client_ephemeral_x25519_pub_b64,
+                image.as_deref(),
+                ts,
+                &client_signature_b64,
+            )
+            .expect("node verifies client Ed25519 open signature");
+            (session_id, client_ephemeral_x25519_pub_b64)
+        }
+        other => panic!("expected ShellOpen, got {other:?}"),
+    };
+
+    let node_kp = ShellEphemeralKeypair::generate().expect("node kp");
+    let node_pub = node_kp.public_b64();
+    let node_signature_b64 = sign_shell_ready(
+        &a1_node_keys,
+        &session_id,
+        "acct-1",
+        "cli-laptop",
+        "node-shell",
+        &client_pub_from_hub,
+        &node_pub,
+        SandboxKind::Container,
+    );
+    let mut node_cipher =
+        ShellCipher::from_handshake(&session_id, ShellRole::Node, node_kp, &client_pub_from_hub)
+            .expect("node cipher");
+    send_ws_msg(
+        &mut ws_node,
+        &NodeClientMessage::ShellReady {
+            session_id: session_id.clone(),
+            node_ephemeral_x25519_pub_b64: node_pub,
+            sandbox: SandboxKind::Container,
+            node_signature_b64,
+        },
+    )
+    .await;
+
+    let ready_txt = loop {
+        match tokio::time::timeout(Duration::from_secs(2), ws_cli.next())
+            .await
+            .expect("cli ready")
+        {
+            Some(Ok(Message::Text(txt))) => break txt,
+            Some(Ok(Message::Ping(p))) => {
+                let _ = ws_cli.send(Message::Pong(p)).await;
+            }
+            other => panic!("expected Ready text, got {other:?}"),
+        }
+    };
+    let mut client_cipher =
+        match serde_json::from_str::<HubShellMessage>(&ready_txt).expect("parse") {
+            HubShellMessage::Ready {
+                session_id: sid,
+                node_ephemeral_x25519_pub_b64,
+                sandbox,
+                node_signature_b64,
+            } => {
+                assert_eq!(sid, session_id);
+                assert_eq!(sandbox, SandboxKind::Container);
+                verify_shell_ready(
+                    &a1_node_keys.public().signing,
+                    &sid,
+                    "acct-1",
+                    "cli-laptop",
+                    "node-shell",
+                    &client_pub,
+                    &node_ephemeral_x25519_pub_b64,
+                    sandbox,
+                    &node_signature_b64,
+                )
+                .expect("client verifies node Ed25519 ready signature");
+                assert!(
+                    verify_shell_ready(
+                        &acct1_caller.public().signing,
+                        &sid,
+                        "acct-1",
+                        "cli-laptop",
+                        "node-shell",
+                        &client_pub,
+                        &node_ephemeral_x25519_pub_b64,
+                        sandbox,
+                        &node_signature_b64,
+                    )
+                    .is_err(),
+                    "wrong node Ed25519 key must fail verification"
+                );
+                ShellCipher::from_handshake(
+                    &session_id,
+                    ShellRole::Client,
+                    client_kp,
+                    &node_ephemeral_x25519_pub_b64,
+                )
+                .expect("client cipher")
+            }
+            other => panic!("expected Ready, got {other:?}"),
+        };
+
+    // Encrypted ShellInput -> Node decrypts -> Encrypted ShellOutput -> Client decrypts.
+    let (in_seq, in_ct) = client_cipher
+        .encrypt_next(b"echo hello-hub\n")
+        .expect("encrypt input");
+    let input_json = serde_json::to_string(&ClientShellMessage::Input {
+        seq: in_seq,
+        ciphertext_b64: in_ct,
+    })
+    .expect("ser input");
+    ws_cli
+        .send(Message::Text(input_json.into()))
+        .await
+        .expect("send input");
+
+    let node_in = tokio::time::timeout(Duration::from_secs(2), next_ws_msg(&mut ws_node))
+        .await
+        .expect("node receives ShellInput");
+    match node_in {
+        NodeServerMessage::ShellInput {
+            session_id: sid,
+            seq,
+            ciphertext_b64,
+        } => {
+            assert_eq!(sid, session_id);
+            let plain = node_cipher.decrypt(seq, &ciphertext_b64).expect("node dec");
+            assert_eq!(plain, b"echo hello-hub\n");
+        }
+        other => panic!("expected ShellInput, got {other:?}"),
+    }
+
+    let (out_seq, out_ct) = node_cipher
+        .encrypt_next(b"hello-hub\n")
+        .expect("encrypt output");
+    send_ws_msg(
+        &mut ws_node,
+        &NodeClientMessage::ShellOutput {
+            session_id: session_id.clone(),
+            seq: out_seq,
+            ciphertext_b64: out_ct,
+        },
+    )
+    .await;
+
+    let out_txt = match tokio::time::timeout(Duration::from_secs(2), ws_cli.next())
+        .await
+        .expect("cli receives Output")
+    {
+        Some(Ok(Message::Text(txt))) => txt,
+        other => panic!("expected Output text, got {other:?}"),
+    };
+    match serde_json::from_str::<HubShellMessage>(&out_txt).expect("parse out") {
+        HubShellMessage::Output {
+            session_id: sid,
+            seq,
+            ciphertext_b64,
+        } => {
+            assert_eq!(sid, session_id);
+            let plain = client_cipher
+                .decrypt(seq, &ciphertext_b64)
+                .expect("cli dec");
+            assert_eq!(plain, b"hello-hub\n");
+        }
+        other => panic!("expected Output, got {other:?}"),
+    }
+
+    // Node emits ShellClosed -> Hub relays Closed to client.
+    send_ws_msg(
+        &mut ws_node,
+        &NodeClientMessage::ShellClosed {
+            session_id: session_id.clone(),
+            exit_code: Some(0),
+            reason: None,
+        },
+    )
+    .await;
+    let closed_txt = match tokio::time::timeout(Duration::from_secs(2), ws_cli.next())
+        .await
+        .expect("cli receives Closed")
+    {
+        Some(Ok(Message::Text(txt))) => txt,
+        other => panic!("expected Closed text, got {other:?}"),
+    };
+    assert_eq!(
+        serde_json::from_str::<HubShellMessage>(&closed_txt).expect("parse closed"),
+        HubShellMessage::Closed {
+            session_id,
+            exit_code: Some(0),
+            reason: None,
+        }
+    );
+    let _ = ws_cli.close(None).await;
+
+    // 5. Periodic caller session revocation re-check closes active shell WS.
+    let (mut ws_revoked, _) =
+        tokio_tungstenite::connect_async(make_req("tok-a1-cli", "node-shell"))
+            .await
+            .expect("connect second shell ws");
+    let kp2 = ShellEphemeralKeypair::generate().expect("kp2");
+    let pub2 = kp2.public_b64();
+    let ts2 = Utc::now().timestamp();
+    let sig2 = sign_shell_open(
+        &acct1_caller,
+        "acct-1",
+        "cli-laptop",
+        "node-shell",
+        &pub2,
+        None,
+        ts2,
+    );
+    ws_revoked
+        .send(Message::Text(
+            serde_json::to_string(&ClientShellMessage::Open {
+                client_ephemeral_x25519_pub_b64: pub2,
+                image: None,
+                signed_at_unix: ts2,
+                client_signature_b64: sig2,
+            })
+            .expect("ser2")
+            .into(),
+        ))
+        .await
+        .expect("send2");
+    let sid2 = match tokio::time::timeout(Duration::from_secs(2), next_ws_msg(&mut ws_node))
+        .await
+        .expect("open2")
+    {
+        NodeServerMessage::ShellOpen { session_id, .. } => session_id,
+        other => panic!("expected ShellOpen2, got {other:?}"),
+    };
+    hub.verifier.revoke("tok-a1-cli");
+    let revoked_msg = loop {
+        match tokio::time::timeout(Duration::from_secs(4), ws_revoked.next())
+            .await
+            .expect("revocation close timeout")
+        {
+            Some(Ok(Message::Text(txt))) => {
+                break serde_json::from_str::<HubShellMessage>(&txt).expect("parse revoke");
+            }
+            Some(Ok(Message::Ping(p))) => {
+                let _ = ws_revoked.send(Message::Pong(p)).await;
+            }
+            other => panic!("expected unauthorized error frame, got {other:?}"),
+        }
+    };
+    match revoked_msg {
+        HubShellMessage::Error { error } => assert_eq!(error.code, "unauthorized"),
+        other => panic!("expected unauthorized Error, got {other:?}"),
+    }
+    let node_close = tokio::time::timeout(Duration::from_secs(2), next_ws_msg(&mut ws_node))
+        .await
+        .expect("node receives ShellClose on revocation");
+    assert_eq!(
+        node_close,
+        NodeServerMessage::ShellClose { session_id: sid2 }
+    );
+
+    let _ = ws_node.close(None).await;
 }

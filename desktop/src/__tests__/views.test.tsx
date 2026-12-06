@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { App, SIDEBAR_WIDTH_KEY } from "../App";
+import { TerminalDrawer } from "../components/TerminalDrawer";
 import { bridge, isDemoPreview, isTauriRuntime } from "../lib/bridge";
 import { FleetView } from "../views/FleetView";
 import { JobsView, parseCommandArgs } from "../views/JobsView";
@@ -121,7 +122,7 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     const cols = Array.from(table.querySelectorAll("colgroup col")).map((col) =>
       (col as HTMLElement).style.width || "auto",
     );
-    expect(cols).toEqual(["auto", "96px", "auto", "auto", "auto", "248px"]);
+    expect(cols).toEqual(["auto", "84px", "auto", "auto", "auto", "286px"]);
     const headers = within(table)
       .getAllByRole("columnheader")
       .map((th) => th.textContent);
@@ -1743,5 +1744,204 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("gates Shell button on Ready + allow_shell, displays Local Hard Ceiling shell status, and drives TerminalDrawer", async () => {
+    const allowedDaemon = makeDaemonStatus({
+      ceiling: {
+        ...makeDaemonStatus().ceiling,
+        allow_shell: true,
+      },
+      capabilities: {
+        ...makeDaemonStatus().capabilities,
+        allow_shell: true,
+      },
+    });
+    const mvBridge = makeMockBridge(allowedDaemon);
+    const { unmount: unmountMachine } = render(
+      <MachineView daemon={allowedDaemon} onDaemonChange={vi.fn()} bridgeApi={mvBridge} />,
+    );
+    expect(screen.getByText(/Shell allowed/i)).toBeInTheDocument();
+    unmountMachine();
+
+    const fleetBridge = makeMockBridge(allowedDaemon);
+    let emitOut: ((ev: { session_id: string; data: string }) => void) | null = null;
+    vi.mocked(fleetBridge.onShellOutput).mockImplementation(async (cb) => {
+      emitOut = cb;
+      return () => {
+        emitOut = null;
+      };
+    });
+    vi.mocked(fleetBridge.openShellSession).mockResolvedValue({
+      session_id: "sh_ui_1",
+      device_id: "node_shell_ok",
+      sandbox: "container",
+    });
+    vi.mocked(fleetBridge.sendShellInput).mockImplementation(async (sid, data) => {
+      emitOut?.({ session_id: sid, data: `out:${data}` });
+    });
+    vi.mocked(fleetBridge.listFleetNodes).mockResolvedValue({
+      nodes: [
+        {
+          device_id: "node_shell_ok",
+          name: "opt-in-box",
+          role: "node",
+          status: "ready",
+          capabilities: { ...allowedDaemon.capabilities, allow_shell: true },
+          budget: allowedDaemon.active_budget,
+        },
+        {
+          device_id: "node_shell_off",
+          name: "locked-box",
+          role: "node",
+          status: "ready",
+          capabilities: { ...allowedDaemon.capabilities, allow_shell: false },
+          budget: allowedDaemon.active_budget,
+        },
+        {
+          device_id: "node_shell_paused",
+          name: "paused-box",
+          role: "node",
+          status: "paused",
+          capabilities: { ...allowedDaemon.capabilities, allow_shell: true },
+          budget: allowedDaemon.active_budget,
+        },
+      ],
+    });
+
+    render(<FleetView daemon={allowedDaemon} bridgeApi={fleetBridge} />);
+    const shellBtn = await screen.findByRole("button", { name: "Shell opt-in-box" });
+    expect(shellBtn).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Shell locked-box" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Shell paused-box" })).not.toBeInTheDocument();
+
+    await userEvent.click(shellBtn);
+    const dialog = await screen.findByRole("dialog", { name: /Remote shell — opt-in-box/i });
+    expect(within(dialog).getByText("X25519 + XChaCha20")).toBeInTheDocument();
+    expect(within(dialog).getByText("Container")).toBeInTheDocument();
+    expect(fleetBridge.openShellSession).toHaveBeenCalledWith("node_shell_ok");
+
+    const cmdInput = within(dialog).getByLabelText("Shell command");
+    await userEvent.type(cmdInput, "uname -a{Enter}");
+    expect(fleetBridge.sendShellInput).toHaveBeenCalledWith("sh_ui_1", "uname -a\n");
+    const outputEl = within(dialog).getByLabelText("Terminal output");
+    expect(outputEl).toHaveTextContent("$ uname -a");
+    expect(outputEl).toHaveTextContent("out:uname -a");
+
+    // ArrowUp recalls previous command; Clear clears transcript; Disconnect closes session.
+    fireEvent.keyDown(cmdInput, { key: "ArrowUp" });
+    expect(cmdInput).toHaveValue("uname -a");
+    fireEvent.keyDown(cmdInput, { key: "ArrowDown" });
+    expect(cmdInput).toHaveValue("");
+
+    await userEvent.click(within(dialog).getByRole("button", { name: "Clear" }));
+    expect(outputEl).not.toHaveTextContent("out:uname -a");
+
+    await userEvent.click(within(dialog).getByRole("button", { name: "Disconnect" }));
+    expect(fleetBridge.closeShellSession).toHaveBeenCalledWith("sh_ui_1");
+    expect(screen.queryByRole("dialog", { name: /Remote shell/i })).not.toBeInTheDocument();
+  });
+
+  it("TerminalDrawer buffers early output, allows retry after transient send errors, respects Escape + Cmd-K guard, and caps transcript at 256 KiB", async () => {
+    const allowedDaemon = makeDaemonStatus({
+      ceiling: {
+        ...makeDaemonStatus().ceiling,
+        allow_shell: true,
+      },
+      capabilities: {
+        ...makeDaemonStatus().capabilities,
+        allow_shell: true,
+      },
+    });
+    const drawerBridge = makeMockBridge(allowedDaemon);
+    let emitOut: ((ev: { session_id: string; data: string }) => void) | null = null;
+    vi.mocked(drawerBridge.onShellOutput).mockImplementation(async (cb) => {
+      emitOut = cb;
+      return () => {
+        emitOut = null;
+      };
+    });
+
+    let resolveOpen!: (v: {
+      session_id: string;
+      device_id: string;
+      sandbox: "container" | "process";
+    }) => void;
+    vi.mocked(drawerBridge.openShellSession).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveOpen = resolve;
+        }),
+    );
+
+    const onClose = vi.fn();
+    render(
+      <TerminalDrawer
+        node={{
+          device_id: "node_shell_ok",
+          name: "opt-in-box",
+          role: "node",
+          status: "ready",
+          capabilities: { ...allowedDaemon.capabilities, allow_shell: true },
+          budget: allowedDaemon.active_budget,
+        }}
+        bridgeApi={drawerBridge}
+        onClose={onClose}
+      />,
+    );
+
+    // Emit early output before openShellSession resolves -> must be buffered and flushed once ready.
+    await waitFor(() => expect(emitOut).not.toBeNull());
+    act(() => {
+      emitOut?.({ session_id: "sh_early_1", data: "welcome-banner\n" });
+    });
+    await act(async () => {
+      resolveOpen({
+        session_id: "sh_early_1",
+        device_id: "node_shell_ok",
+        sandbox: "container",
+      });
+    });
+
+    const outputEl = await screen.findByLabelText("Terminal output");
+    await waitFor(() => expect(outputEl).toHaveTextContent("welcome-banner"));
+
+    // Transient sendShellInput failure shows alert without permanently locking the input/Send button.
+    vi.mocked(drawerBridge.sendShellInput)
+      .mockRejectedValueOnce(new Error("transient relay drop"))
+      .mockResolvedValueOnce(undefined);
+
+    const cmdInput = screen.getByLabelText("Shell command");
+    await userEvent.type(cmdInput, "ls{Enter}");
+    expect(await screen.findByRole("alert")).toHaveTextContent("transient relay drop");
+    expect(cmdInput).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
+
+    await userEvent.type(cmdInput, "pwd{Enter}");
+    await waitFor(() =>
+      expect(drawerBridge.sendShellInput).toHaveBeenLastCalledWith("sh_early_1", "pwd\n"),
+    );
+
+    // 256 KiB cap trims older transcript bytes while retaining latest tail.
+    const bigChunk = "x".repeat(260 * 1024);
+    act(() => {
+      emitOut?.({ session_id: "sh_early_1", data: `${bigChunk}TAIL_MARKER` });
+    });
+    await waitFor(() => {
+      const txt = outputEl.textContent ?? "";
+      expect(txt.length).toBeLessThanOrEqual(256 * 1024);
+      expect(txt.endsWith("TAIL_MARKER")).toBe(true);
+    });
+
+    // Escape does not close drawer when Cmd-K backdrop is open or defaultPrevented.
+    const cmdkBackdrop = document.createElement("div");
+    cmdkBackdrop.className = "cmdk-backdrop";
+    document.body.appendChild(cmdkBackdrop);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).not.toHaveBeenCalled();
+    cmdkBackdrop.remove();
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

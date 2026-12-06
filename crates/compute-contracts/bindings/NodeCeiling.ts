@@ -5,4 +5,4 @@ import type { SandboxKind } from "./SandboxKind";
 /**
  * Hard local limits configured in `node-policy.toml`. Remote callers cannot raise these.
  */
-export type NodeCeiling = { schema_version: number, max_cpu_cores: number, max_cpu_percent: number, max_memory_bytes: number, gpu_enabled: boolean, max_vram_bytes: number, max_storage_bytes: number, min_free_disk_bytes: number, max_job_scratch_bytes: number, allowed_politeness_modes: Array<PolitenessMode>, max_sandbox: SandboxKind, allow_bridge_network: boolean, max_job_timeout_secs: number, max_concurrent_leases: number, };
+export type NodeCeiling = { schema_version: number, max_cpu_cores: number, max_cpu_percent: number, max_memory_bytes: number, gpu_enabled: boolean, max_vram_bytes: number, max_storage_bytes: number, min_free_disk_bytes: number, max_job_scratch_bytes: number, allowed_politeness_modes: Array<PolitenessMode>, max_sandbox: SandboxKind, allow_bridge_network: boolean, max_job_timeout_secs: number, max_concurrent_leases: number, allow_shell: boolean, };

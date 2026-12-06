@@ -76,7 +76,9 @@ describe("theme switching across Light, Dark, Dim, and System", () => {
     render(<App bridgeApi={bridgeApi} />);
 
     await userEvent.click(screen.getByRole("button", { name: /^Settings$/i }));
-    await userEvent.click(screen.getByRole("tab", { name: "Appearance" }));
+    const appearanceBtn = screen.getByRole("button", { name: "Appearance" });
+    await userEvent.click(appearanceBtn);
+    expect(appearanceBtn).toHaveAttribute("aria-current", "true");
 
     const themeGroup = screen.getByRole("group", { name: "Theme" });
     await userEvent.click(within(themeGroup).getByRole("button", { name: "Light" }));

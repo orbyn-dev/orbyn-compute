@@ -149,7 +149,12 @@ async fn submit_job(
     if is_new {
         let _ = state
             .cas
-            .touch_chunks(&state.pool, &session.account_id, &touch_hashes)
+            .touch_chunks(
+                &state.pool,
+                &session.account_id,
+                Some(&resp.job_id),
+                &touch_hashes,
+            )
             .await;
         state.notify_scheduler();
         Ok((StatusCode::CREATED, Json(resp)))

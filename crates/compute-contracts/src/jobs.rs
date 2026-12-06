@@ -176,9 +176,9 @@ pub struct ShardSpec {
     pub estimated_ms: u64,
     pub max_attempts: u32,
     pub constraints: ShardConstraints,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub use_action_cache: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub action_key_hash: String,
 }
 

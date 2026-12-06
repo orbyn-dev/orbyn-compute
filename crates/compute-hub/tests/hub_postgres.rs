@@ -1645,3 +1645,322 @@ async fn list_jobs_action_cache_and_load_parent_outputs_enforce_e2e_invariants()
     let _ = ws1.close(None).await;
     let _ = ws2.close(None).await;
 }
+
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn action_cache_hit_extends_ttl_on_all_scoped_chunks_and_expired_cas_is_skipped() {
+    let _guard = db_guard().lock().await;
+    let (url, pool) = setup_clean_db().await;
+    let hub = start_hub_with_config(
+        test_config(url, temp_cas_dir("unit4-scoped-ttl")),
+        pool.clone(),
+    )
+    .await;
+    let client = reqwest::Client::new();
+
+    let _sub1 = register_device(&hub.verifier, "tok-sub1", "acct-1", "laptop-1");
+    let n1_keys = register_device(&hub.verifier, "tok-n1", "acct-1", "n1");
+    let (mut ws1, _, _) = connect_and_auth_node(
+        &hub,
+        "tok-n1",
+        "acct-1",
+        "n1",
+        &n1_keys,
+        DeviceRole::Node,
+        ready_budget(true),
+        vec![],
+    )
+    .await;
+
+    let job1_id = "job-scoped-ttl-src".to_string();
+    let manifest_hex = "d".repeat(64);
+    let chunk_hex = "e".repeat(64);
+    hub.state
+        .cas
+        .put_chunk_in_scope(&pool, "acct-1", Some(&job1_id), &manifest_hex, b"manifest")
+        .await
+        .expect("put scoped manifest");
+    hub.state
+        .cas
+        .put_chunk_in_scope(&pool, "acct-1", Some(&job1_id), &chunk_hex, b"chunk-bytes")
+        .await
+        .expect("put scoped chunk");
+
+    let make_req = |explicit_job_id: Option<&str>| SubmitJobRequest {
+        job: JobSpec {
+            job_id: explicit_job_id.unwrap_or_default().to_owned(),
+            kind: JobKind::Single,
+            priority: JobPriority::Batch,
+            queue_timeout_secs: 30,
+            wrapped_key_recipients: vec!["laptop-1".into(), "n1".into()],
+            shards: vec![ShardSpec {
+                shard_id: "s1".into(),
+                shard_index: 0,
+                use_action_cache: true,
+                action_key_hash: "act-scoped-ttl-v1".into(),
+                ..ShardSpec::default()
+            }],
+            ..JobSpec::default()
+        },
+        wrapped_keys: vec![
+            WrappedKeyEnvelope {
+                device_id: "laptop-1".into(),
+                ephemeral_public: "ZXBo".into(),
+                ciphertext: "ct-laptop-1".into(),
+                sender_signing_key: "c2s".into(),
+                signature: "c2ln".into(),
+            },
+            WrappedKeyEnvelope {
+                device_id: "n1".into(),
+                ephemeral_public: "ZXBo".into(),
+                ciphertext: "ct-n1".into(),
+                sender_signing_key: "c2s".into(),
+                signature: "c2ln".into(),
+            },
+        ],
+        sealed_manifest: "bWFuaWZlc3Q".into(),
+    };
+
+    let sub1_resp: SubmitJobResponse = client
+        .post(format!("{}/v1/jobs", hub.base_url))
+        .bearer_auth("tok-sub1")
+        .json(&make_req(Some(&job1_id)))
+        .send()
+        .await
+        .expect("submit job1")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(sub1_resp.job_id, job1_id);
+
+    let lease = match next_ws_msg(&mut ws1).await {
+        NodeServerMessage::LeaseAssign { lease, .. } => lease,
+        other => panic!("unexpected ws1 msg: {other:?}"),
+    };
+    db::update_shard_progress(
+        &pool,
+        "n1",
+        &job1_id,
+        "s1",
+        lease.lease_id,
+        ShardState::Staging,
+    )
+    .await
+    .expect("staging");
+    db::update_shard_progress(
+        &pool,
+        "n1",
+        &job1_id,
+        "s1",
+        lease.lease_id,
+        ShardState::Running,
+    )
+    .await
+    .expect("running");
+    db::complete_shard(
+        &pool,
+        "n1",
+        &job1_id,
+        "s1",
+        lease.lease_id,
+        Some(CasDigest {
+            blake3_hex: manifest_hex.clone(),
+            size_bytes: 8,
+        }),
+        25,
+    )
+    .await
+    .expect("complete");
+
+    // Backdate BOTH scoped CAS rows (manifest root AND chunk) so they are alive (< 6 days, > 0).
+    sqlx::query(
+        "UPDATE cas_scoped_objects
+         SET expires_at = now() + interval '1 hour'
+         WHERE account_id = 'acct-1' AND scope_id = $1",
+    )
+    .bind(&job1_id)
+    .execute(&pool)
+    .await
+    .expect("backdate scoped cas");
+
+    // Submitting a cache-hitting job must extend TTL on BOTH manifest root and chunk rows!
+    let sub2_resp: SubmitJobResponse = client
+        .post(format!("{}/v1/jobs", hub.base_url))
+        .bearer_auth("tok-sub1")
+        .json(&make_req(None))
+        .send()
+        .await
+        .expect("submit job2")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(sub2_resp.state, JobState::Completed);
+    assert!(sub2_resp.shards[0].cache_hit);
+
+    let extended_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM cas_scoped_objects
+         WHERE account_id = 'acct-1'
+           AND scope_id = $1
+           AND blake3_hash = ANY($2)
+           AND expires_at > now() + interval '6 days'",
+    )
+    .bind(&job1_id)
+    .bind(vec![manifest_hex.clone(), chunk_hex.clone()])
+    .fetch_one(&pool)
+    .await
+    .expect("count extended");
+    assert_eq!(
+        extended_count, 2,
+        "both manifest root and scoped chunk must have extended TTL"
+    );
+
+    // Backdate scoped chunk to 1 hour again and verify touch_chunks(Some(&job1_id), ..) extends it.
+    sqlx::query(
+        "UPDATE cas_scoped_objects
+         SET expires_at = now() + interval '1 hour'
+         WHERE account_id = 'acct-1' AND scope_id = $1 AND blake3_hash = $2",
+    )
+    .bind(&job1_id)
+    .bind(&chunk_hex)
+    .execute(&pool)
+    .await
+    .expect("backdate chunk");
+    hub.state
+        .cas
+        .touch_chunks(
+            &pool,
+            "acct-1",
+            Some(&job1_id),
+            std::slice::from_ref(&chunk_hex),
+        )
+        .await
+        .expect("touch scoped chunks");
+    let chunk_extended: bool = sqlx::query_scalar(
+        "SELECT expires_at > now() + interval '6 days'
+         FROM cas_scoped_objects
+         WHERE account_id = 'acct-1' AND scope_id = $1 AND blake3_hash = $2",
+    )
+    .bind(&job1_id)
+    .bind(&chunk_hex)
+    .fetch_one(&pool)
+    .await
+    .expect("check touch_chunks");
+    assert!(chunk_extended, "touch_chunks must refresh scoped objects");
+
+    // Expire chunk in DB without running sweeper -> find_missing_in_scope & get_chunk_in_scope must skip it.
+    sqlx::query(
+        "UPDATE cas_scoped_objects
+         SET expires_at = now() - interval '1 second'
+         WHERE account_id = 'acct-1' AND scope_id = $1 AND blake3_hash = $2",
+    )
+    .bind(&job1_id)
+    .bind(&chunk_hex)
+    .execute(&pool)
+    .await
+    .expect("expire chunk");
+    let missing = hub
+        .state
+        .cas
+        .find_missing_in_scope(
+            &pool,
+            "acct-1",
+            Some(&job1_id),
+            std::slice::from_ref(&chunk_hex),
+        )
+        .await
+        .expect("find_missing");
+    assert_eq!(missing, vec![chunk_hex.clone()]);
+    let get_res = hub
+        .state
+        .cas
+        .get_chunk_in_scope(&pool, "acct-1", Some(&job1_id), &chunk_hex)
+        .await;
+    assert!(
+        matches!(get_res, Err(compute_hub::HubError::NotFound)),
+        "expired scoped chunk must not be served before sweeper runs"
+    );
+
+    let _ = ws1.close(None).await;
+}
+
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn submit_job_rejects_unsafe_job_id_and_shard_id() {
+    let _guard = db_guard().lock().await;
+    let (url, pool) = setup_clean_db().await;
+    let hub = start_hub_with_config(
+        test_config(url, temp_cas_dir("unit4-unsafe-ids")),
+        pool.clone(),
+    )
+    .await;
+    let client = reqwest::Client::new();
+
+    let _sub = register_device(&hub.verifier, "tok-sub", "acct-1", "laptop-1");
+    let n1_keys = register_device(&hub.verifier, "tok-n1", "acct-1", "n1");
+    let (mut ws1, _, _) = connect_and_auth_node(
+        &hub,
+        "tok-n1",
+        "acct-1",
+        "n1",
+        &n1_keys,
+        DeviceRole::Node,
+        ready_budget(true),
+        vec![],
+    )
+    .await;
+
+    let base_req = |job_id: &str, shard_id: &str| SubmitJobRequest {
+        job: JobSpec {
+            job_id: job_id.to_owned(),
+            kind: JobKind::Single,
+            priority: JobPriority::Batch,
+            queue_timeout_secs: 30,
+            wrapped_key_recipients: vec!["n1".into()],
+            shards: vec![ShardSpec {
+                shard_id: shard_id.to_owned(),
+                ..ShardSpec::default()
+            }],
+            ..JobSpec::default()
+        },
+        wrapped_keys: vec![WrappedKeyEnvelope {
+            device_id: "n1".into(),
+            ephemeral_public: "ZXBo".into(),
+            ciphertext: "ct-n1".into(),
+            sender_signing_key: "c2s".into(),
+            signature: "c2ln".into(),
+        }],
+        sealed_manifest: "bWFuaWZlc3Q".into(),
+    };
+
+    for bad_job in ["../escape", "a/b", "a:b", ".."] {
+        let resp = client
+            .post(format!("{}/v1/jobs", hub.base_url))
+            .bearer_auth("tok-sub")
+            .json(&base_req(bad_job, "s1"))
+            .send()
+            .await
+            .expect("send bad job");
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "expected 400 for bad job_id {bad_job:?}"
+        );
+    }
+
+    for bad_shard in ["", "../escape", "a/b", "a:b", ".."] {
+        let resp = client
+            .post(format!("{}/v1/jobs", hub.base_url))
+            .bearer_auth("tok-sub")
+            .json(&base_req("", bad_shard))
+            .send()
+            .await
+            .expect("send bad shard");
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "expected 400 for bad shard_id {bad_shard:?}"
+        );
+    }
+
+    let _ = ws1.close(None).await;
+}

@@ -707,11 +707,13 @@ pub fn parse_shard_arg(raw: &str, default_index: usize) -> Result<(String, Vec<S
     if let Some((lhs, rhs)) = trimmed.split_once('=') {
         let id = lhs.trim();
         let rhs_trim = rhs.trim();
-        // Only treat `lhs=rhs` as `id=command` if `id` is a valid shard token without whitespace or slashes.
+        // Only treat `lhs=rhs` as `id=command` if `id` is a valid shard token without whitespace or unsafe path characters.
         if !id.is_empty()
             && !id.chars().any(char::is_whitespace)
             && !id.contains('/')
             && !id.contains('\\')
+            && !id.contains(':')
+            && !id.contains('\0')
             && id != "."
             && id != ".."
         {
@@ -943,5 +945,13 @@ mod tests {
         assert!(split_command_words("echo 'unclosed").is_err());
         assert!(parse_edge_arg("A-B").is_err());
         assert!(parse_edge_arg("->B").is_err());
+        assert_eq!(
+            parse_shard_arg("a:b=echo hi", 3).expect("colon lhs falls back to command"),
+            ("shard-3".into(), vec!["a:b=echo".into(), "hi".into()])
+        );
+        assert_eq!(
+            parse_shard_arg("a\0b=echo hi", 4).expect("nul lhs falls back to command"),
+            ("shard-4".into(), vec!["a\0b=echo".into(), "hi".into()])
+        );
     }
 }

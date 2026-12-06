@@ -960,7 +960,9 @@ async fn dag_failure_policies_fail_fast_vs_continue_on_error() {
             match req.shard_id.as_str() {
                 "fail_shard" => {
                     // Wait until slow_sibling has actually started executing before failing.
-                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    tokio::time::timeout(Duration::from_secs(5), slow_started_tx.notified())
+                        .await
+                        .expect("slow_sibling should start within 5s");
                     Ok(RunOutcome::Failed {
                         kind: ShardFailureKind::NonZeroExit,
                         exit_code: Some(17),

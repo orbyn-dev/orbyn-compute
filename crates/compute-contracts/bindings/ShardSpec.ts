@@ -4,4 +4,4 @@ import type { ShardConstraints } from "./ShardConstraints";
 /**
  * Specification of a single execution shard within a job.
  */
-export type ShardSpec = { shard_id: string, shard_index: number, shard_key_hash: string, estimated_ms: number, max_attempts: number, constraints: ShardConstraints, use_action_cache: boolean, action_key_hash: string, };
+export type ShardSpec = { shard_id: string, shard_index: number, shard_key_hash: string, estimated_ms: number, max_attempts: number, constraints: ShardConstraints, use_action_cache?: boolean, action_key_hash?: string, };

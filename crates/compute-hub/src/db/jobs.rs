@@ -127,6 +127,9 @@ fn validate_submission_keys(
     job: &JobSpec,
     wrapped_keys: &[WrappedKeyEnvelope],
 ) -> Result<(), HubError> {
+    crate::cas::validate_scope_id(&job.job_id).map_err(|_| {
+        HubError::BadRequest("job_id must be 1..=128 ASCII [A-Za-z0-9_-] characters".into())
+    })?;
     if job.wrapped_key_recipients.is_empty() {
         return Err(HubError::BadRequest(
             "wrapped_key_recipients must name at least one trusted device".into(),
@@ -140,8 +143,13 @@ fn validate_submission_keys(
             )));
         }
     }
-    if job.shards.iter().any(|s| s.shard_id.trim().is_empty()) {
-        return Err(HubError::BadRequest("shard_id cannot be empty".into()));
+    for shard in &job.shards {
+        crate::cas::validate_scope_id(&shard.shard_id).map_err(|_| {
+            HubError::BadRequest(format!(
+                "shard_id `{}` must be 1..=128 ASCII [A-Za-z0-9_-] characters",
+                shard.shard_id
+            ))
+        })?;
     }
     Ok(())
 }
@@ -163,7 +171,7 @@ pub async fn submit_job(
     let mut job = req.job;
     job.account_id = account_id.to_owned();
     job.submitter_device_id = submitter_device_id.to_owned();
-    if job.job_id.trim().is_empty() {
+    if job.job_id.is_empty() {
         job.job_id = Uuid::now_v7().to_string();
     }
 
@@ -587,4 +595,66 @@ pub async fn get_job_logs(
         next_cursor: if has_more { last_id } else { None },
         has_more,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use compute_contracts::ShardSpec;
+
+    fn valid_job() -> (JobSpec, Vec<WrappedKeyEnvelope>) {
+        let job = JobSpec {
+            job_id: "job_123-abc".into(),
+            wrapped_key_recipients: vec!["dev-1".into()],
+            shards: vec![ShardSpec {
+                shard_id: "shard_0-a".into(),
+                ..ShardSpec::default()
+            }],
+            ..JobSpec::default()
+        };
+        let keys = vec![WrappedKeyEnvelope {
+            device_id: "dev-1".into(),
+            ..WrappedKeyEnvelope::default()
+        }];
+        (job, keys)
+    }
+
+    #[test]
+    fn validate_submission_keys_rejects_unsafe_job_and_shard_ids() {
+        let (ok_job, keys) = valid_job();
+        assert!(validate_submission_keys(&ok_job, &keys).is_ok());
+
+        for bad in [
+            "",
+            "../escape",
+            "a/b",
+            "a\\b",
+            "a:b",
+            "a\0b",
+            ".",
+            "..",
+            "has space",
+            "a.b",
+        ] {
+            let mut bad_job = ok_job.clone();
+            bad_job.job_id = bad.into();
+            assert!(
+                matches!(
+                    validate_submission_keys(&bad_job, &keys),
+                    Err(HubError::BadRequest(_))
+                ),
+                "expected BadRequest for job_id {bad:?}"
+            );
+
+            let mut bad_shard = ok_job.clone();
+            bad_shard.shards[0].shard_id = bad.into();
+            assert!(
+                matches!(
+                    validate_submission_keys(&bad_shard, &keys),
+                    Err(HubError::BadRequest(_))
+                ),
+                "expected BadRequest for shard_id {bad:?}"
+            );
+        }
+    }
 }

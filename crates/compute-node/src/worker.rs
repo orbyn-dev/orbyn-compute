@@ -1087,6 +1087,9 @@ impl WorkerRuntime {
         parent_outputs: &[ShardOutputRef],
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<LeaseExecutionOutcome, NodeError> {
+        validate_single_segment(&lease.job_id)?;
+        validate_single_segment(&lease.shard_id)?;
+
         self.outgoing.push(NodeClientMessage::ShardProgress {
             job_id: lease.job_id.clone(),
             shard_id: lease.shard_id.clone(),
@@ -3652,5 +3655,90 @@ mod tests {
         populate_action_key_hashes(&mut shards, &edges, &cmds, &"0".repeat(64)).expect("hash v2");
         assert_ne!(shards[1].action_key_hash, shards_v1[1].action_key_hash);
         assert_ne!(shards[0].action_key_hash, shards_v1[0].action_key_hash);
+    }
+
+    #[tokio::test]
+    async fn execute_leased_shard_rejects_unsafe_job_and_shard_ids_before_touching_workspace() {
+        let dir = std::env::temp_dir().join(format!("orbyn-worker-seg-{}", Uuid::new_v4()));
+        let work_root = dir.join("work");
+        std::fs::create_dir_all(&work_root).expect("create work_root");
+        let sentinel = dir.join("sentinel.txt");
+        std::fs::write(&sentinel, b"keep").expect("write sentinel");
+
+        let policy_path = dir.join("node-policy.toml");
+        let mut policy = default_policy(dir.to_string_lossy());
+        policy.role = DeviceRole::Node;
+        policy.sharing_enabled = true;
+        policy.active_budget.sharing_enabled = true;
+        let policy_mgr = PolicyManager::from_policy(policy_path, policy).expect("policy");
+        let cache = CasStore::open(&dir).expect("cache");
+        let cas = Arc::new(MemoryCas::default());
+        let worker_keys = DeviceKeys::generate().expect("worker");
+        let identity = test_identity(&worker_keys, "http://127.0.0.1:18080");
+        let peer_keys = Arc::new(StaticPeerResolver::default());
+        let runner = Arc::new(FakeRunner::new(FakeRunPlan::default()));
+        let runtime = WorkerRuntime::new(
+            identity,
+            policy_mgr,
+            cache,
+            cas,
+            peer_keys,
+            runner,
+            WorkerConfig::default(),
+            work_root.clone(),
+        );
+
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        for (bad_job_id, bad_shard_id) in [
+            ("../escape", "s1"),
+            ("j1", "../escape"),
+            ("a/b", "s1"),
+            ("j1", "a/b"),
+            ("a:b", "s1"),
+            ("j1", "a:b"),
+            ("", "s1"),
+            ("j1", ""),
+        ] {
+            let lease = LeaseGrant {
+                lease_id: 1,
+                job_id: bad_job_id.into(),
+                shard_id: bad_shard_id.into(),
+                device_id: "node-1".into(),
+                attempt: 1,
+                ttl_secs: 30,
+                issued_at_unix_ms: 0,
+                expires_at_unix_ms: 30_000,
+            };
+            let err = runtime
+                .execute_leased_shard(
+                    &lease,
+                    &JobSpec::default(),
+                    &ShardSpec::default(),
+                    &WrappedKeyEnvelope::default(),
+                    "",
+                    &[],
+                    cancel_rx.clone(),
+                )
+                .await
+                .err()
+                .expect("unsafe lease ids must fail");
+            assert!(
+                matches!(err, NodeError::InvalidInput(_)),
+                "expected InvalidInput for ({bad_job_id:?}, {bad_shard_id:?}), got {err:?}"
+            );
+        }
+
+        assert!(
+            sentinel.exists(),
+            "sentinel outside work_root must stay intact"
+        );
+        assert!(
+            std::fs::read_dir(&work_root)
+                .expect("read work_root")
+                .next()
+                .is_none(),
+            "no workspace directory should be created for invalid IDs"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

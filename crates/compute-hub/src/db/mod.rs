@@ -565,11 +565,10 @@ pub async fn resolve_ready_action_cache_hits_in_tx(
                 sqlx::query(
                     "UPDATE cas_scoped_objects
                      SET expires_at = GREATEST(expires_at, now() + interval '7 days')
-                     WHERE account_id = $1 AND scope_id = $2 AND blake3_hash = $3",
+                     WHERE account_id = $1 AND scope_id = $2",
                 )
                 .bind(account_id)
                 .bind(&source_job_id)
-                .bind(&digest.blake3_hex)
                 .execute(&mut **tx)
                 .await?;
                 sqlx::query(

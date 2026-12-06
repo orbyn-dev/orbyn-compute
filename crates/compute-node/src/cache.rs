@@ -1,6 +1,6 @@
 //! Local content-addressed blob cache with BLAKE3 verification, host disk guard, and LRU GC.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -36,7 +36,7 @@ struct BlobMeta {
 #[derive(Debug, Default)]
 struct CacheIndex {
     blobs: HashMap<String, BlobMeta>,
-    pinned: HashSet<String>,
+    pinned: HashMap<String, usize>,
     used_bytes: u64,
     seq: u64,
 }
@@ -245,7 +245,8 @@ impl CasStore {
             .index
             .lock()
             .map_err(|_| NodeError::Ipc("CAS index lock poisoned".into()))?;
-        guard.pinned.insert(blake3_hex.to_string());
+        let count = guard.pinned.entry(blake3_hex.to_string()).or_insert(0);
+        *count = count.saturating_add(1);
         Ok(())
     }
 
@@ -255,7 +256,13 @@ impl CasStore {
             .index
             .lock()
             .map_err(|_| NodeError::Ipc("CAS index lock poisoned".into()))?;
-        guard.pinned.remove(blake3_hex);
+        if let Some(count) = guard.pinned.get_mut(blake3_hex) {
+            if *count <= 1 {
+                guard.pinned.remove(blake3_hex);
+            } else {
+                *count -= 1;
+            }
+        }
         Ok(())
     }
 
@@ -331,7 +338,7 @@ impl CasStore {
             let mut list: Vec<(u64, String, u64)> = guard
                 .blobs
                 .iter()
-                .filter(|(hex, _)| !guard.pinned.contains(*hex))
+                .filter(|(hex, _)| !guard.pinned.contains_key(*hex))
                 .map(|(hex, meta)| (meta.last_used_seq, hex.clone(), meta.size_bytes))
                 .collect();
             list.sort_by_key(|(seq, _, _)| *seq);
@@ -499,6 +506,50 @@ mod tests {
         let mut sorted_copy = warm.clone();
         sorted_copy.sort();
         assert_eq!(warm, sorted_copy, "warm_digests must be sorted lexically");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn double_pin_single_unpin_keeps_blob_protected_from_lru_eviction() {
+        let dir = temp_dir();
+        let probe = Arc::new(MockDiskProbe {
+            free: AtomicU64::new(100_000),
+        });
+        let store = CasStore::open_with_probe(&dir, probe).expect("open");
+
+        let b1 = vec![1u8; 100];
+        let h1 = blake3::hash(&b1).to_hex().to_string();
+        let b2 = vec![2u8; 100];
+        let h2 = blake3::hash(&b2).to_hex().to_string();
+        let b3 = vec![3u8; 100];
+        let h3 = blake3::hash(&b3).to_hex().to_string();
+
+        store.put_verified(&h1, &b1, 200).expect("put 1");
+        store.put_verified(&h2, &b2, 200).expect("put 2");
+
+        // Two concurrent shards pin h1; one finishes and unpins h1.
+        store.pin(&h1).expect("pin 1");
+        store.pin(&h1).expect("pin 2");
+        store.unpin(&h1).expect("single unpin");
+
+        // h1 is older (LRU) than h2, but still has refcount=1 so b3 must evict h2 instead of h1.
+        store.put_verified(&h3, &b3, 200).expect("put 3");
+        assert!(
+            store.contains(&h1),
+            "h1 must stay protected while refcount=1"
+        );
+        assert!(!store.contains(&h2), "unpinned h2 must be evicted");
+        assert!(store.contains(&h3));
+
+        // Second unpin drops refcount to 0, allowing prune to evict h1.
+        store.unpin(&h1).expect("second unpin");
+        let reclaimed = store.prune(None, 100, 0).expect("prune");
+        assert_eq!(reclaimed, 100);
+        assert!(
+            !store.contains(&h1),
+            "h1 should be evicted once unpinned twice"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

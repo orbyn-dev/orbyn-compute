@@ -303,7 +303,7 @@ pub struct ShardStatusView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub exit_code: Option<i32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cache_hit: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]

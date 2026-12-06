@@ -6,4 +6,4 @@ import type { WrappedKeyEnvelope } from "./WrappedKeyEnvelope";
 /**
  * Per-shard status returned inside [`SubmitJobResponse`] and [`JobStatusResponse`].
  */
-export type ShardStatusView = { shard_id: string, shard_index: number, state: ShardState, attempt: number, max_attempts: number, lease_id?: number, assigned_device_id?: string, output_digest?: CasDigest, exit_code?: number, cache_hit: boolean, cached_from_job_id?: string, cached_submitter_device_id?: string, cached_wrapped_keys?: Array<WrappedKeyEnvelope>, };
+export type ShardStatusView = { shard_id: string, shard_index: number, state: ShardState, attempt: number, max_attempts: number, lease_id?: number, assigned_device_id?: string, output_digest?: CasDigest, exit_code?: number, cache_hit?: boolean, cached_from_job_id?: string, cached_submitter_device_id?: string, cached_wrapped_keys?: Array<WrappedKeyEnvelope>, };

@@ -109,7 +109,10 @@ impl CasStore {
                 sqlx::query_as(
                     "SELECT blake3_hash, disk_path
                      FROM cas_scoped_objects
-                     WHERE account_id = $1 AND scope_id = $2 AND blake3_hash = ANY($3)",
+                     WHERE account_id = $1
+                       AND scope_id = $2
+                       AND blake3_hash = ANY($3)
+                       AND expires_at > now()",
                 )
                 .bind(account_id)
                 .bind(scope_id)
@@ -121,7 +124,9 @@ impl CasStore {
                 sqlx::query_as(
                     "SELECT blake3_hash, disk_path
                      FROM cas_objects
-                     WHERE account_id = $1 AND blake3_hash = ANY($2)",
+                     WHERE account_id = $1
+                       AND blake3_hash = ANY($2)
+                       AND expires_at > now()",
                 )
                 .bind(account_id)
                 .bind(digests)
@@ -369,7 +374,10 @@ impl CasStore {
             Some(scope_id) => {
                 let scoped: Option<String> = sqlx::query_scalar(
                     "SELECT disk_path FROM cas_scoped_objects
-                     WHERE account_id = $1 AND scope_id = $2 AND blake3_hash = $3",
+                     WHERE account_id = $1
+                       AND scope_id = $2
+                       AND blake3_hash = $3
+                       AND expires_at > now()",
                 )
                 .bind(account_id)
                 .bind(scope_id)
@@ -380,7 +388,10 @@ impl CasStore {
                     scoped
                 } else {
                     sqlx::query_scalar(
-                        "SELECT disk_path FROM cas_objects WHERE account_id = $1 AND blake3_hash = $2",
+                        "SELECT disk_path FROM cas_objects
+                         WHERE account_id = $1
+                           AND blake3_hash = $2
+                           AND expires_at > now()",
                     )
                     .bind(account_id)
                     .bind(blake3_hex)
@@ -390,7 +401,10 @@ impl CasStore {
             }
             None => {
                 let legacy: Option<String> = sqlx::query_scalar(
-                    "SELECT disk_path FROM cas_objects WHERE account_id = $1 AND blake3_hash = $2",
+                    "SELECT disk_path FROM cas_objects
+                     WHERE account_id = $1
+                       AND blake3_hash = $2
+                       AND expires_at > now()",
                 )
                 .bind(account_id)
                 .bind(blake3_hex)
@@ -401,7 +415,9 @@ impl CasStore {
                 } else {
                     sqlx::query_scalar(
                         "SELECT disk_path FROM cas_scoped_objects
-                         WHERE account_id = $1 AND blake3_hash = $2
+                         WHERE account_id = $1
+                           AND blake3_hash = $2
+                           AND expires_at > now()
                          ORDER BY expires_at DESC
                          LIMIT 1",
                     )
@@ -426,18 +442,35 @@ impl CasStore {
         &self,
         pool: &PgPool,
         account_id: &str,
+        scope: Option<&str>,
         digests: &[String],
     ) -> Result<(), HubError> {
         if digests.is_empty() {
             return Ok(());
         }
+        if let Some(s) = scope {
+            validate_scope_id(s)?;
+        }
+        let expiry = self.next_expiry();
+        if let Some(scope_id) = scope {
+            sqlx::query(
+                "UPDATE cas_scoped_objects SET expires_at = GREATEST(expires_at, $4)
+                 WHERE account_id = $1 AND scope_id = $2 AND blake3_hash = ANY($3)",
+            )
+            .bind(account_id)
+            .bind(scope_id)
+            .bind(digests)
+            .bind(expiry)
+            .execute(pool)
+            .await?;
+        }
         sqlx::query(
-            "UPDATE cas_objects SET expires_at = $3
+            "UPDATE cas_objects SET expires_at = GREATEST(expires_at, $3)
              WHERE account_id = $1 AND blake3_hash = ANY($2)",
         )
         .bind(account_id)
         .bind(digests)
-        .bind(self.next_expiry())
+        .bind(expiry)
         .execute(pool)
         .await?;
         Ok(())

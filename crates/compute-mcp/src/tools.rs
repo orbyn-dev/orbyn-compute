@@ -1125,7 +1125,12 @@ fn collect_sync_dir(
     for entry in entries {
         let path = entry.path();
         let name = entry.file_name();
-        if name == ".git" || name == "target" || name == "node_modules" {
+        if name == ".git"
+            || name == "target"
+            || name == "node_modules"
+            || name == ".orbyn"
+            || name == ".orbyn-deps"
+        {
             continue;
         }
         let meta = std::fs::symlink_metadata(&path)?;
@@ -1156,4 +1161,34 @@ fn collect_sync_dir(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::collect_sync_dir;
+
+    #[test]
+    fn collect_sync_dir_skips_ignored_dirs_including_orbyn_and_deps() {
+        let dir = std::env::temp_dir().join(format!("orbyn-mcp-sync-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("src")).expect("src");
+        std::fs::create_dir_all(dir.join(".git")).expect(".git");
+        std::fs::create_dir_all(dir.join("target")).expect("target");
+        std::fs::create_dir_all(dir.join("node_modules")).expect("node_modules");
+        std::fs::create_dir_all(dir.join(".orbyn/shards")).expect(".orbyn");
+        std::fs::create_dir_all(dir.join(".orbyn-deps/parent")).expect(".orbyn-deps");
+
+        std::fs::write(dir.join("src/main.rs"), b"fn main() {}").expect("main");
+        std::fs::write(dir.join(".git/HEAD"), b"ref").expect("git");
+        std::fs::write(dir.join("target/bin"), b"bin").expect("target");
+        std::fs::write(dir.join("node_modules/pkg"), b"pkg").expect("nm");
+        std::fs::write(dir.join(".orbyn/shards/s0.json"), b"{}").expect("orbyn");
+        std::fs::write(dir.join(".orbyn-deps/parent/out.txt"), b"out").expect("deps");
+
+        let mut out = Vec::new();
+        collect_sync_dir(&dir, &dir, &mut out).expect("collect");
+        let paths: Vec<&str> = out.iter().map(|(p, _, _)| p.as_str()).collect();
+        assert_eq!(paths, vec!["src/main.rs"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

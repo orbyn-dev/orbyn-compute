@@ -4,7 +4,7 @@ mod cli;
 
 use std::collections::HashMap;
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -21,9 +21,13 @@ use compute_core::dag::DagPlan;
 use compute_crypto::{DeviceKeys, DevicePublic, ManifestInputFile, sign_scoped_worker_cert};
 use compute_node::cache::CasStore;
 use compute_node::client::{
-    CasTransport, EngineAuthClient, FileJobKeyStore, FileKeyStore, FilePeerCache, HttpEngineClient,
-    HubHttpClient, KeyStore, ScopedHubCasClient, ScopedTrustedPeer, ScopedWorkerCredentialsFile,
+    CasTransport, EngineAuthClient, FileKeyStore, FilePeerCache, HttpEngineClient, HubHttpClient,
+    KeyStore, ScopedHubCasClient, ScopedTrustedPeer, ScopedWorkerCredentialsFile,
     StoredDeviceIdentity,
+};
+use compute_node::client_ops::{
+    SubmitEncryptedShardsParams, collect_sync_dir, load_saved_job_key, resolve_data_dir,
+    submit_encrypted_shards_with_clients,
 };
 use compute_node::ipc::{DaemonState, send_ipc_request, serve_ipc};
 use compute_node::lan::{
@@ -39,8 +43,7 @@ use compute_node::service::{install_service, service_status, uninstall_service};
 use compute_node::worker::{
     EncryptedShardCommand, EnginePeerResolver, PeerKeyResolver, StaticPeerResolver, WorkerConfig,
     WorkerRuntime, decrypt_all_job_logs, download_and_verify_artifacts_with_keys,
-    new_workspace_scratch_dir, prepare_and_upload_job, trusted_recipients_from_devices,
-    verified_scoped_recipients,
+    new_workspace_scratch_dir,
 };
 use serde::Serialize;
 use tokio::sync::{RwLock, watch};
@@ -882,9 +885,8 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             );
         }
         Commands::Logs(args) => {
-            let key_dir = resolve_data_dir(&policy_path, &data_dir).await;
-            let job_key = FileJobKeyStore::new(&key_dir)
-                .load_key(&args.job_id)?
+            let key_dir = resolve_data_dir(&policy_path, &data_dir);
+            let job_key = load_saved_job_key(&key_dir, &args.job_id)?
                 .ok_or_else(|| {
                     format!(
                         "missing saved job key for `{}` under {}; only jobs submitted from this device can be decrypted",
@@ -954,9 +956,8 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             let identity = store
                 .load()?
                 .ok_or("not signed in; run `orbyn-compute login` first")?;
-            let key_dir = resolve_data_dir(&policy_path, &data_dir).await;
-            let job_key = FileJobKeyStore::new(&key_dir)
-                .load_key(&args.job_id)?
+            let key_dir = resolve_data_dir(&policy_path, &data_dir);
+            let job_key = load_saved_job_key(&key_dir, &args.job_id)?
                 .ok_or_else(|| {
                     format!(
                         "missing saved job key for `{}` under {}; only jobs submitted from this device can be decrypted",
@@ -1188,7 +1189,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             None => {
                 let store = Arc::new(FileKeyStore::new(&keystore_path));
                 let backend = Arc::new(compute_mcp::LiveHubBackend::new(store));
-                let mcp_data_dir = resolve_data_dir(&policy_path, &data_dir).await;
+                let mcp_data_dir = resolve_data_dir(&policy_path, &data_dir);
                 if let Some(addr_raw) = args.http {
                     let addr = compute_mcp::parse_loopback_addr(&addr_raw)?;
                     let server = Arc::new(
@@ -1322,70 +1323,35 @@ async fn submit_cli_job(
     let identity = store
         .load()?
         .ok_or("not signed in; run `orbyn-compute login` first")?;
-    let keys = identity.decode_keys()?;
     let engine = HttpEngineClient::new(&identity.engine_url)?;
-    let devices = engine.list_devices(&identity.session_token).await?;
-    let _ = FilePeerCache::new(
-        keystore_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("known-peers.json"),
-    )
-    .save_from_engine_devices(&devices);
     let hub = HubHttpClient::new(&identity.hub_url, &identity.session_token)?;
-    let mut recipients =
-        trusted_recipients_from_devices(&devices, &identity.device_id, keys.public());
-    if let Ok(scoped_workers) = hub.list_scoped_workers().await {
-        let now_unix = i64::try_from(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
-        )
-        .unwrap_or(0);
-        for (worker_id, worker_pub) in
-            verified_scoped_recipients(&devices, &scoped_workers, now_unix)
-        {
-            if !recipients.iter().any(|(id, _)| id == &worker_id) {
-                recipients.push((worker_id, worker_pub));
-            }
-        }
-    }
+    let peer_cache_path = keystore_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("known-peers.json");
+    let key_dir = resolve_data_dir(policy_path, data_dir);
 
-    let mut synced: Vec<(String, bool, Vec<u8>)> = Vec::new();
-    if let Some(sync_dir) = sync_root {
-        collect_dir(sync_dir, sync_dir, &mut synced)?;
-    }
-    let input_refs: Vec<ManifestInputFile<'_>> = synced
-        .iter()
-        .map(|(path, exec, bytes)| ManifestInputFile {
-            path,
-            executable: *exec,
-            data: bytes,
-        })
-        .collect();
-
-    let job_id = format!("job_{}", Uuid::now_v7());
-    let job = JobSpec {
-        job_id,
-        account_id: identity.account_id.clone(),
-        submitter_device_id: identity.device_id.clone(),
+    let params = SubmitEncryptedShardsParams {
         kind,
         priority,
         retry_policy,
         failure_policy,
         queue_timeout_secs,
         idempotency_key,
+        sync_dir: sync_root,
         shards,
         edges,
-        ..JobSpec::default()
+        shard_commands: cmds,
     };
-
-    let (submit_req, job_key, _) =
-        prepare_and_upload_job(&job, &keys, &recipients, &input_refs, &cmds, &hub).await?;
-    let resp = hub.submit_job(&submit_req).await?;
-    let key_dir = resolve_data_dir(policy_path, data_dir).await;
-    FileJobKeyStore::new(&key_dir).save_key(&resp.job_id, &job_key)?;
+    let (resp, _) = submit_encrypted_shards_with_clients(
+        &identity,
+        &engine,
+        &hub,
+        &peer_cache_path,
+        &key_dir,
+        params,
+    )
+    .await?;
     print_output(
         json_mode,
         &resp,
@@ -1453,7 +1419,7 @@ async fn run_offline_lan_job(
 
     let mut synced: Vec<(String, bool, Vec<u8>)> = Vec::new();
     if let Some(sync_dir) = sync_root {
-        collect_dir(sync_dir, sync_dir, &mut synced)?;
+        collect_sync_dir(sync_dir, sync_dir, &mut synced)?;
     }
     let input_refs: Vec<ManifestInputFile<'_>> = synced
         .iter()
@@ -1527,18 +1493,6 @@ async fn run_offline_lan_job(
     Ok(())
 }
 
-async fn resolve_data_dir(policy_path: &Path, fallback_data_dir: &Path) -> PathBuf {
-    if policy_path.exists()
-        && let Ok(mgr) = PolicyManager::load_or_init(
-            policy_path.to_path_buf(),
-            &fallback_data_dir.to_string_lossy(),
-        )
-    {
-        return PathBuf::from(mgr.snapshot().await.data_dir);
-    }
-    fallback_data_dir.to_path_buf()
-}
-
 async fn wait_for_shutdown_signal() -> Result<(), std::io::Error> {
     #[cfg(unix)]
     {
@@ -1609,50 +1563,6 @@ fn print_output<T: Serialize>(json_mode: bool, value: &T, human_text: &str) {
     } else {
         println!("{human_text}");
     }
-}
-
-fn collect_dir(
-    root: &Path,
-    dir: &Path,
-    out: &mut Vec<(String, bool, Vec<u8>)>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let name = entry.file_name();
-        if name == ".git"
-            || name == "target"
-            || name == "node_modules"
-            || name == ".orbyn"
-            || name == ".orbyn-deps"
-        {
-            continue;
-        }
-        let meta = std::fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.is_dir() {
-            collect_dir(root, &path, out)?;
-        } else if meta.is_file() {
-            let rel: PathBuf = path.strip_prefix(root)?.to_path_buf();
-            let rel_str = rel
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join("/");
-            let data = std::fs::read(&path)?;
-            #[cfg(unix)]
-            let exec = {
-                use std::os::unix::fs::PermissionsExt;
-                meta.permissions().mode() & 0o111 != 0
-            };
-            #[cfg(not(unix))]
-            let exec = false;
-            out.push((rel_str, exec, data));
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

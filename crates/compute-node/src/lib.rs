@@ -2,6 +2,7 @@
 
 pub mod cache;
 pub mod client;
+pub mod client_ops;
 pub mod error;
 pub mod ipc;
 pub mod lan;

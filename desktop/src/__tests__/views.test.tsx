@@ -4,7 +4,8 @@ import { describe, expect, it, vi } from "vitest";
 import { App, SIDEBAR_WIDTH_KEY } from "../App";
 import { bridge, isDemoPreview, isTauriRuntime } from "../lib/bridge";
 import { FleetView } from "../views/FleetView";
-import { JobsView } from "../views/JobsView";
+import { JobsView, parseCommandArgs } from "../views/JobsView";
+import { MachineView } from "../views/MachineView";
 import { SettingsView } from "../views/SettingsView";
 import { GIB, makeDaemonStatus, makeMockBridge } from "./fixtures";
 
@@ -1128,5 +1129,212 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
         Object.defineProperty(document, "visibilityState", originalVisibility);
       }
     }
+  });
+
+  it("submits encrypted jobs from Run Job modal, handles 429 backpressure, and opens from Cmd+K", async () => {
+    expect(parseCommandArgs('sh -c "echo hello && uname -a"', false)).toEqual([
+      "sh",
+      "-c",
+      "echo hello && uname -a",
+    ]);
+    expect(parseCommandArgs("echo hello && uname -a", true)).toEqual([
+      "sh",
+      "-c",
+      "echo hello && uname -a",
+    ]);
+
+    const online = makeDaemonStatus();
+    const bridgeApi = makeMockBridge(online);
+    vi.mocked(bridgeApi.listFleetNodes).mockResolvedValue({
+      nodes: [
+        {
+          device_id: "node_gpu_1",
+          name: "linux-rtx",
+          role: "node",
+          status: "ready",
+          capabilities: online.capabilities,
+          budget: online.active_budget,
+        },
+        {
+          device_id: "client_only_1",
+          name: "air",
+          role: "client",
+          status: "offline",
+          capabilities: online.capabilities,
+          budget: online.active_budget,
+        },
+      ],
+    });
+    vi.mocked(bridgeApi.runJob)
+      .mockRejectedValueOnce(new Error("hub/engine error (429): queue is full"))
+      .mockResolvedValueOnce({
+        job_id: "job_launched_99",
+        submitter_device_id: "dev_local_01",
+        state: "queued",
+        kind: "single",
+        priority: "interactive",
+        retry_policy: "idempotent",
+        failure_policy: "fail_fast",
+        sealed_manifest: "",
+        wrapped_keys: [],
+        shards: [
+          {
+            shard_id: "shard-0",
+            shard_index: 0,
+            state: "queued",
+            attempt: 0,
+            max_attempts: 2,
+            assigned_device_id: "node_gpu_1",
+          },
+        ],
+        created_at: "2026-12-06T07:00:00Z",
+      });
+
+    render(<App bridgeApi={bridgeApi} />);
+    await screen.findByRole("heading", { level: 1, name: "This Machine" });
+
+    // Open via Cmd+K "Run new job…" action.
+    fireEvent.keyDown(window, { key: "k", metaKey: true });
+    const palette = screen.getByRole("dialog", { name: "Quick jump palette" });
+    await userEvent.type(within(palette).getByLabelText("Quick jump search"), "run new job");
+    fireEvent.keyDown(palette, { key: "Enter" });
+
+    const modal = await screen.findByRole("dialog", { name: "Run encrypted job" });
+    await userEvent.type(within(modal).getByLabelText("Job command"), "cargo test --workspace");
+    await userEvent.click(within(modal).getByRole("button", { name: "rust:1.86-slim" }));
+    await userEvent.type(within(modal).getByLabelText("Workspace folder"), "/tmp/project");
+    await userEvent.selectOptions(within(modal).getByLabelText("New job priority"), "interactive");
+
+    const targetSelect = within(modal).getByLabelText("Target node");
+    expect(within(targetSelect).getByRole("option", { name: /linux-rtx/i })).toBeInTheDocument();
+    expect(within(targetSelect).queryByRole("option", { name: /air/i })).not.toBeInTheDocument();
+    await userEvent.selectOptions(targetSelect, "node_gpu_1");
+
+    // 1st attempt hits 429 queue full -> error stays inside modal without closing.
+    await userEvent.click(within(modal).getByRole("button", { name: "Run Job" }));
+    expect(await within(modal).findByRole("alert")).toHaveTextContent("429");
+    expect(screen.getByRole("dialog", { name: "Run encrypted job" })).toBeInTheDocument();
+
+    // 2nd attempt succeeds -> closes modal, selects new job, and passes exact payload.
+    await userEvent.click(within(modal).getByRole("button", { name: "Run Job" }));
+    expect(bridgeApi.runJob).toHaveBeenLastCalledWith({
+      command: ["cargo", "test", "--workspace"],
+      image: "rust:1.86-slim",
+      sync_dir: "/tmp/project",
+      priority: "interactive",
+      target_device_id: "node_gpu_1",
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: "Run encrypted job" })).not.toBeInTheDocument();
+    });
+    const list = screen.getByLabelText("Tracked jobs");
+    expect(await within(list).findByText("job_launched_99")).toBeInTheDocument();
+  });
+
+  it("lists job artifacts, previews UTF-8 vs binary entries, and downloads all artifacts", async () => {
+    const online = makeDaemonStatus();
+    const bridgeApi = makeMockBridge(online);
+    vi.mocked(bridgeApi.listTrackedJobs).mockResolvedValue([
+      {
+        job_id: "job_art_10",
+        submitter_device_id: "dev_local_01",
+        state: "completed",
+        kind: "single",
+        priority: "batch",
+        retry_policy: "idempotent",
+        failure_policy: "fail_fast",
+        sealed_manifest: "",
+        wrapped_keys: [],
+        shards: [
+          {
+            shard_id: "shard-0",
+            shard_index: 0,
+            state: "completed",
+            attempt: 1,
+            max_attempts: 2,
+            exit_code: 0,
+          },
+        ],
+        created_at: "2026-12-06T06:00:00Z",
+      },
+    ]);
+    vi.mocked(bridgeApi.listJobArtifacts).mockResolvedValue([
+      {
+        path: "out/summary.json",
+        size_bytes: 28,
+        shard_name: "shard-0",
+        preview_text: '{"status":"ok","passed":12}',
+      },
+      {
+        path: "out/archive.tar.gz",
+        size_bytes: 2 * 1024 * 1024,
+        shard_name: "shard-0",
+        preview_text: null,
+      },
+    ]);
+    vi.mocked(bridgeApi.downloadJobArtifacts).mockResolvedValue({
+      output_dir: "/tmp/saved-artifacts",
+      file_count: 2,
+      total_bytes: 2 * 1024 * 1024 + 28,
+    });
+
+    render(<JobsView daemon={online} bridgeApi={bridgeApi} />);
+
+    const artifactsList = await screen.findByRole("list", { name: "Job artifacts" });
+    expect(within(artifactsList).getByText("out/summary.json")).toBeInTheDocument();
+    expect(within(artifactsList).getByText("out/archive.tar.gz")).toBeInTheDocument();
+    expect(screen.getByLabelText("Artifact preview")).toHaveTextContent('{"status":"ok","passed":12}');
+
+    // Clicking binary/large artifact hides text preview and shows fallback note.
+    await userEvent.click(within(artifactsList).getByRole("button", { name: /out\/archive\.tar\.gz/i }));
+    expect(screen.queryByLabelText("Artifact preview")).not.toBeInTheDocument();
+    expect(screen.getByText(/Preview unavailable for binary or > 16 KiB artifacts/i)).toBeInTheDocument();
+
+    // Download All uses specified destination directory and shows verified summary.
+    await userEvent.type(
+      screen.getByLabelText("Artifact destination directory"),
+      "/tmp/saved-artifacts",
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Download All" }));
+    expect(bridgeApi.downloadJobArtifacts).toHaveBeenCalledWith("job_art_10", "/tmp/saved-artifacts");
+    expect(await screen.findByText(/Verified 2 files/i)).toBeInTheDocument();
+  });
+
+  it("loads and toggles Start daemon on login in MachineView", async () => {
+    const online = makeDaemonStatus();
+    const bridgeApi = makeMockBridge(online);
+    vi.mocked(bridgeApi.getServiceStatus).mockResolvedValue({
+      installed: false,
+      platform: "launchd",
+      detail: "not installed (launchd)",
+    });
+    vi.mocked(bridgeApi.setStartOnLogin)
+      .mockResolvedValueOnce({
+        installed: true,
+        platform: "launchd",
+        detail: "installed (launchd: ~/Library/LaunchAgents/dev.orbyn.compute.plist)",
+      })
+      .mockResolvedValueOnce({
+        installed: false,
+        platform: "launchd",
+        detail: "not installed (launchd)",
+      });
+
+    render(
+      <MachineView daemon={online} onDaemonChange={vi.fn()} bridgeApi={bridgeApi} />,
+    );
+
+    const loginSwitch = await screen.findByRole("switch", { name: "Start daemon on login" });
+    await waitFor(() => expect(loginSwitch).not.toBeDisabled());
+    expect(loginSwitch).toHaveAttribute("aria-checked", "false");
+
+    await userEvent.click(loginSwitch);
+    expect(bridgeApi.setStartOnLogin).toHaveBeenCalledWith(true);
+    await waitFor(() => expect(loginSwitch).toHaveAttribute("aria-checked", "true"));
+    expect(screen.getByText(/Daemon auto-start on login enabled/i)).toBeInTheDocument();
+
+    await userEvent.click(loginSwitch);
+    expect(bridgeApi.setStartOnLogin).toHaveBeenCalledWith(false);
+    await waitFor(() => expect(loginSwitch).toHaveAttribute("aria-checked", "false"));
   });
 });

@@ -120,6 +120,10 @@ export const ICONS = {
     { t: "rect", x: "3.5", y: "4.5", width: "17", height: "15", rx: "2.5" },
     { t: "path", d: "M9.5 4.5v15" },
   ],
+  plus: [{ t: "path", d: "M12 5v14M5 12h14" }],
+  download: [
+    { t: "path", d: "M12 4.5v10.5M8 11.5l4 4 4-4M4.5 18.5h15" },
+  ],
 } satisfies Record<string, IconShape[]>;
 
 export type IconName = keyof typeof ICONS;

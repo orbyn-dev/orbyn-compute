@@ -2101,31 +2101,22 @@ pub async fn download_and_verify_artifacts(
         .await
 }
 
-/// Downloads, decrypts, and verifies shard outputs into `output_dir`, supporting action-cache-hit
-/// shards via peer-pinned unwrapping of `cached_wrapped_keys` when `peer_unwrapper` is supplied.
-pub async fn download_and_verify_artifacts_with_keys(
+/// Resolves the CAS scope ID, effective [`JobKey`], and verified output [`MerkleManifest`]
+/// for a single shard (handling both regular outputs and action-cache-hit outputs).
+pub(crate) async fn resolve_shard_output_manifest(
     cas: &dyn CasTransport,
     account_id: &str,
-    status: &JobStatusResponse,
+    job_id: &str,
+    shard: &compute_contracts::ShardStatusView,
     job_key: &JobKey,
-    output_dir: &Path,
     peer_unwrapper: Option<(&str, &DeviceKeys, &dyn PeerKeyResolver)>,
-) -> Result<Vec<DownloadedShardArtifacts>, NodeError> {
-    std::fs::create_dir_all(output_dir).map_err(|source| NodeError::Io {
-        context: "create artifact output directory",
-        source,
-    })?;
-    let multi_shard = status.shards.len() > 1;
-    let mut downloaded = Vec::new();
+) -> Result<Option<(String, JobKey, MerkleManifest)>, NodeError> {
+    let Some(digest) = shard.output_digest.as_ref() else {
+        return Ok(None);
+    };
 
-    for shard in &status.shards {
-        let Some(digest) = shard.output_digest.as_ref() else {
-            continue;
-        };
-
-        let (scope_job_id, effective_key): (&str, JobKey) = if let Some(cached_job_id) =
-            shard.cached_from_job_id.as_deref()
-        {
+    let (scope_job_id, effective_key): (String, JobKey) =
+        if let Some(cached_job_id) = shard.cached_from_job_id.as_deref() {
             let (my_device_id, my_keys, peer_keys) = peer_unwrapper.ok_or_else(|| {
                 NodeError::Auth(format!(
                     "device keys and peer resolver required to decrypt cached shard `{}`",
@@ -2150,9 +2141,80 @@ pub async fn download_and_verify_artifacts_with_keys(
                 })?;
             let unwrapped =
                 unwrap_envelope(my_keys, cached_job_id, cached_sub, envelope, peer_keys).await?;
-            (cached_job_id, unwrapped)
+            (cached_job_id.to_owned(), unwrapped)
         } else {
-            (&status.job_id, job_key.clone())
+            (job_id.to_owned(), job_key.clone())
+        };
+
+    let sealed_manifest_bytes = cas
+        .get_chunk_scoped(&scope_job_id, &digest.blake3_hex)
+        .await?;
+    let sealed_manifest = SealedPayload::from_bytes(&sealed_manifest_bytes)?;
+    let manifest = effective_key.open_manifest(
+        account_id,
+        &scope_job_id,
+        &digest.blake3_hex,
+        &sealed_manifest,
+    )?;
+    Ok(Some((scope_job_id, effective_key, manifest)))
+}
+
+/// Fetches, decrypts, and verifies all chunks for a single [`MerkleEntry`].
+pub(crate) async fn fetch_and_verify_entry_chunks(
+    cas: &dyn CasTransport,
+    account_id: &str,
+    scope_job_id: &str,
+    effective_key: &JobKey,
+    entry: &compute_contracts::MerkleEntry,
+) -> Result<Vec<Vec<u8>>, NodeError> {
+    let mut chunk_bufs: Vec<Vec<u8>> = Vec::with_capacity(entry.chunks.len());
+    for chunk_digest in &entry.chunks {
+        let sealed_bytes = cas
+            .get_chunk_scoped(scope_job_id, &chunk_digest.blake3_hex)
+            .await?;
+        let sealed = SealedPayload::from_bytes(&sealed_bytes)?;
+        let opened = effective_key.open_chunk(
+            account_id,
+            scope_job_id,
+            &chunk_digest.blake3_hex,
+            &sealed,
+        )?;
+        chunk_bufs.push(opened);
+    }
+    let chunk_refs: Vec<&[u8]> = chunk_bufs.iter().map(Vec::as_slice).collect();
+    verify_file_chunks(entry, &chunk_refs)?;
+    Ok(chunk_bufs)
+}
+
+/// Downloads, decrypts, and verifies shard outputs into `output_dir`, supporting action-cache-hit
+/// shards via peer-pinned unwrapping of `cached_wrapped_keys` when `peer_unwrapper` is supplied.
+pub async fn download_and_verify_artifacts_with_keys(
+    cas: &dyn CasTransport,
+    account_id: &str,
+    status: &JobStatusResponse,
+    job_key: &JobKey,
+    output_dir: &Path,
+    peer_unwrapper: Option<(&str, &DeviceKeys, &dyn PeerKeyResolver)>,
+) -> Result<Vec<DownloadedShardArtifacts>, NodeError> {
+    std::fs::create_dir_all(output_dir).map_err(|source| NodeError::Io {
+        context: "create artifact output directory",
+        source,
+    })?;
+    let multi_shard = status.shards.len() > 1;
+    let mut downloaded = Vec::new();
+
+    for shard in &status.shards {
+        let Some((scope_job_id, effective_key, manifest)) = resolve_shard_output_manifest(
+            cas,
+            account_id,
+            &status.job_id,
+            shard,
+            job_key,
+            peer_unwrapper,
+        )
+        .await?
+        else {
+            continue;
         };
 
         let shard_root = if multi_shard {
@@ -2166,34 +2228,17 @@ pub async fn download_and_verify_artifacts_with_keys(
             source,
         })?;
 
-        let sealed_manifest_bytes = cas
-            .get_chunk_scoped(scope_job_id, &digest.blake3_hex)
-            .await?;
-        let sealed_manifest = SealedPayload::from_bytes(&sealed_manifest_bytes)?;
-        let manifest = effective_key.open_manifest(
-            account_id,
-            scope_job_id,
-            &digest.blake3_hex,
-            &sealed_manifest,
-        )?;
-
         let mut files_written = Vec::with_capacity(manifest.entries.len());
         let mut bytes_written = 0u64;
         for entry in &manifest.entries {
-            let mut chunk_bufs: Vec<Vec<u8>> = Vec::with_capacity(entry.chunks.len());
-            for chunk_digest in &entry.chunks {
-                let sealed_bytes = cas
-                    .get_chunk_scoped(scope_job_id, &chunk_digest.blake3_hex)
-                    .await?;
-                let sealed = SealedPayload::from_bytes(&sealed_bytes)?;
-                let opened = effective_key.open_chunk(
-                    account_id,
-                    scope_job_id,
-                    &chunk_digest.blake3_hex,
-                    &sealed,
-                )?;
-                chunk_bufs.push(opened);
-            }
+            let chunk_bufs = fetch_and_verify_entry_chunks(
+                cas,
+                account_id,
+                &scope_job_id,
+                &effective_key,
+                entry,
+            )
+            .await?;
             write_verified_entry(&shard_root, entry, chunk_bufs)?;
             files_written.push(entry.path.clone());
             bytes_written = bytes_written.saturating_add(entry.size_bytes);
@@ -2316,6 +2361,19 @@ pub(crate) fn write_verified_entry(
     verify_file_chunks(entry, &chunk_refs)?;
 
     let target = safe_join(root, &entry.path)?;
+    // Reject symlinks anywhere along root -> target before creating dirs or writing files.
+    let mut probe = root.to_path_buf();
+    for seg in entry.path.split('/') {
+        probe.push(seg);
+        if let Ok(meta) = std::fs::symlink_metadata(&probe)
+            && meta.file_type().is_symlink()
+        {
+            return Err(NodeError::InvalidInput(format!(
+                "refusing to write through symlink `{}`",
+                entry.path
+            )));
+        }
+    }
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(|source| NodeError::Io {
             context: "create staged parent dir",

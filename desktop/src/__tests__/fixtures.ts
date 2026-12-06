@@ -1,6 +1,11 @@
 import { vi } from "vitest";
 import type { ComputeBridge } from "../lib/bridge";
-import type { DaemonStatusView, JobStatusResponse, NodePolicyFile } from "../lib/types";
+import type {
+  DaemonStatusView,
+  JobStatusResponse,
+  NodePolicyFile,
+  RunJobRequest,
+} from "../lib/types";
 
 export const GIB = 1024 ** 3;
 
@@ -197,6 +202,44 @@ export function makeMockBridge(
       wrapped_keys: [],
       shards: [],
       created_at: "2026-12-06T00:00:00Z",
+    })),
+    runJob: vi.fn(async (request: RunJobRequest) => ({
+      job_id: "job_new_01",
+      submitter_device_id: "dev_local_01",
+      state: "queued" as const,
+      kind: "single" as const,
+      priority: request.priority,
+      retry_policy: "idempotent" as const,
+      failure_policy: "fail_fast" as const,
+      sealed_manifest: "",
+      wrapped_keys: [],
+      shards: [
+        {
+          shard_id: "shard-0",
+          shard_index: 0,
+          state: "queued" as const,
+          attempt: 0,
+          max_attempts: 2,
+          assigned_device_id: request.target_device_id,
+        },
+      ],
+      created_at: "2026-12-06T00:00:00Z",
+    })),
+    listJobArtifacts: vi.fn(async () => []),
+    downloadJobArtifacts: vi.fn(async (jobId: string, outputDir: string) => ({
+      output_dir: outputDir || `/tmp/orbyn-compute-${jobId}`,
+      file_count: 0,
+      total_bytes: 0,
+    })),
+    getServiceStatus: vi.fn(async () => ({
+      installed: false,
+      platform: "launchd",
+      detail: "not installed (launchd)",
+    })),
+    setStartOnLogin: vi.fn(async (enabled: boolean) => ({
+      installed: enabled,
+      platform: "launchd",
+      detail: enabled ? "installed (launchd)" : "not installed (launchd)",
     })),
     getMcpConfig: vi.fn(async () => ({
       command: "orbyn-compute",

@@ -1,11 +1,9 @@
 #![forbid(unsafe_code)]
 
-use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::SystemTime;
 
 use compute_contracts::{
     AuthStatusView, CacheStatusView, DaemonStatusView, DeviceRole, JobPriority, JobStatusResponse,
@@ -14,8 +12,13 @@ use compute_contracts::{
 };
 use compute_crypto::JobKey;
 use compute_node::cache::CasStore;
-use compute_node::client::{
-    FileJobKeyStore, FileKeyStore, HubHttpClient, KeyStore, StoredDeviceIdentity,
+use compute_node::client::{FileKeyStore, HubHttpClient, KeyStore, StoredDeviceIdentity};
+use compute_node::client_ops::{
+    DownloadArtifactsResult, JobArtifactEntry, SubmitEncryptedJobRequest,
+    download_job_artifacts as save_job_artifacts, is_valid_scope_id,
+    list_job_artifacts as fetch_job_artifacts, load_saved_job_key as load_job_key_from_data_dir,
+    resolve_artifact_output_dir, scan_saved_job_ids as scan_job_ids_in_data_dir,
+    submit_encrypted_job, validate_scope_id, validate_single_job_request,
 };
 use compute_node::ipc::send_ipc_request;
 use compute_node::platform::{
@@ -23,8 +26,12 @@ use compute_node::platform::{
     probe_capabilities,
 };
 use compute_node::policy::{default_policy, effective_node_name, load_policy, validate_node_name};
+use compute_node::service::{
+    ServiceStatusView, install_service, resolve_daemon_executable, service_status_report,
+    uninstall_service,
+};
 use compute_node::worker::{DecryptedLogEntry, decrypt_log_page};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 #[cfg(target_os = "macos")]
 use tauri::TitleBarStyle;
 use tauri::image::Image;
@@ -42,7 +49,6 @@ const MIN_WIDTH: f64 = 900.0;
 const MIN_HEIGHT: f64 = 600.0;
 const DEV_URL: &str = "http://localhost:5174";
 const POLICY_EVENT: &str = "orbyn://policy-updated";
-const MAX_ID_LEN: usize = 128;
 const MAX_TRACKED_JOBS: usize = 50;
 
 #[cfg(target_os = "macos")]
@@ -84,24 +90,49 @@ pub struct McpConfigSnippet {
     pub json: String,
 }
 
+/// Request payload sent from Desktop UI to submit a single-shard encrypted container job.
+#[derive(Clone, Debug, Deserialize)]
+pub struct RunJobRequest {
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub image: Option<String>,
+    #[serde(default)]
+    pub sync_dir: Option<String>,
+    #[serde(default)]
+    pub priority: JobPriority,
+    #[serde(default)]
+    pub target_device_id: Option<String>,
+    #[serde(default)]
+    pub timeout_secs: Option<u32>,
+}
+
+impl From<RunJobRequest> for SubmitEncryptedJobRequest {
+    fn from(value: RunJobRequest) -> Self {
+        let sync_dir = value
+            .sync_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        Self {
+            command: value.command,
+            image: value.image,
+            sync_dir,
+            priority: value.priority,
+            target_device_id: value.target_device_id,
+            timeout_secs: value.timeout_secs,
+        }
+    }
+}
+
 /// Validates a `device_id` or `job_id` at the Tauri IPC boundary before interpolating
 /// into authenticated Hub URLs or filesystem paths.
 pub fn is_valid_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= MAX_ID_LEN
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    is_valid_scope_id(id)
 }
 
 fn validate_id<'a>(kind: &str, id: &'a str) -> Result<&'a str, String> {
-    if is_valid_id(id) {
-        Ok(id)
-    } else {
-        Err(format!(
-            "invalid {kind}: must be 1..={MAX_ID_LEN} ASCII alphanumeric, '-', or '_' characters"
-        ))
-    }
+    validate_scope_id(kind, id).map_err(|e| e.to_string())
 }
 
 /// Whether the window may navigate to `url`: only app bundle origins and the debug dev server.
@@ -332,53 +363,12 @@ pub async fn send_control_local_node(
     }
 }
 
-fn candidate_job_key_dirs(data_dir: &Path) -> [PathBuf; 3] {
-    [
-        data_dir.join("job_keys"),
-        data_dir.join("job-keys"),
-        data_dir.to_path_buf(),
-    ]
-}
-
 fn scan_saved_job_ids(data_dir: &Path) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut entries: Vec<(SystemTime, String)> = Vec::new();
-    for dir in candidate_job_key_dirs(data_dir) {
-        let Ok(read_dir) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for item in read_dir.flatten() {
-            let path = item.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("key") {
-                continue;
-            }
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if !is_valid_id(stem) || !seen.insert(stem.to_string()) {
-                continue;
-            }
-            let modified = item
-                .metadata()
-                .and_then(|m| m.modified())
-                .unwrap_or(SystemTime::UNIX_EPOCH);
-            entries.push((modified, stem.to_string()));
-        }
-    }
-    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    entries.into_iter().map(|(_, id)| id).collect()
+    scan_job_ids_in_data_dir(data_dir)
 }
 
 fn load_saved_job_key(data_dir: &Path, job_id: &str) -> Result<Option<JobKey>, String> {
-    for dir in candidate_job_key_dirs(data_dir) {
-        if let Some(key) = FileJobKeyStore::new(&dir)
-            .load_key(job_id)
-            .map_err(|e| e.to_string())?
-        {
-            return Ok(Some(key));
-        }
-    }
-    Ok(None)
+    load_job_key_from_data_dir(data_dir, job_id).map_err(|e| e.to_string())
 }
 
 fn tray_status_label(
@@ -752,6 +742,72 @@ async fn set_job_priority(
 }
 
 #[tauri::command]
+async fn run_job(request: RunJobRequest) -> Result<JobStatusResponse, String> {
+    let submit_req = SubmitEncryptedJobRequest::from(request);
+    validate_single_job_request(&submit_req).map_err(|e| e.to_string())?;
+    let cfg = default_config_dir();
+    let fallback = default_data_dir();
+    submit_encrypted_job(&cfg, &fallback, submit_req)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_job_artifacts(job_id: String) -> Result<Vec<JobArtifactEntry>, String> {
+    let job_id = validate_id("job_id", &job_id)?;
+    let cfg = default_config_dir();
+    let fallback = default_data_dir();
+    fetch_job_artifacts(&cfg, &fallback, job_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn download_job_artifacts(
+    job_id: String,
+    output_dir: String,
+) -> Result<DownloadArtifactsResult, String> {
+    let job_id = validate_id("job_id", &job_id)?;
+    let target_dir = resolve_artifact_output_dir(job_id, &output_dir).map_err(|e| e.to_string())?;
+    let cfg = default_config_dir();
+    let fallback = default_data_dir();
+    save_job_artifacts(&cfg, &fallback, job_id, &target_dir)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_service_status() -> Result<ServiceStatusView, String> {
+    let cfg = default_config_dir();
+    let fallback = default_data_dir();
+    tokio::task::spawn_blocking(move || {
+        let policy = load_local_policy(&cfg, &fallback);
+        service_status_report(Path::new(&policy.data_dir))
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_start_on_login(enabled: bool) -> Result<ServiceStatusView, String> {
+    let cfg = default_config_dir();
+    let fallback = default_data_dir();
+    tokio::task::spawn_blocking(move || {
+        let policy = load_local_policy(&cfg, &fallback);
+        let data_dir = Path::new(&policy.data_dir);
+        if enabled {
+            let exe = resolve_daemon_executable().map_err(|e| e.to_string())?;
+            install_service(&exe, data_dir).map_err(|e| e.to_string())?;
+        } else {
+            uninstall_service(data_dir).map_err(|e| e.to_string())?;
+        }
+        Ok(service_status_report(data_dir))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 fn get_mcp_config() -> McpConfigSnippet {
     let json = serde_json::json!({
         "mcpServers": {
@@ -959,6 +1015,11 @@ pub fn run() {
             pause_queue,
             resume_queue,
             set_job_priority,
+            run_job,
+            list_job_artifacts,
+            download_job_artifacts,
+            get_service_status,
+            set_start_on_login,
             get_mcp_config,
         ])
         .menu(app_menu)
@@ -1035,7 +1096,8 @@ pub fn run() {
 mod tests {
     use super::*;
     use compute_contracts::{NodeCeiling, PolitenessMode, SandboxKind};
-    use compute_node::client::MemoryKeyStore;
+    use compute_node::client::{FileJobKeyStore, MemoryKeyStore};
+    use compute_node::client_ops::MAX_ID_LEN;
     use compute_node::ipc::{DaemonState, serve_ipc};
     use compute_node::policy::PolicyManager;
     use std::sync::Arc;
@@ -1499,5 +1561,91 @@ mod tests {
             })
             .await;
         assert!(all_fail.is_err());
+    }
+
+    #[tokio::test]
+    async fn unit8_ipc_validation_and_service_status_serialization() {
+        // 1. run_job rejects empty/blank command, bad target_device_id, and missing/non-dir sync_dir.
+        let empty_cmd = run_job(RunJobRequest {
+            command: Vec::new(),
+            image: None,
+            sync_dir: None,
+            priority: JobPriority::Batch,
+            target_device_id: None,
+            timeout_secs: None,
+        })
+        .await
+        .expect_err("empty command must fail");
+        assert!(empty_cmd.contains("command cannot be empty"), "{empty_cmd}");
+
+        let bad_target = run_job(RunJobRequest {
+            command: vec!["echo".into(), "ok".into()],
+            image: Some("alpine:3.20".into()),
+            sync_dir: None,
+            priority: JobPriority::Interactive,
+            target_device_id: Some("../bad-node".into()),
+            timeout_secs: Some(60),
+        })
+        .await
+        .expect_err("bad target_device_id must fail");
+        assert!(
+            bad_target.contains("invalid target_device_id"),
+            "{bad_target}"
+        );
+
+        let missing_sync = run_job(RunJobRequest {
+            command: vec!["echo".into()],
+            image: None,
+            sync_dir: Some(
+                std::env::temp_dir()
+                    .join(format!("nonexistent-sync-{}", Uuid::new_v4()))
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            priority: JobPriority::Background,
+            target_device_id: None,
+            timeout_secs: None,
+        })
+        .await
+        .expect_err("missing sync_dir must fail");
+        assert!(missing_sync.contains("does not exist"), "{missing_sync}");
+
+        // 2. list_job_artifacts & download_job_artifacts enforce job_id & output_dir path guards.
+        for bad_id in ["", "../escape", "job/slash", "job?q=1"] {
+            let err_list = list_job_artifacts(bad_id.to_string())
+                .await
+                .expect_err("invalid job_id must fail list_job_artifacts");
+            assert!(err_list.contains("invalid job_id"), "{err_list}");
+
+            let err_dl = download_job_artifacts(bad_id.to_string(), "/tmp/out".to_string())
+                .await
+                .expect_err("invalid job_id must fail download_job_artifacts");
+            assert!(err_dl.contains("invalid job_id"), "{err_dl}");
+        }
+
+        assert!(resolve_artifact_output_dir("job_ok_1", "../outside").is_err());
+        assert!(resolve_artifact_output_dir("job_ok_1", "bad\0dir").is_err());
+        let resolved_default =
+            resolve_artifact_output_dir("job_ok_1", "   ").expect("default downloads dir");
+        assert!(
+            resolved_default.file_name().and_then(|n| n.to_str()) == Some("orbyn-compute-job_ok_1"),
+            "{resolved_default:?}"
+        );
+
+        // 3. ServiceStatusView serialization includes installed, platform, detail.
+        let view = ServiceStatusView {
+            installed: true,
+            platform: "launchd".into(),
+            detail: "installed (launchd: /tmp/dev.orbyn.compute.plist)".into(),
+        };
+        let json = serde_json::to_value(&view).expect("serialize service status");
+        assert_eq!(json["installed"], true);
+        assert_eq!(json["platform"], "launchd");
+        assert_eq!(
+            json["detail"],
+            "installed (launchd: /tmp/dev.orbyn.compute.plist)"
+        );
+
+        let _ = FileJobKeyStore::new(std::env::temp_dir());
     }
 }

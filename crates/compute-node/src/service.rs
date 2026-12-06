@@ -3,7 +3,17 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use serde::{Deserialize, Serialize};
+
 use crate::error::NodeError;
+
+/// Structured OS login-service installation state shared by CLI and Desktop IPC.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceStatusView {
+    pub installed: bool,
+    pub platform: String,
+    pub detail: String,
+}
 
 /// Generated OS service artifact description.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -194,31 +204,115 @@ pub fn uninstall_service(data_dir: &Path) -> Result<(), NodeError> {
     Ok(())
 }
 
-/// Checks OS service installation status.
-pub fn service_status(data_dir: &Path) -> String {
+/// Resolves the `orbyn-compute` CLI binary path so GUI/Desktop installs register the daemon CLI
+/// rather than launching a second GUI window on login.
+pub fn resolve_daemon_executable() -> Result<PathBuf, NodeError> {
+    let exe_name = if cfg!(windows) {
+        "orbyn-compute.exe"
+    } else {
+        "orbyn-compute"
+    };
+
+    if let Ok(current) = std::env::current_exe() {
+        let is_cli = current
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| {
+                name.eq_ignore_ascii_case("orbyn-compute")
+                    || name.eq_ignore_ascii_case("orbyn-compute.exe")
+            });
+        if is_cli && current.is_file() {
+            return Ok(current);
+        }
+        if let Some(dir) = current.parent() {
+            let sibling = dir.join(exe_name);
+            if sibling.is_file() {
+                return Ok(sibling);
+            }
+        }
+    }
+
+    if let Some(path_env) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            let candidate = dir.join(exe_name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let mut fallback_dirs = Vec::new();
+        if let Some(home) = dirs::home_dir() {
+            fallback_dirs.push(home.join(".local").join("bin"));
+            fallback_dirs.push(home.join(".cargo").join("bin"));
+        }
+        fallback_dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        fallback_dirs.push(PathBuf::from("/usr/local/bin"));
+        for dir in fallback_dirs {
+            let candidate = dir.join(exe_name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+
+    Err(NodeError::Service(format!(
+        "could not locate `{exe_name}` binary on PATH; install `orbyn-compute` first"
+    )))
+}
+
+/// Checks OS service installation status with structured fields for GUI/IPC callers.
+pub fn service_status_report(data_dir: &Path) -> ServiceStatusView {
     let def = build_service_definition(Path::new("orbyn-compute"), data_dir);
+    let platform = def.kind.to_string();
     if let Some(path) = &def.path {
-        if path.exists() {
+        let installed = path.exists();
+        let detail = if installed {
             format!("installed ({}: {})", def.kind, path.display())
         } else {
             format!("not installed ({})", def.kind)
+        };
+        ServiceStatusView {
+            installed,
+            platform,
+            detail,
         }
     } else {
         #[cfg(target_os = "windows")]
         {
-            match Command::new("sc.exe")
-                .args(["query", "OrbynCompute"])
-                .output()
-            {
-                Ok(out) if out.status.success() => "installed (windows_service)".into(),
-                _ => "not installed (windows_service)".into(),
+            let installed = matches!(
+                Command::new("sc.exe")
+                    .args(["query", "OrbynCompute"])
+                    .output(),
+                Ok(out) if out.status.success()
+            );
+            let detail = if installed {
+                format!("installed ({platform})")
+            } else {
+                format!("not installed ({platform})")
+            };
+            ServiceStatusView {
+                installed,
+                platform,
+                detail,
             }
         }
         #[cfg(not(target_os = "windows"))]
         {
-            format!("not installed ({})", def.kind)
+            ServiceStatusView {
+                installed: false,
+                platform: platform.clone(),
+                detail: format!("not installed ({platform})"),
+            }
         }
     }
+}
+
+/// Checks OS service installation status as a human-readable summary.
+pub fn service_status(data_dir: &Path) -> String {
+    service_status_report(data_dir).detail
 }
 
 #[cfg(test)]

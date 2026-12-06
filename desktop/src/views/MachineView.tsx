@@ -17,6 +17,7 @@ import type {
   NodeControlAction,
   PolitenessMode,
   SandboxKind,
+  ServiceStatusView,
 } from "../lib/types";
 
 const GIB = 1024 ** 3;
@@ -104,8 +105,29 @@ export function MachineView({
   const [nameInput, setNameInput] = useState<string>(daemon?.node_name ?? "");
   const [nameDirty, setNameDirty] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [serviceStatus, setServiceStatus] = useState<ServiceStatusView | null>(null);
+  const [serviceBusy, setServiceBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void bridgeApi
+      .getServiceStatus()
+      .then((status) => {
+        if (active) {
+          setServiceStatus(status);
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setServiceStatus(null);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [bridgeApi]);
 
   const policySyncKey = daemon
     ? JSON.stringify([daemon.role, daemon.ceiling, daemon.active_budget])
@@ -186,6 +208,25 @@ export function MachineView({
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleToggleStartOnLogin = async (next: boolean) => {
+    setServiceBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const updated = await bridgeApi.setStartOnLogin(next);
+      setServiceStatus(updated);
+      setNotice(
+        updated.installed
+          ? "Daemon auto-start on login enabled."
+          : "Daemon auto-start on login disabled.",
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setServiceBusy(false);
     }
   };
 
@@ -545,6 +586,26 @@ export function MachineView({
                 on={daemon.sharing_enabled}
                 disabled={!canShare || busy}
                 onChange={(next) => void handleToggleSharing(next)}
+              />
+            </div>
+          </div>
+
+          <div className="srow">
+            <div className="lab2">
+              <b>Start daemon on login</b>
+              <small>
+                {serviceStatus
+                  ? serviceStatus.detail
+                  : "Checking OS service configuration..."}
+              </small>
+            </div>
+            <div className="ctrl">
+              <span className="mono t3">{serviceStatus?.installed ? "On" : "Off"}</span>
+              <Toggle
+                label="Start daemon on login"
+                on={Boolean(serviceStatus?.installed)}
+                disabled={serviceBusy || serviceStatus === null}
+                onChange={(next) => void handleToggleStartOnLogin(next)}
               />
             </div>
           </div>

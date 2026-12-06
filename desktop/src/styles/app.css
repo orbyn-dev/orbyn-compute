@@ -240,6 +240,7 @@ button {
 
 .nav.bottom {
   margin-top: auto;
+  margin-bottom: var(--sp-6);
 }
 
 .side-foot {
@@ -313,6 +314,7 @@ button {
   min-width: 0;
   min-height: 0;
   overflow: auto;
+  scrollbar-gutter: stable;
   display: flex;
   flex-direction: column;
 }
@@ -324,10 +326,11 @@ button {
 
 .ph {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   flex-wrap: wrap;
   gap: var(--sp-6) var(--sp-12);
-  padding: var(--sp-22) var(--sp-28) var(--sp-10);
+  min-height: var(--sp-64);
+  padding: var(--sp-18) var(--sp-28) var(--sp-10);
   flex: none;
 }
 
@@ -797,10 +800,7 @@ input[type="range"].range {
 
 .split > .l .nav {
   width: 100%;
-  height: var(--sp-32);
-  border: 0;
-  background: transparent;
-  text-align: left;
+  height: var(--sp-30);
   font-size: var(--fs-13);
 }
 
@@ -813,10 +813,7 @@ input[type="range"].range {
   display: flex;
   flex-direction: column;
   overflow: auto;
-}
-
-.split .ph h2 {
-  font-size: var(--fs-18);
+  scrollbar-gutter: stable;
 }
 
 .ph ~ .split {
@@ -875,18 +872,21 @@ input[type="range"].range {
 }
 
 .empty {
-  flex: 1;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  justify-content: center;
+  justify-content: flex-start;
   gap: var(--sp-10);
-  padding: var(--sp-28);
+  padding: var(--sp-24) var(--sp-28);
   max-width: var(--sp-520);
 }
 
-.empty h3,
-.empty h4 {
+.pad > .empty,
+.split > .r > .empty {
+  padding-inline: 0;
+}
+
+.empty h3 {
   font-size: var(--fs-18);
   font-weight: var(--fw-medium);
   color: var(--t1);

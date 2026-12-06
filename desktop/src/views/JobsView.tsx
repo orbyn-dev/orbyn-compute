@@ -207,7 +207,7 @@ export function JobsView({
 
           {jobs.length === 0 && !error ? (
             <div className="empty">
-              <h4>No local job keys found</h4>
+              <h3>No local job keys found</h3>
               <p>
                 Jobs submitted from this machine via <span className="mono">orbyn-compute run</span>{" "}
                 or MCP store a local <span className="mono">JobKey</span> so only your devices can

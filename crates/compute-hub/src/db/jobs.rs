@@ -9,7 +9,7 @@ use compute_contracts::{
     ShardStatusView, SubmitJobRequest, SubmitJobResponse, WrappedKeyEnvelope,
 };
 use compute_core::scheduler::admit_job;
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{PgConnection, PgExecutor, PgPool};
 use uuid::Uuid;
 
 use super::{
@@ -85,7 +85,10 @@ fn map_shard_view(row: ShardViewRow) -> Result<ShardStatusView, HubError> {
     })
 }
 
-async fn load_shard_views(pool: &PgPool, job_id: &str) -> Result<Vec<ShardStatusView>, HubError> {
+async fn load_shard_views<'e, E: PgExecutor<'e>>(
+    executor: E,
+    job_id: &str,
+) -> Result<Vec<ShardStatusView>, HubError> {
     let rows: Vec<ShardViewRow> = sqlx::query_as(
         "SELECT shard_id, shard_index, state, attempt, max_attempts, lease_id, assigned_device_id,
                 output_digest_json, exit_code, cache_hit, cached_from_job_id,
@@ -95,13 +98,13 @@ async fn load_shard_views(pool: &PgPool, job_id: &str) -> Result<Vec<ShardStatus
          ORDER BY shard_index ASC, shard_id ASC",
     )
     .bind(job_id)
-    .fetch_all(pool)
+    .fetch_all(executor)
     .await?;
     rows.into_iter().map(map_shard_view).collect()
 }
 
-async fn find_replayed_job(
-    pool: &PgPool,
+async fn find_replayed_job_conn(
+    conn: &mut PgConnection,
     account_id: &str,
     idempotency_key: &str,
 ) -> Result<Option<SubmitJobResponse>, HubError> {
@@ -109,19 +112,28 @@ async fn find_replayed_job(
         sqlx::query_as("SELECT id, state FROM jobs WHERE account_id = $1 AND idempotency_key = $2")
             .bind(account_id)
             .bind(idempotency_key)
-            .fetch_optional(pool)
+            .fetch_optional(&mut *conn)
             .await?;
 
     let Some((job_id, state_raw)) = existing else {
         return Ok(None);
     };
-    let shards = load_shard_views(pool, &job_id).await?;
+    let shards = load_shard_views(&mut *conn, &job_id).await?;
     Ok(Some(SubmitJobResponse {
         job_id,
         state: parse_job_state(&state_raw)?,
         replayed: true,
         shards,
     }))
+}
+
+async fn find_replayed_job(
+    pool: &PgPool,
+    account_id: &str,
+    idempotency_key: &str,
+) -> Result<Option<SubmitJobResponse>, HubError> {
+    let mut conn = pool.acquire().await?;
+    find_replayed_job_conn(&mut conn, account_id, idempotency_key).await
 }
 
 fn validate_submission_keys(
@@ -240,15 +252,17 @@ pub async fn submit_job_with_limit(
     let recipients_json = serde_json::to_value(&job.wrapped_key_recipients)
         .map_err(|e| HubError::Internal(e.to_string()))?;
 
-    let mut tx: Transaction<'_, Postgres> = pool.begin().await?;
+    let mut tx = pool.begin().await?;
 
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+    // Domain-separated advisory lock ("ORBY") serializes per-account queue capacity & idempotency checks.
+    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
+        .bind(0x4f52_4259_i32)
         .bind(account_id)
         .execute(&mut *tx)
         .await?;
 
     if let Some(key) = job.idempotency_key.as_deref()
-        && let Some(replayed) = find_replayed_job(pool, account_id, key).await?
+        && let Some(replayed) = find_replayed_job_conn(&mut tx, account_id, key).await?
     {
         return Ok((replayed, false));
     }

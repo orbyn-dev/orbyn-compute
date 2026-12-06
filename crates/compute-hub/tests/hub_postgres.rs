@@ -2376,3 +2376,227 @@ async fn unit7_queue_backpressure_429_priority_pause_resume_and_node_lease_cap()
 
     let _ = ws1.close(None).await;
 }
+
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn unit7_queue_cross_account_isolation_and_waiting_promotion() {
+    let _guard = db_guard().lock().await;
+    let (url, pool) = setup_clean_db().await;
+    let hub = start_hub_with_config(test_config(url, temp_cas_dir("unit7-iso")), pool).await;
+    let client = reqwest::Client::new();
+
+    let _sub1 = register_device(&hub.verifier, "tok-sub-1", "acct-1", "laptop-1");
+    let _sub2 = register_device(&hub.verifier, "tok-sub-2", "acct-2", "laptop-2");
+    let n1_keys = register_device(&hub.verifier, "tok-n1", "acct-1", "n1");
+
+    let mut n1_budget = ready_budget(true);
+    n1_budget.max_concurrent_leases = 1;
+    let (mut ws1, _, _) = connect_and_auth_node(
+        &hub,
+        "tok-n1",
+        "acct-1",
+        "n1",
+        &n1_keys,
+        DeviceRole::Node,
+        n1_budget.clone(),
+        vec![],
+    )
+    .await;
+
+    let make_req = |job_id: &str, shard_id: &str| SubmitJobRequest {
+        job: JobSpec {
+            job_id: job_id.to_owned(),
+            kind: JobKind::Single,
+            priority: JobPriority::Batch,
+            queue_timeout_secs: 60,
+            wrapped_key_recipients: vec!["n1".into()],
+            shards: vec![ShardSpec {
+                shard_id: shard_id.to_owned(),
+                shard_index: 0,
+                estimated_ms: 100,
+                ..ShardSpec::default()
+            }],
+            ..JobSpec::default()
+        },
+        wrapped_keys: vec![WrappedKeyEnvelope {
+            device_id: "n1".into(),
+            ephemeral_public: "ZXBo".into(),
+            ciphertext: "ct-n1".into(),
+            sender_signing_key: "c2s".into(),
+            signature: "c2ln".into(),
+        }],
+        sealed_manifest: "bWFuaWZlc3Q".into(),
+    };
+
+    // Occupy n1's single concurrent slot with job-hold.
+    let r_hold = client
+        .post(format!("{}/v1/jobs", hub.base_url))
+        .bearer_auth("tok-sub-1")
+        .json(&make_req("job-hold", "s-hold"))
+        .send()
+        .await
+        .expect("submit hold");
+    assert_eq!(r_hold.status(), StatusCode::CREATED);
+
+    let hold_lease = match tokio::time::timeout(Duration::from_secs(3), next_ws_msg(&mut ws1))
+        .await
+        .expect("hold assign")
+    {
+        NodeServerMessage::LeaseAssign { lease, .. } => *lease,
+        other => panic!("expected LeaseAssign for job-hold, got {other:?}"),
+    };
+    send_ws_msg(
+        &mut ws1,
+        &NodeClientMessage::ShardProgress {
+            job_id: "job-hold".into(),
+            shard_id: "s-hold".into(),
+            lease_id: hold_lease.lease_id,
+            state: ShardState::Running,
+        },
+    )
+    .await;
+
+    // Submit a second acct-1 job that remains queued behind n1's 1/1 busy slot.
+    let r_q = client
+        .post(format!("{}/v1/jobs", hub.base_url))
+        .bearer_auth("tok-sub-1")
+        .json(&make_req("job-acct1-queued", "s-acct1-queued"))
+        .send()
+        .await
+        .expect("submit queued");
+    assert_eq!(r_q.status(), StatusCode::CREATED);
+
+    // 1. Multi-tenant isolation: acct-2 pausing its queue cannot pause acct-1.
+    let acct2_paused: QueueStatusResponse = client
+        .post(format!("{}/v1/queue/pause", hub.base_url))
+        .bearer_auth("tok-sub-2")
+        .send()
+        .await
+        .expect("acct2 pause")
+        .json()
+        .await
+        .expect("acct2 pause json");
+    assert!(acct2_paused.paused);
+    assert_eq!(acct2_paused.queued_jobs, 0);
+
+    let acct1_resp = client
+        .get(format!("{}/v1/queue", hub.base_url))
+        .bearer_auth("tok-sub-1")
+        .send()
+        .await
+        .expect("acct1 status");
+    assert_eq!(acct1_resp.status(), StatusCode::OK);
+    let acct1_status: QueueStatusResponse = acct1_resp.json().await.expect("acct1 status json");
+    assert!(!acct1_status.paused);
+    assert_eq!(acct1_status.queued_jobs, 1);
+
+    // acct-2 must receive 404 when attempting to update acct-1's job priority.
+    let cross_prio = client
+        .post(format!(
+            "{}/v1/jobs/job-acct1-queued/priority",
+            hub.base_url
+        ))
+        .bearer_auth("tok-sub-2")
+        .json(&UpdateJobPriorityRequest {
+            priority: JobPriority::Interactive,
+        })
+        .send()
+        .await
+        .expect("cross prio");
+    assert_eq!(cross_prio.status(), StatusCode::NOT_FOUND);
+
+    let acct1_job: JobStatusResponse = client
+        .get(format!("{}/v1/jobs/job-acct1-queued", hub.base_url))
+        .bearer_auth("tok-sub-1")
+        .send()
+        .await
+        .expect("get acct1 job")
+        .json()
+        .await
+        .expect("acct1 job json");
+    assert_eq!(acct1_job.priority, JobPriority::Batch);
+
+    // 2. Regression: waiting_for_node shards must promote to queued when a matching node becomes Ready
+    // even while all of that node's lease slots are temporarily busy.
+    let mut off_budget = n1_budget.clone();
+    off_budget.sharing_enabled = false;
+    let active_ref = ActiveLeaseRef {
+        job_id: "job-hold".into(),
+        shard_id: "s-hold".into(),
+        lease_id: hold_lease.lease_id,
+    };
+    send_ws_msg(
+        &mut ws1,
+        &NodeClientMessage::Heartbeat {
+            capabilities: ready_caps(),
+            active_budget: off_budget,
+            active_leases: vec![active_ref.clone()],
+            device_name: Some("n1".into()),
+        },
+    )
+    .await;
+
+    // Wait briefly until hub observes n1 sharing_enabled=false before submitting job-wait.
+    for _ in 0..20 {
+        let q_resp = client
+            .get(format!("{}/v1/queue", hub.base_url))
+            .bearer_auth("tok-sub-1")
+            .send()
+            .await
+            .expect("poll status");
+        assert_eq!(q_resp.status(), StatusCode::OK);
+        let q: QueueStatusResponse = q_resp.json().await.expect("poll status json");
+        if q.active_nodes == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let r_wait: SubmitJobResponse = client
+        .post(format!("{}/v1/jobs", hub.base_url))
+        .bearer_auth("tok-sub-1")
+        .json(&make_req("job-wait", "s-wait"))
+        .send()
+        .await
+        .expect("submit wait")
+        .json()
+        .await
+        .expect("submit wait json");
+    assert_eq!(r_wait.state, JobState::WaitingForNode);
+
+    // Re-enable sharing while job-hold still fills n1's 1/1 slot -> job-wait must promote to Queued.
+    send_ws_msg(
+        &mut ws1,
+        &NodeClientMessage::Heartbeat {
+            capabilities: ready_caps(),
+            active_budget: n1_budget,
+            active_leases: vec![active_ref],
+            device_name: Some("n1".into()),
+        },
+    )
+    .await;
+
+    let mut promoted = false;
+    for _ in 0..30 {
+        let st: JobStatusResponse = client
+            .get(format!("{}/v1/jobs/job-wait", hub.base_url))
+            .bearer_auth("tok-sub-1")
+            .send()
+            .await
+            .expect("get wait job")
+            .json()
+            .await
+            .expect("wait job json");
+        if st.state == JobState::Queued {
+            promoted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        promoted,
+        "waiting_for_node job must promote to queued even when ready node slots are busy"
+    );
+
+    let _ = ws1.close(None).await;
+}

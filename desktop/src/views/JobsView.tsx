@@ -39,33 +39,61 @@ export function JobsView({
   const [logsError, setLogsError] = useState<string | null>(null);
   const [cancelling, setCancelling] = useState(false);
 
+  const refreshSeqRef = useRef(0);
   const loggedIn = Boolean(daemon?.auth.logged_in);
 
   const refresh = useCallback(async () => {
+    const seq = ++refreshSeqRef.current;
     if (!loggedIn) {
       setJobs([]);
       setQueueStatus(null);
       setSelectedId(null);
       setError(null);
+      setLoading(false);
       return;
     }
     setLoading(true);
     setError(null);
     try {
-      const [list, qStatus] = await Promise.all([
+      const [listResult, queueResult] = await Promise.allSettled([
         bridgeApi.listTrackedJobs(),
         bridgeApi.getQueueStatus(),
       ]);
-      setJobs(list);
-      setQueueStatus(qStatus);
-      setSelectedId((prev) => {
-        if (prev && list.some((j) => j.job_id === prev)) return prev;
-        return list[0]?.job_id ?? null;
-      });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (refreshSeqRef.current !== seq) {
+        return;
+      }
+
+      const errors: string[] = [];
+      if (listResult.status === "fulfilled") {
+        const list = listResult.value;
+        setJobs(list);
+        setSelectedId((prev) => {
+          if (prev && list.some((j) => j.job_id === prev)) return prev;
+          return list[0]?.job_id ?? null;
+        });
+      } else {
+        errors.push(
+          listResult.reason instanceof Error
+            ? listResult.reason.message
+            : String(listResult.reason),
+        );
+      }
+
+      if (queueResult.status === "fulfilled") {
+        setQueueStatus(queueResult.value);
+      } else {
+        errors.push(
+          queueResult.reason instanceof Error
+            ? queueResult.reason.message
+            : String(queueResult.reason),
+        );
+      }
+
+      setError(errors.length > 0 ? errors.join(" · ") : null);
     } finally {
-      setLoading(false);
+      if (refreshSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
   }, [bridgeApi, loggedIn]);
 
@@ -141,16 +169,21 @@ export function JobsView({
   };
 
   const handleCancel = async (jobId: string) => {
+    refreshSeqRef.current += 1;
     setCancelling(true);
     setError(null);
     try {
       await bridgeApi.cancelJob(jobId);
-      const [updated, qStatus] = await Promise.all([
+      const [jobResult, queueResult] = await Promise.allSettled([
         bridgeApi.getJobStatus(jobId),
         bridgeApi.getQueueStatus(),
       ]);
-      setJobs((prev) => prev.map((j) => (j.job_id === jobId ? updated : j)));
-      setQueueStatus(qStatus);
+      if (jobResult.status === "fulfilled") {
+        setJobs((prev) => prev.map((j) => (j.job_id === jobId ? jobResult.value : j)));
+      }
+      if (queueResult.status === "fulfilled") {
+        setQueueStatus(queueResult.value);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -160,6 +193,7 @@ export function JobsView({
 
   const handleToggleQueue = async () => {
     if (!queueStatus) return;
+    refreshSeqRef.current += 1;
     setQueueBusy(true);
     setError(null);
     try {
@@ -175,6 +209,7 @@ export function JobsView({
   };
 
   const handlePriorityChange = async (jobId: string, priority: JobPriority) => {
+    refreshSeqRef.current += 1;
     setPriorityBusy(true);
     setError(null);
     try {
@@ -248,8 +283,11 @@ export function JobsView({
                 <span className="mono t2">
                   {queueStatus.queued_jobs} / {queueStatus.max_queued_jobs} queued
                 </span>
+                <span className="t3" aria-hidden="true">
+                  ·
+                </span>
                 <span className="mono t3">
-                  {queueStatus.running_shards} / {queueStatus.total_node_slots} slots
+                  {queueStatus.used_node_slots} / {queueStatus.total_node_slots} slots
                 </span>
               </div>
               <button
@@ -304,7 +342,7 @@ export function JobsView({
                       onClick={() => setSelectedId(job.job_id)}
                     >
                       <div className="job-item-top">
-                        <span className="mono">{shortId(job.job_id, 16)}</span>
+                        <span className="mono truncate">{shortId(job.job_id, 16)}</span>
                         <div className="job-item-badges">
                           {job.priority === "interactive" && (
                             <span className="pillx amber">Urgent</span>

@@ -260,7 +260,7 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
       running_shards: 1,
       active_nodes: 1,
       total_node_slots: 4,
-      used_node_slots: 1,
+      used_node_slots: 2,
     });
     vi.mocked(bridgeApi.pauseQueue).mockResolvedValue({
       paused: true,
@@ -270,7 +270,7 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
       running_shards: 1,
       active_nodes: 1,
       total_node_slots: 4,
-      used_node_slots: 1,
+      used_node_slots: 2,
     });
     vi.mocked(bridgeApi.resumeQueue).mockResolvedValue({
       paused: false,
@@ -280,7 +280,7 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
       running_shards: 1,
       active_nodes: 1,
       total_node_slots: 4,
-      used_node_slots: 1,
+      used_node_slots: 2,
     });
     vi.mocked(bridgeApi.listTrackedJobs).mockResolvedValue([
       {
@@ -329,7 +329,8 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     const queueBar = await screen.findByLabelText("Account queue status");
     expect(within(queueBar).getByText("Active")).toBeInTheDocument();
     expect(within(queueBar).getByText("2 / 64 queued")).toBeInTheDocument();
-    expect(within(queueBar).getByText("1 / 4 slots")).toBeInTheDocument();
+    expect(within(queueBar).getByText("·")).toBeInTheDocument();
+    expect(within(queueBar).getByText("2 / 4 slots")).toBeInTheDocument();
 
     await userEvent.click(within(queueBar).getByRole("button", { name: "Pause Queue" }));
     expect(bridgeApi.pauseQueue).toHaveBeenCalledTimes(1);
@@ -339,8 +340,9 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     expect(bridgeApi.resumeQueue).toHaveBeenCalledTimes(1);
     expect(within(queueBar).getByText("Active")).toBeInTheDocument();
 
-    // Left pane shows Urgent and Background badges, omitting default Normal/Batch badge.
+    // Left pane shows Urgent and Background badges, omitting default Normal/Batch badge, with truncatable IDs.
     const jobList = screen.getByLabelText("Tracked jobs");
+    expect(within(jobList).getByText("job_urgent_1")).toHaveClass("truncate");
     expect(within(jobList).getByText("Urgent")).toBeInTheDocument();
     expect(within(jobList).getByText("Background")).toBeInTheDocument();
     expect(within(jobList).queryByText("Normal")).not.toBeInTheDocument();
@@ -354,6 +356,127 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     await userEvent.selectOptions(prioSelect, "interactive");
     expect(bridgeApi.setJobPriority).toHaveBeenCalledWith("job_normal_2", "interactive");
     expect(await within(jobList).findAllByText("Urgent")).toHaveLength(2);
+  });
+
+  it("preserves partial refresh data and discards stale refresh overwritten by queue mutation", async () => {
+    const online = makeDaemonStatus();
+    const bridgeApi = makeMockBridge(online);
+    vi.mocked(bridgeApi.listTrackedJobs).mockResolvedValueOnce([
+      {
+        job_id: "job_partial_ok",
+        submitter_device_id: "dev_local_01",
+        state: "queued",
+        kind: "single",
+        priority: "batch",
+        retry_policy: "idempotent",
+        failure_policy: "fail_fast",
+        sealed_manifest: "",
+        wrapped_keys: [],
+        shards: [],
+        created_at: "2026-12-06T03:00:00Z",
+      },
+    ]);
+    vi.mocked(bridgeApi.getQueueStatus).mockRejectedValueOnce(new Error("queue temporarily unavailable"));
+
+    render(<JobsView daemon={online} bridgeApi={bridgeApi} />);
+
+    // Partial failure keeps tracked jobs while surfacing the queue error banner.
+    const jobList = await screen.findByLabelText("Tracked jobs");
+    expect(await within(jobList).findByText("job_partial_ok")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("queue temporarily unavailable");
+
+    // Retry loads both jobs and queue status cleanly.
+    vi.mocked(bridgeApi.listTrackedJobs).mockResolvedValueOnce([
+      {
+        job_id: "job_race_ok",
+        submitter_device_id: "dev_local_01",
+        state: "queued",
+        kind: "single",
+        priority: "batch",
+        retry_policy: "idempotent",
+        failure_policy: "fail_fast",
+        sealed_manifest: "",
+        wrapped_keys: [],
+        shards: [],
+        created_at: "2026-12-06T03:00:00Z",
+      },
+    ]);
+    vi.mocked(bridgeApi.getQueueStatus).mockResolvedValueOnce({
+      paused: false,
+      max_queued_jobs: 64,
+      queued_jobs: 1,
+      queued_shards: 1,
+      running_shards: 0,
+      active_nodes: 1,
+      total_node_slots: 2,
+      used_node_slots: 0,
+    });
+
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    const retryQueueBar = await screen.findByLabelText("Account queue status");
+    expect(within(retryQueueBar).getByText("1 / 64 queued")).toBeInTheDocument();
+
+    // Now test mutation invalidating an in-flight refresh (both jobs and queue status).
+    let resolveInFlightList!: (value: Awaited<ReturnType<typeof bridgeApi.listTrackedJobs>>) => void;
+    let resolveInFlightQueue!: (value: Awaited<ReturnType<typeof bridgeApi.getQueueStatus>>) => void;
+    vi.mocked(bridgeApi.listTrackedJobs).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveInFlightList = resolve;
+        }),
+    );
+    vi.mocked(bridgeApi.getQueueStatus).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveInFlightQueue = resolve;
+        }),
+    );
+    vi.mocked(bridgeApi.pauseQueue).mockResolvedValueOnce({
+      paused: true,
+      max_queued_jobs: 64,
+      queued_jobs: 1,
+      queued_shards: 1,
+      running_shards: 0,
+      active_nodes: 1,
+      total_node_slots: 2,
+      used_node_slots: 0,
+    });
+
+    await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await userEvent.click(within(retryQueueBar).getByRole("button", { name: "Pause Queue" }));
+    expect(within(retryQueueBar).getByText("Paused")).toBeInTheDocument();
+
+    // Late resolution of the pre-mutation refresh must be discarded.
+    resolveInFlightList([
+      {
+        job_id: "job_stale_overwrite",
+        submitter_device_id: "dev_local_01",
+        state: "queued",
+        kind: "single",
+        priority: "batch",
+        retry_policy: "idempotent",
+        failure_policy: "fail_fast",
+        sealed_manifest: "",
+        wrapped_keys: [],
+        shards: [],
+        created_at: "2026-12-06T03:00:00Z",
+      },
+    ]);
+    resolveInFlightQueue({
+      paused: false,
+      max_queued_jobs: 64,
+      queued_jobs: 99,
+      queued_shards: 99,
+      running_shards: 0,
+      active_nodes: 1,
+      total_node_slots: 2,
+      used_node_slots: 0,
+    });
+    await waitFor(() => {
+      expect(within(retryQueueBar).getByText("Paused")).toBeInTheDocument();
+      expect(within(retryQueueBar).getByText("1 / 64 queued")).toBeInTheDocument();
+      expect(screen.queryByText("job_stale_overwrite")).not.toBeInTheDocument();
+    });
   });
 
   it("discards stale out-of-order log responses when switching jobs", async () => {

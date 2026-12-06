@@ -8,7 +8,7 @@ use compute_contracts::{
     ActiveLeaseRef, CasDigest, JobSpec, LeaseGrant, RetryPolicy, ShardConstraints,
     ShardFailureKind, ShardOutputRef, ShardSpec, ShardState, WrappedKeyEnvelope,
 };
-use compute_core::scheduler::{node_can_ever_match, select_node};
+use compute_core::scheduler::node_can_ever_match;
 use sqlx::{PgPool, Postgres, Transaction};
 
 use super::{
@@ -792,7 +792,6 @@ pub async fn activate_waiting_shards(
                 && n.budget.sharing_enabled
                 && !n.capabilities.disk_pressure
                 && node_can_ever_match(&job_stub, &shard_stub, n)
-                && select_node(&job_stub, &shard_stub, std::slice::from_ref(n)).is_some()
         });
 
         if ready_match {

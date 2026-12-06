@@ -1216,6 +1216,10 @@ impl WorkerRuntime {
                     .map(|g| g.len())
                     .unwrap_or(usize::MAX);
                 if active_count >= usize::try_from(max_leases).unwrap_or(usize::MAX) {
+                    if let Ok(hb) = self.build_heartbeat_message().await {
+                        self.outgoing.push(hb);
+                    }
+                    self.trigger_heartbeat();
                     self.outgoing.push(NodeClientMessage::ShardFailed {
                         job_id: lease.job_id,
                         shard_id: lease.shard_id,
@@ -4661,20 +4665,34 @@ mod tests {
             .await
             .expect("handle lease");
 
-        match runtime.outgoing.pop_front().expect("msg") {
-            NodeClientMessage::ShardFailed {
-                failure_kind: ShardFailureKind::NodePaused,
-                lease_id: 102,
-                message,
-                ..
-            } => {
-                assert!(
-                    message.as_deref().unwrap_or("").contains("concurrency cap"),
-                    "{message:?}"
-                );
+        let mut saw_heartbeat = false;
+        let mut saw_shard_failed = false;
+        while let Some(msg) = runtime.outgoing.pop_front() {
+            match msg {
+                NodeClientMessage::Heartbeat { active_leases, .. } => {
+                    assert_eq!(active_leases.len(), 1);
+                    saw_heartbeat = true;
+                }
+                NodeClientMessage::ShardFailed {
+                    failure_kind: ShardFailureKind::NodePaused,
+                    lease_id: 102,
+                    message,
+                    ..
+                } => {
+                    assert!(
+                        message.as_deref().unwrap_or("").contains("concurrency cap"),
+                        "{message:?}"
+                    );
+                    saw_shard_failed = true;
+                }
+                other => panic!("unexpected outgoing message: {other:?}"),
             }
-            other => panic!("expected NodePaused ShardFailed, got {other:?}"),
         }
+        assert!(
+            saw_heartbeat,
+            "expected fresh Heartbeat before/with rejection"
+        );
+        assert!(saw_shard_failed, "expected NodePaused ShardFailed");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

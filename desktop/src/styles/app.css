@@ -1162,6 +1162,16 @@ select.field.priority-select {
   cursor: pointer;
 }
 
+.modal-check-box {
+  height: var(--sp-30);
+  padding: 0 var(--sp-10);
+  border: var(--bw) solid var(--line);
+  border-radius: var(--r-8);
+  background: var(--raise);
+  color: var(--t1);
+  font-size: var(--fs-12-5);
+}
+
 .modal-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

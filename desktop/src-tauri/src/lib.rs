@@ -205,6 +205,10 @@ pub struct RunJobRequest {
     pub target_device_id: Option<String>,
     #[serde(default)]
     pub timeout_secs: Option<u32>,
+    #[serde(default)]
+    pub requires_gpu: bool,
+    #[serde(default)]
+    pub min_vram_gib: Option<u32>,
 }
 
 impl From<RunJobRequest> for SubmitEncryptedJobRequest {
@@ -222,6 +226,8 @@ impl From<RunJobRequest> for SubmitEncryptedJobRequest {
             priority: value.priority,
             target_device_id: value.target_device_id,
             timeout_secs: value.timeout_secs,
+            requires_gpu: value.requires_gpu,
+            min_vram_gib: value.min_vram_gib,
         }
     }
 }
@@ -1993,6 +1999,8 @@ mod tests {
             priority: JobPriority::Batch,
             target_device_id: None,
             timeout_secs: None,
+            requires_gpu: false,
+            min_vram_gib: None,
         })
         .await
         .expect_err("empty command must fail");
@@ -2005,12 +2013,31 @@ mod tests {
             priority: JobPriority::Interactive,
             target_device_id: Some("../bad-node".into()),
             timeout_secs: Some(60),
+            requires_gpu: false,
+            min_vram_gib: None,
         })
         .await
         .expect_err("bad target_device_id must fail");
         assert!(
             bad_target.contains("invalid target_device_id"),
             "{bad_target}"
+        );
+
+        let excessive_vram = run_job(RunJobRequest {
+            command: vec!["python3".into()],
+            image: Some("pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime".into()),
+            sync_dir: None,
+            priority: JobPriority::Interactive,
+            target_device_id: None,
+            timeout_secs: None,
+            requires_gpu: true,
+            min_vram_gib: Some(2048),
+        })
+        .await
+        .expect_err("min_vram_gib > 1024 must fail");
+        assert!(
+            excessive_vram.contains("1024"),
+            "unexpected vram error: {excessive_vram}"
         );
 
         let missing_sync = run_job(RunJobRequest {
@@ -2025,6 +2052,8 @@ mod tests {
             priority: JobPriority::Background,
             target_device_id: None,
             timeout_secs: None,
+            requires_gpu: false,
+            min_vram_gib: None,
         })
         .await
         .expect_err("missing sync_dir must fail");

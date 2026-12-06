@@ -19,6 +19,7 @@ use compute_contracts::{
 };
 use compute_core::dag::DagPlan;
 use compute_core::policy::{normalize_mac_address, validate_quiet_hours};
+use compute_core::workflows::{find_workload_preset, workload_presets};
 use compute_crypto::{DeviceKeys, DevicePublic, ManifestInputFile, sign_scoped_worker_cert};
 use compute_node::cache::CasStore;
 use compute_node::client::{
@@ -27,8 +28,9 @@ use compute_node::client::{
     StoredDeviceIdentity, redeem_pairing_code,
 };
 use compute_node::client_ops::{
-    LoginDeviceRequest, SubmitEncryptedShardsParams, collect_sync_dir, load_saved_job_key,
-    login_device, logout_device, resolve_data_dir, submit_encrypted_shards_with_clients,
+    LoginDeviceRequest, SubmitEncryptedShardsParams, collect_sync_dir,
+    compute_workspace_fingerprint, load_saved_job_key, login_device, logout_device,
+    resolve_data_dir, scan_and_plan_test_run, submit_encrypted_shards_with_clients,
     validate_scope_id,
 };
 use compute_node::ipc::{DaemonState, send_ipc_request, serve_ipc};
@@ -831,22 +833,59 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             print_output(json_mode, &nodes, &human);
         }
         Commands::Run(args) => {
+            let preset = match args.preset.as_deref() {
+                Some(id) => {
+                    let found = find_workload_preset(id).ok_or_else(|| {
+                        let valid: Vec<&str> = workload_presets().iter().map(|p| p.id).collect();
+                        format!(
+                            "unknown preset `{id}`; available presets: {}",
+                            valid.join(", ")
+                        )
+                    })?;
+                    Some(found)
+                }
+                None => None,
+            };
+            let command: Vec<String> = if !args.command.is_empty() {
+                args.command.clone()
+            } else if let Some(p) = preset {
+                p.default_command.iter().map(|s| (*s).to_owned()).collect()
+            } else {
+                return Err("specify a command after `--` or pass `--preset <ID>`".into());
+            };
+            let effective_image = args
+                .image
+                .clone()
+                .or_else(|| preset.map(|p| p.image.to_owned()));
+            let placement = args.placement();
+            let mut constraints = constraints_from_placement(&placement);
+            if let Some(p) = preset {
+                if p.requires_gpu {
+                    constraints.gpu_required = true;
+                }
+                if constraints.gpu_required
+                    && constraints.min_vram_bytes == 0
+                    && p.min_vram_bytes > 0
+                {
+                    constraints.min_vram_bytes = p.min_vram_bytes;
+                }
+            }
+
             if let (Some(lan_peer), Some(lan_peer_device)) =
                 (args.lan_peer.as_deref(), args.lan_peer_device.as_deref())
             {
-                let placement = args.placement();
                 let shard = ShardSpec {
                     shard_id: "shard-0".to_string(),
                     shard_index: 0,
                     use_action_cache: false,
-                    constraints: constraints_from_placement(&placement),
+                    constraints,
                     ..ShardSpec::default()
                 };
                 let cmds = HashMap::from([(
                     "shard-0".to_string(),
                     EncryptedShardCommand {
-                        image: args.image.clone(),
-                        command: args.command.clone(),
+                        image: effective_image,
+                        command,
                         env: Vec::new(),
                     },
                 )]);
@@ -865,20 +904,19 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 return Ok(ExitCode::SUCCESS);
             }
 
-            let placement = args.placement();
             let shard_id = "shard-0".to_string();
             let shard = ShardSpec {
                 shard_id: shard_id.clone(),
                 shard_index: 0,
                 use_action_cache: placement.cache,
-                constraints: constraints_from_placement(&placement),
+                constraints,
                 ..ShardSpec::default()
             };
             let cmds = HashMap::from([(
                 shard_id,
                 EncryptedShardCommand {
-                    image: args.image,
-                    command: args.command,
+                    image: effective_image,
+                    command,
                     env: Vec::new(),
                 },
             )]);
@@ -899,6 +937,232 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 cmds,
             )
             .await?;
+        }
+        Commands::Test(args) => {
+            let plan = scan_and_plan_test_run(
+                &args.dir,
+                args.framework.into_override(),
+                usize::from(args.shards),
+                args.image.as_deref(),
+                args.no_cache,
+            )?;
+            if args.dry_run {
+                let human_rows = plan
+                    .shards
+                    .iter()
+                    .map(|s| {
+                        format!(
+                            "  {}  targets=[{}]  cmd=`{}`",
+                            s.shard_id,
+                            s.targets.join(", "),
+                            s.command.join(" ")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let human = format!(
+                    "framework={} image={} shards={} idempotent={}\n{}",
+                    plan.framework.as_str(),
+                    plan.image,
+                    plan.shards.len(),
+                    plan.idempotent,
+                    human_rows
+                );
+                print_output(json_mode, &plan, &human);
+                return Ok(ExitCode::SUCCESS);
+            }
+
+            let mut shards = Vec::with_capacity(plan.shards.len());
+            let mut cmds = HashMap::with_capacity(plan.shards.len());
+            for s in plan.shards {
+                shards.push(ShardSpec {
+                    shard_id: s.shard_id.clone(),
+                    shard_index: s.shard_index,
+                    estimated_ms: s.estimated_ms,
+                    max_attempts: 2,
+                    use_action_cache: s.use_action_cache,
+                    constraints: ShardConstraints::default(),
+                    ..ShardSpec::default()
+                });
+                cmds.insert(
+                    s.shard_id,
+                    EncryptedShardCommand {
+                        image: Some(s.image),
+                        command: s.command,
+                        env: Vec::new(),
+                    },
+                );
+            }
+            let (resp, job_key, hub) = submit_encrypted_job_with_local_config(
+                &keystore_path,
+                &policy_path,
+                &data_dir,
+                SubmitEncryptedShardsParams {
+                    kind: JobKind::Fanout,
+                    priority: args.priority.into(),
+                    retry_policy: RetryPolicy::Idempotent,
+                    failure_policy: FailurePolicy::ContinueOnError,
+                    queue_timeout_secs: 60,
+                    idempotency_key: None,
+                    sync_dir: Some(&args.dir),
+                    shards,
+                    edges: Vec::new(),
+                    shard_commands: cmds,
+                },
+            )
+            .await?;
+            eprintln!(
+                "submitted {} test job {} ({} shards, image={})",
+                plan.framework.as_str(),
+                resp.job_id,
+                resp.shards.len(),
+                plan.image
+            );
+            let final_status =
+                stream_job_logs(json_mode, true, &hub, &resp.job_id, &job_key).await?;
+            let Some(status) = final_status else {
+                return Ok(ExitCode::FAILURE);
+            };
+            if json_mode && let Ok(summary) = serde_json::to_string_pretty(&status) {
+                println!("{summary}");
+            }
+            if status.state != JobState::Completed {
+                return Ok(ExitCode::FAILURE);
+            }
+        }
+        Commands::Watch(args) => {
+            let mut last_fp = compute_workspace_fingerprint(&args.dir)?;
+            let debounce = std::time::Duration::from_millis(args.debounce_ms);
+            let min_vram_bytes = args
+                .vram_gib
+                .map(|g| u64::from(g) * (1024 * 1024 * 1024))
+                .unwrap_or(0);
+            let gpu_required = args.gpu || min_vram_bytes > 0;
+            let image = args
+                .image
+                .clone()
+                .unwrap_or_else(|| "alpine:3.20".to_owned());
+
+            loop {
+                let shard = ShardSpec {
+                    shard_id: "shard-0".to_owned(),
+                    shard_index: 0,
+                    use_action_cache: true,
+                    constraints: ShardConstraints {
+                        gpu_required,
+                        min_vram_bytes,
+                        ..ShardConstraints::default()
+                    },
+                    ..ShardSpec::default()
+                };
+                let cmds = HashMap::from([(
+                    "shard-0".to_owned(),
+                    EncryptedShardCommand {
+                        image: Some(image.clone()),
+                        command: args.command.clone(),
+                        env: Vec::new(),
+                    },
+                )]);
+                let (resp, job_key, hub) = submit_encrypted_job_with_local_config(
+                    &keystore_path,
+                    &policy_path,
+                    &data_dir,
+                    SubmitEncryptedShardsParams {
+                        kind: JobKind::Single,
+                        priority: args.priority.into(),
+                        retry_policy: RetryPolicy::Idempotent,
+                        failure_policy: FailurePolicy::FailFast,
+                        queue_timeout_secs: 60,
+                        idempotency_key: None,
+                        sync_dir: Some(&args.dir),
+                        shards: vec![shard],
+                        edges: Vec::new(),
+                        shard_commands: cmds,
+                    },
+                )
+                .await?;
+                eprintln!(
+                    "[watch] running job {} (fingerprint {})",
+                    resp.job_id,
+                    &last_fp[..12]
+                );
+                let status = stream_job_logs(json_mode, true, &hub, &resp.job_id, &job_key)
+                    .await?
+                    .ok_or("watch job ended without status")?;
+                if args.once {
+                    if json_mode && let Ok(summary) = serde_json::to_string_pretty(&status) {
+                        println!("{summary}");
+                    }
+                    return Ok(if status.state == JobState::Completed {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    });
+                }
+                eprintln!(
+                    "[watch] job {} finished ({:?}); watching {} for changes (Ctrl-C to stop)",
+                    status.job_id,
+                    status.state,
+                    args.dir.display()
+                );
+
+                loop {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {
+                            eprintln!("[watch] stopped");
+                            return Ok(ExitCode::SUCCESS);
+                        }
+                        _ = tokio::time::sleep(debounce) => {}
+                    }
+                    let next_fp = compute_workspace_fingerprint(&args.dir)?;
+                    if next_fp != last_fp {
+                        // Coalesce burst edits across one quiet debounce window before submitting.
+                        let mut settled_fp = next_fp;
+                        loop {
+                            tokio::select! {
+                                _ = tokio::signal::ctrl_c() => {
+                                    eprintln!("[watch] stopped");
+                                    return Ok(ExitCode::SUCCESS);
+                                }
+                                _ = tokio::time::sleep(debounce) => {}
+                            }
+                            let probe = compute_workspace_fingerprint(&args.dir)?;
+                            if probe == settled_fp {
+                                break;
+                            }
+                            settled_fp = probe;
+                        }
+                        last_fp = settled_fp;
+                        break;
+                    }
+                }
+            }
+        }
+        Commands::Presets => {
+            let presets = workload_presets();
+            let human = presets
+                .iter()
+                .map(|p| {
+                    let vram_gib = p.min_vram_bytes / (1024 * 1024 * 1024);
+                    let gpu_col = if p.requires_gpu {
+                        format!("GPU >= {vram_gib} GiB")
+                    } else if vram_gib > 0 {
+                        format!("Optional GPU ({vram_gib} GiB)")
+                    } else {
+                        "CPU".to_owned()
+                    };
+                    format!(
+                        "{:<20}  {:<24}  image={}  cmd=`{}`  ({})",
+                        p.id,
+                        gpu_col,
+                        p.image,
+                        p.default_command.join(" "),
+                        p.description
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            print_output(json_mode, &presets, &human);
         }
         Commands::Fanout(args) => {
             let mut base_constraints = constraints_from_placement(&args.placement);
@@ -1077,61 +1341,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     )
                 })?;
             let hub = load_hub_client(&keystore_path)?;
-            let mut after = None;
-            let mut collected = Vec::new();
-            let mut draining_terminal = false;
-            loop {
-                let (entries, next_cursor, has_more) =
-                    decrypt_all_job_logs(&hub, &args.job_id, &job_key, after).await?;
-                if let Some(c) = next_cursor {
-                    after = Some(c);
-                }
-                if args.follow || !json_mode {
-                    for entry in &entries {
-                        if json_mode {
-                            if let Ok(line) = serde_json::to_string(entry) {
-                                println!("{line}");
-                            }
-                        } else {
-                            print!("{}", entry.text);
-                        }
-                    }
-                    if !json_mode {
-                        let _ = std::io::stdout().flush();
-                    }
-                } else {
-                    collected.extend(entries);
-                }
-                if !args.follow {
-                    break;
-                }
-                if draining_terminal {
-                    if !has_more {
-                        break;
-                    }
-                    continue;
-                }
-                let status = hub.get_job(&args.job_id).await?;
-                let terminal = matches!(
-                    status.state,
-                    JobState::Completed
-                        | JobState::Failed
-                        | JobState::Cancelled
-                        | JobState::TimedOut
-                );
-                if terminal {
-                    // Perform a final drain after terminal state is observed so trailing log frames are not missed.
-                    draining_terminal = true;
-                    continue;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            }
-            if json_mode
-                && !args.follow
-                && let Ok(text) = serde_json::to_string_pretty(&collected)
-            {
-                println!("{text}");
-            }
+            let _ = stream_job_logs(json_mode, args.follow, &hub, &args.job_id, &job_key).await?;
         }
         Commands::Artifacts(args) => {
             let store = FileKeyStore::new(&keystore_path);
@@ -1460,14 +1670,118 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
 }
 
 fn constraints_from_placement(p: &SubmitPlacementArgs) -> ShardConstraints {
+    let min_vram_bytes = p
+        .vram_gib
+        .map(|g| u64::from(g) * (1024 * 1024 * 1024))
+        .unwrap_or(0);
     ShardConstraints {
         os: p.os.clone(),
         arch: p.arch.clone(),
-        gpu_required: p.gpu,
+        gpu_required: p.gpu || min_vram_bytes > 0,
+        min_vram_bytes,
         sandbox: p.sandbox.into(),
         pinned_node_id: p.node.clone(),
         ..ShardConstraints::default()
     }
+}
+
+async fn stream_job_logs(
+    json_mode: bool,
+    follow: bool,
+    hub: &HubHttpClient,
+    job_id: &str,
+    job_key: &compute_crypto::JobKey,
+) -> Result<Option<compute_contracts::JobStatusResponse>, Box<dyn std::error::Error>> {
+    let mut after = None;
+    let mut collected = Vec::new();
+    let mut draining_terminal = false;
+    let mut terminal_status = None;
+    loop {
+        let (entries, next_cursor, has_more) =
+            decrypt_all_job_logs(hub, job_id, job_key, after).await?;
+        if let Some(c) = next_cursor {
+            after = Some(c);
+        }
+        if follow || !json_mode {
+            for entry in &entries {
+                if json_mode {
+                    if let Ok(line) = serde_json::to_string(entry) {
+                        println!("{line}");
+                    }
+                } else {
+                    print!("{}", entry.text);
+                }
+            }
+            if !json_mode {
+                let _ = std::io::stdout().flush();
+            }
+        } else {
+            collected.extend(entries);
+        }
+        if !follow {
+            break;
+        }
+        if draining_terminal {
+            if !has_more {
+                break;
+            }
+            continue;
+        }
+        let status = hub.get_job(job_id).await?;
+        let terminal = matches!(
+            status.state,
+            JobState::Completed | JobState::Failed | JobState::Cancelled | JobState::TimedOut
+        );
+        if terminal {
+            terminal_status = Some(status);
+            draining_terminal = true;
+            continue;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    if json_mode
+        && !follow
+        && let Ok(text) = serde_json::to_string_pretty(&collected)
+    {
+        println!("{text}");
+    }
+    Ok(terminal_status)
+}
+
+async fn submit_encrypted_job_with_local_config(
+    keystore_path: &Path,
+    policy_path: &Path,
+    data_dir: &Path,
+    params: SubmitEncryptedShardsParams<'_>,
+) -> Result<
+    (
+        compute_contracts::SubmitJobResponse,
+        compute_crypto::JobKey,
+        HubHttpClient,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    let store = FileKeyStore::new(keystore_path);
+    let identity = store
+        .load()?
+        .ok_or("not signed in; run `orbyn-compute login` first")?;
+    let engine = HttpEngineClient::new(&identity.engine_url)?;
+    let hub = HubHttpClient::new(&identity.hub_url, &identity.session_token)?;
+    let peer_cache_path = keystore_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("known-peers.json");
+    let key_dir = resolve_data_dir(policy_path, data_dir);
+    let (resp, job_key) = submit_encrypted_shards_with_clients(
+        &identity,
+        &engine,
+        &hub,
+        &peer_cache_path,
+        &key_dir,
+        params,
+    )
+    .await?;
+    Ok((resp, job_key, hub))
 }
 
 type PreparedShards = (Vec<ShardSpec>, HashMap<String, EncryptedShardCommand>);
@@ -1572,18 +1886,6 @@ async fn submit_cli_job(
     edges: Vec<ShardEdge>,
     cmds: HashMap<String, EncryptedShardCommand>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let store = FileKeyStore::new(keystore_path);
-    let identity = store
-        .load()?
-        .ok_or("not signed in; run `orbyn-compute login` first")?;
-    let engine = HttpEngineClient::new(&identity.engine_url)?;
-    let hub = HubHttpClient::new(&identity.hub_url, &identity.session_token)?;
-    let peer_cache_path = keystore_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("known-peers.json");
-    let key_dir = resolve_data_dir(policy_path, data_dir);
-
     let params = SubmitEncryptedShardsParams {
         kind,
         priority,
@@ -1596,15 +1898,9 @@ async fn submit_cli_job(
         edges,
         shard_commands: cmds,
     };
-    let (resp, _) = submit_encrypted_shards_with_clients(
-        &identity,
-        &engine,
-        &hub,
-        &peer_cache_path,
-        &key_dir,
-        params,
-    )
-    .await?;
+    let (resp, _, _) =
+        submit_encrypted_job_with_local_config(keystore_path, policy_path, data_dir, params)
+            .await?;
     print_output(
         json_mode,
         &resp,
@@ -2019,5 +2315,60 @@ mod tests {
             },
             other => panic!("expected Node, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn unit12_cli_test_dry_run_presets_and_vram_constraints() {
+        use std::process::ExitCode;
+        use uuid::Uuid;
+
+        use super::{constraints_from_placement, run_cli};
+
+        let dir = std::env::temp_dir().join(format!("orbyn-cli-unit12-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("src")).expect("mkdir src");
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"devDependencies":{"vitest":"^3.0.0"}}"#,
+        )
+        .expect("pkg json");
+        std::fs::write(dir.join("src/alpha.test.ts"), b"test('a', () => {});\n").expect("a");
+        std::fs::write(dir.join("src/beta.test.ts"), b"test('b', () => {});\n").expect("b");
+
+        let cli_test = Cli::try_parse_from([
+            "orbyn-compute",
+            "--json",
+            "test",
+            dir.to_str().expect("utf8 path"),
+            "--shards",
+            "2",
+            "--dry-run",
+        ])
+        .expect("parse test dry-run");
+        let code = run_cli(cli_test).await.expect("dry-run runs offline");
+        assert_eq!(code, ExitCode::SUCCESS);
+
+        let cli_presets =
+            Cli::try_parse_from(["orbyn-compute", "--json", "presets"]).expect("parse presets");
+        let code2 = run_cli(cli_presets).await.expect("presets runs offline");
+        assert_eq!(code2, ExitCode::SUCCESS);
+
+        let cli_vram = Cli::try_parse_from([
+            "orbyn-compute",
+            "run",
+            "--vram-gib",
+            "16",
+            "--preset",
+            "pytorch-cuda",
+        ])
+        .expect("parse vram");
+        if let Commands::Run(run_args) = cli_vram.command {
+            let constraints = constraints_from_placement(&run_args.placement());
+            assert!(constraints.gpu_required);
+            assert_eq!(constraints.min_vram_bytes, 16 * 1024 * 1024 * 1024);
+        } else {
+            panic!("expected Commands::Run");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

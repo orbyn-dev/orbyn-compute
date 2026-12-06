@@ -303,7 +303,14 @@ export function SettingsView({
     setError(null);
     setNotice(null);
     try {
-      const next = await bridgeApi.createPairingCode(pairingSuggestedName.trim() || undefined);
+      const suggested = pairingSuggestedName.trim() || undefined;
+      const pairingEmail =
+        webMode && (!auth?.account_id || !auth.account_id.includes("@"))
+          ? email.trim() || undefined
+          : undefined;
+      const next = pairingEmail
+        ? await bridgeApi.createPairingCode(suggested, pairingEmail)
+        : await bridgeApi.createPairingCode(suggested);
       if (pairingSeqRef.current === seq) {
         setPairing(next);
         setCopiedPairCmd(false);
@@ -366,6 +373,8 @@ export function SettingsView({
     : 0;
 
   const auth = daemon?.auth;
+  const pairingEmailMissing =
+    webMode && Boolean(auth?.logged_in) && !(auth?.account_id?.includes("@") ?? false);
   const query = find.trim().toLowerCase();
   const shown = SETTINGS_SECTIONS.filter((item) => item.label.toLowerCase().includes(query));
   const activeCategory =
@@ -532,16 +541,39 @@ export function SettingsView({
                           disabled={pairingBusy || !canManageSession}
                         />
                       </label>
+                      {pairingEmailMissing && (
+                        <label className="pair-name-field">
+                          <span>Account Email (required for pairing)</span>
+                          <input
+                            aria-label="Pairing account email"
+                            className="field"
+                            type="email"
+                            placeholder="you@example.com"
+                            value={email}
+                            onChange={(e) => setEmail(e.target.value)}
+                            disabled={pairingBusy || !canManageSession}
+                          />
+                        </label>
+                      )}
                       <button
                         type="button"
                         className="btn"
-                        disabled={pairingBusy || !canManageSession}
+                        disabled={
+                          pairingBusy ||
+                          !canManageSession ||
+                          (pairingEmailMissing && !email.trim().includes("@"))
+                        }
                         onClick={() => void handleCreatePairingCode()}
                       >
                         <Icon name="key" small />
                         {pairingBusy ? "Generating..." : "Generate 60s Pairing Code"}
                       </button>
                     </div>
+                    {pairingEmailMissing && !email.trim().includes("@") && (
+                      <p className="inline-note" style={{ marginTop: "var(--sp-8)" }}>
+                        Compute Hub requires your account email to bind the 60s pairing code.
+                      </p>
+                    )}
 
                     {pairing && (
                       <div className="pair-result">
@@ -628,6 +660,8 @@ export function SettingsView({
                           aria-label="Session Bearer Token"
                           className="field mono"
                           type="password"
+                          autoComplete="off"
+                          spellCheck={false}
                           required
                           placeholder="Paste Hub/Engine bearer token"
                           value={webToken}

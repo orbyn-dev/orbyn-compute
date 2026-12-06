@@ -140,7 +140,11 @@ impl HubConfig {
         let mut allowed_origins = Vec::new();
         for env_name in ["COMPUTE_CORS_ORIGINS", "COMPUTE_ALLOWED_ORIGINS"] {
             if let Some(raw) = non_empty(env_name) {
-                for origin in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                for origin in raw
+                    .split(',')
+                    .map(|s| s.trim().trim_end_matches('/'))
+                    .filter(|s| !s.is_empty())
+                {
                     if !allowed_origins.iter().any(|existing| existing == origin) {
                         allowed_origins.push(origin.to_owned());
                     }
@@ -306,8 +310,9 @@ mod tests {
             ("ORBYN_ENGINE_INTERNAL_URL", "http://server:8082"),
             (
                 "COMPUTE_CORS_ORIGINS",
-                "https://compute.orbyn.dev, https://pages.dev",
+                "https://compute.orbyn.dev/, https://pages.dev",
             ),
+            ("COMPUTE_ALLOWED_ORIGINS", "https://compute.orbyn.dev"),
             ("COMPUTE_WEB_DIST_DIR", "/srv/compute-web/dist"),
         ]);
         let web_cfg =

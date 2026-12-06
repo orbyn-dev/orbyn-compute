@@ -2066,12 +2066,19 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     expect(() => validateWebOriginUrl("Hub URL", "http://remote.example.com")).toThrow(/https:\/\//i);
     expect(() => validateWebOriginUrl("Hub URL", "https://compute.orbyn.dev/v1")).toThrow(/path/i);
 
+    let budgetPayload: unknown = null;
     const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       const auth = (init?.headers as Record<string, string> | undefined)?.Authorization;
+      if (auth === "Bearer non-json-tok") {
+        return new Response("<html>not json</html>", { status: 200 });
+      }
+      if (auth === "Bearer bad-shape-tok") {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
       if (auth !== "Bearer tok-web-secret") {
         return new Response(
-          JSON.stringify({ error: { code: "unauthorized", message: "Invalid bearer token." } }),
+          JSON.stringify({ code: "unauthorized", message: "Invalid bearer token." }),
           { status: 401 },
         );
       }
@@ -2080,8 +2087,38 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
           JSON.stringify({
             paused: false,
             max_queued_jobs: 64,
-            queued_jobs: 1,
-            queued_shards: 1,
+            queued_jobs: 2,
+            queued_shards: 2,
+            running_shards: 0,
+            active_nodes: 1,
+            total_node_slots: 4,
+            used_node_slots: 0,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === "https://compute.orbyn.dev/v1/queue/pause" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({
+            paused: true,
+            max_queued_jobs: 64,
+            queued_jobs: 2,
+            queued_shards: 2,
+            running_shards: 0,
+            active_nodes: 1,
+            total_node_slots: 4,
+            used_node_slots: 0,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === "https://compute.orbyn.dev/v1/queue/resume" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({
+            paused: false,
+            max_queued_jobs: 64,
+            queued_jobs: 2,
+            queued_shards: 2,
             running_shards: 0,
             active_nodes: 1,
             total_node_slots: 4,
@@ -2110,6 +2147,24 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
           { status: 200 },
         );
       }
+      if (url === "https://compute.orbyn.dev/v1/nodes/node_rtx/control" && init?.method === "POST") {
+        return new Response(null, { status: 204 });
+      }
+      if (url === "https://compute.orbyn.dev/v1/nodes/node_rtx/budget" && init?.method === "PUT") {
+        budgetPayload = JSON.parse(String(init.body));
+        return new Response(null, { status: 204 });
+      }
+      if (url === "https://compute.orbyn.dev/v1/nodes/node_rtx/wake" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({
+            device_id: "node_rtx",
+            sent: true,
+            relayed_by_device_id: "peer-1",
+            detail: "Magic packet relayed.",
+          }),
+          { status: 200 },
+        );
+      }
       if (url === "https://compute.orbyn.dev/v1/jobs?limit=50") {
         return new Response(
           JSON.stringify({
@@ -2123,6 +2178,16 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
                 completed_shards: 0,
                 failed_shards: 0,
                 created_at: "2026-12-06T00:00:00Z",
+              },
+              {
+                job_id: "job_web_2",
+                state: "completed",
+                kind: "single",
+                priority: "background",
+                shard_count: 1,
+                completed_shards: 1,
+                failed_shards: 0,
+                created_at: "2026-12-06T00:00:01Z",
               },
             ],
           }),
@@ -2155,8 +2220,29 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
           { status: 200 },
         );
       }
+      if (
+        url === "https://compute.orbyn.dev/v1/jobs/job_web_1/priority" &&
+        init?.method === "POST"
+      ) {
+        return new Response(
+          JSON.stringify({
+            job_id: "job_web_1",
+            submitter_device_id: "laptop-1",
+            state: "queued",
+            kind: "single",
+            priority: "interactive",
+            retry_policy: "idempotent",
+            failure_policy: "fail_fast",
+            sealed_manifest: "",
+            wrapped_keys: [],
+            shards: [],
+            created_at: "2026-12-06T00:00:00Z",
+          }),
+          { status: 200 },
+        );
+      }
       if (url === "https://compute.orbyn.dev/v1/jobs/job_web_1/cancel" && init?.method === "POST") {
-        return new Response(JSON.stringify({}), { status: 200 });
+        return new Response(null, { status: 204 });
       }
       if (url === "https://compute.orbyn.dev/v1/pairing/codes" && init?.method === "POST") {
         return new Response(
@@ -2168,7 +2254,7 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
           { status: 200 },
         );
       }
-      return new Response(JSON.stringify({ error: { code: "not_found", message: "missing" } }), {
+      return new Response(JSON.stringify({ code: "not_found", message: "missing" }), {
         status: 404,
       });
     });
@@ -2188,14 +2274,109 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
           }),
       });
 
-      // Rejected token must NOT remain stored.
+      // Rejected token, non-JSON 200 OK, and malformed /v1/queue payload must all fail without storing session.
       await expect(
         wb.connectWebHub!({
           hubUrl: "https://compute.orbyn.dev",
           token: "bad-tok",
         }),
       ).rejects.toThrow(/Invalid bearer token/i);
+      await expect(
+        wb.connectWebHub!({
+          hubUrl: "https://compute.orbyn.dev",
+          token: "non-json-tok",
+        }),
+      ).rejects.toThrow(/invalid JSON/i);
+      await expect(
+        wb.connectWebHub!({
+          hubUrl: "https://compute.orbyn.dev",
+          token: "bad-shape-tok",
+        }),
+      ).rejects.toThrow(/unexpected \/v1\/queue payload/i);
       expect((await wb.getDaemonStatus()).auth.logged_in).toBe(false);
+
+      // Verify hardened fetch options on call.
+      expect(mockFetch).toHaveBeenCalledWith(
+        "https://compute.orbyn.dev/v1/queue",
+        expect.objectContaining({
+          credentials: "omit",
+          redirect: "error",
+          cache: "no-store",
+          referrerPolicy: "no-referrer",
+        }),
+      );
+
+      // Verify in-flight connectWebHub cannot resurrect a session after signOutAccount().
+      let releaseSlowQueue!: () => void;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          () =>
+            new Promise<Response>((resolve) => {
+              releaseSlowQueue = () =>
+                resolve(
+                  new Response(
+                    JSON.stringify({
+                      paused: false,
+                      max_queued_jobs: 64,
+                      queued_jobs: 0,
+                      queued_shards: 0,
+                      running_shards: 0,
+                      active_nodes: 0,
+                      total_node_slots: 0,
+                      used_node_slots: 0,
+                    }),
+                    { status: 200 },
+                  ),
+                );
+            }),
+        ),
+      );
+      const pendingConnect = wb.connectWebHub!({
+        hubUrl: "https://compute.orbyn.dev",
+        token: "tok-web-secret",
+      });
+      await wb.signOutAccount();
+      releaseSlowQueue();
+      await expect(pendingConnect).rejects.toThrow(/cancelled/i);
+      expect((await wb.getDaemonStatus()).auth.logged_in).toBe(false);
+      vi.stubGlobal("fetch", mockFetch);
+
+      // Verify Desktop-only operations fail loudly with clean messages.
+      await expect(wb.setSharing(true)).rejects.toThrow(/Desktop app required/i);
+      await expect(wb.runJob({ command: ["echo"], priority: "batch" })).rejects.toThrow(
+        /Desktop app required/i,
+      );
+      await expect(wb.getJobLogs("job_web_1")).rejects.toThrow(/Desktop app required/i);
+      await expect(wb.listJobArtifacts("job_web_1")).rejects.toThrow(/Desktop app required/i);
+      await expect(wb.downloadJobArtifacts("job_web_1", "/tmp")).rejects.toThrow(
+        /Desktop app required/i,
+      );
+      await expect(wb.configureMcpClient("claude_code")).rejects.toThrow(/Desktop app required/i);
+      await expect(wb.openShellSession("node_rtx")).rejects.toThrow(/Desktop app required/i);
+      await expect(wb.setQuietHours({ enabled: true, start_hour: 22, end_hour: 7 })).rejects.toThrow(
+        /Desktop app required/i,
+      );
+
+      // Direct webBridge remote RPCs & exact RemoteBudgetUpdateRequest wire shape (B1 + N3).
+      await wb.connectWebHub!({
+        hubUrl: "https://compute.orbyn.dev",
+        token: "tok-web-secret",
+      });
+      const sampleBudget = makeDaemonStatus().active_budget;
+      await wb.remoteUpdateBudget("node_rtx", sampleBudget);
+      expect(budgetPayload).toEqual({
+        budget: sampleBudget,
+        max_concurrent_leases: sampleBudget.max_concurrent_leases,
+      });
+      await wb.remoteControlNode("node_rtx", "pause");
+      expect(await wb.wakeNode("node_rtx")).toMatchObject({ sent: true });
+      expect((await wb.pauseQueue()).paused).toBe(true);
+      expect((await wb.resumeQueue()).paused).toBe(false);
+      expect((await wb.setJobPriority("job_web_1", "interactive")).priority).toBe("interactive");
+      await expect(wb.getJobStatus("../evil")).rejects.toThrow(/1–128 characters/i);
+      await expect(wb.remoteControlNode("bad/id", "pause")).rejects.toThrow(/1–128 characters/i);
+      await wb.signOutAccount();
 
       render(<App bridgeApi={wb} runtimeMode="web" />);
 
@@ -2210,11 +2391,14 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
       await userEvent.click(screen.getByRole("button", { name: "Connect to Compute Hub" }));
       expect(await screen.findByText("Connect Web Dashboard")).toBeInTheDocument();
       expect(screen.getAllByText(/Session stays in memory only/i).length).toBeGreaterThanOrEqual(1);
+      const tokenInput = screen.getByLabelText("Session Bearer Token");
+      expect(tokenInput).toHaveAttribute("autocomplete", "off");
+      expect(tokenInput).toHaveAttribute("spellcheck", "false");
 
+      // Connect WITHOUT email first to exercise inline pairing email prompt (N2).
       await userEvent.clear(screen.getByLabelText("Compute Hub URL"));
       await userEvent.type(screen.getByLabelText("Compute Hub URL"), "https://compute.orbyn.dev");
-      await userEvent.type(screen.getByLabelText("Session Bearer Token"), "tok-web-secret");
-      await userEvent.type(screen.getByLabelText("Account Email"), "dev@orbyn.dev");
+      await userEvent.type(tokenInput, "tok-web-secret");
       await userEvent.click(screen.getByRole("button", { name: "Connect" }));
 
       expect(await screen.findByText(/Connected to Compute Hub/i)).toBeInTheDocument();
@@ -2223,7 +2407,8 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
       expect(sessionStorage.length).toBe(0);
       expect(document.cookie).toBe("");
 
-      // Pairing works from Web Account panel.
+      // Inline pairing email is requested in Pair card when missing from session.
+      await userEvent.type(screen.getByLabelText("Pairing account email"), "dev@orbyn.dev");
       await userEvent.click(screen.getByRole("button", { name: "Generate 60s Pairing Code" }));
       expect(await screen.findByLabelText("Pairing code")).toHaveTextContent("WXYZ-2345");
 
@@ -2238,9 +2423,19 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
       expect(await screen.findByText("linux-rtx")).toBeInTheDocument();
       expect(screen.queryByRole("button", { name: /Shell linux-rtx/i })).not.toBeInTheDocument();
 
-      // Jobs hides + Run Job and decrypt note replaces logs/artifacts while Cancel Job works.
+      // Jobs hides + Run Job, hydrates ONLY selected job_web_1 (never job_web_2), and Cancel Job works.
+      mockFetch.mockClear();
       await userEvent.click(screen.getByRole("button", { name: /Jobs & Logs/i }));
       expect((await screen.findAllByText("job_web_1")).length).toBeGreaterThanOrEqual(1);
+      expect(await screen.findByText("shard-0")).toBeInTheDocument();
+      expect(mockFetch).toHaveBeenCalledWith(
+        "https://compute.orbyn.dev/v1/jobs/job_web_1",
+        expect.anything(),
+      );
+      expect(mockFetch).not.toHaveBeenCalledWith(
+        "https://compute.orbyn.dev/v1/jobs/job_web_2",
+        expect.anything(),
+      );
       expect(screen.queryByRole("button", { name: /Run Job/i })).not.toBeInTheDocument();
       expect(
         screen.getByText(/E2E logs and artifacts decrypt locally in the Desktop app or CLI/i),

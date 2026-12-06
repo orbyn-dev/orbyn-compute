@@ -41,7 +41,7 @@ const PAIRING_REDEEM_MAX_ATTEMPTS: usize = 10;
 const PAIRING_RATE_LIMIT_MAX_KEYS: usize = 4096;
 const WAKE_COOLDOWN: Duration = Duration::from_secs(5);
 const WAKE_COOLDOWN_MAX_KEYS: usize = 4096;
-const WEB_CSP: &str = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self' https: http://127.0.0.1:* http://localhost:* http://[::1]:*; base-uri 'none'; frame-ancestors 'none'";
+const WEB_CSP: &str = "default-src 'self'; script-src 'self'; font-src 'self' data:; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self' https: http://127.0.0.1:* http://localhost:* http://[::1]:*; object-src 'none'; form-action 'self'; frame-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 fn validated_web_dist_dir(path: Option<&std::path::Path>) -> Option<PathBuf> {
     let dir = path?;
@@ -53,7 +53,11 @@ fn validated_web_dist_dir(path: Option<&std::path::Path>) -> Option<PathBuf> {
         tracing::warn!(dir = %dir.display(), "COMPUTE_WEB_DIST_DIR must be a non-symlink directory; static web UI disabled");
         return None;
     }
-    let index_path = dir.join("index.html");
+    let Ok(canonical_dir) = std::fs::canonicalize(dir) else {
+        tracing::warn!(dir = %dir.display(), "COMPUTE_WEB_DIST_DIR failed canonicalization; static web UI disabled");
+        return None;
+    };
+    let index_path = canonical_dir.join("index.html");
     let Ok(idx_meta) = std::fs::symlink_metadata(&index_path) else {
         tracing::warn!(index = %index_path.display(), "COMPUTE_WEB_DIST_DIR missing index.html; static web UI disabled");
         return None;
@@ -62,7 +66,97 @@ fn validated_web_dist_dir(path: Option<&std::path::Path>) -> Option<PathBuf> {
         tracing::warn!(index = %index_path.display(), "COMPUTE_WEB_DIST_DIR/index.html must be a regular non-symlink file; static web UI disabled");
         return None;
     }
-    Some(dir.to_path_buf())
+    let Ok(canonical_index) = std::fs::canonicalize(&index_path) else {
+        tracing::warn!(index = %index_path.display(), "COMPUTE_WEB_DIST_DIR/index.html failed canonicalization; static web UI disabled");
+        return None;
+    };
+    if !canonical_index.starts_with(&canonical_dir) {
+        tracing::warn!(index = %index_path.display(), "COMPUTE_WEB_DIST_DIR/index.html escapes dist dir; static web UI disabled");
+        return None;
+    }
+    Some(canonical_dir)
+}
+
+fn decode_pct_segment(seg: &str) -> Option<String> {
+    let bytes = seg.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn web_dist_path_is_safe(canonical_dist: &std::path::Path, req_path: &str) -> bool {
+    let mut cur = canonical_dist.to_path_buf();
+    let mut missing_target = false;
+
+    for raw_seg in req_path.trim_start_matches('/').split('/') {
+        if raw_seg.is_empty() || raw_seg == "." {
+            continue;
+        }
+        let Some(seg) = decode_pct_segment(raw_seg) else {
+            return false;
+        };
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." || seg.contains('/') || seg.contains('\\') || seg.contains('\0') {
+            return false;
+        }
+        cur.push(&seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return false;
+                }
+                let Ok(canon) = std::fs::canonicalize(&cur) else {
+                    return false;
+                };
+                if !canon.starts_with(canonical_dist) {
+                    return false;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                missing_target = true;
+                break;
+            }
+            Err(_) => return false,
+        }
+    }
+
+    if missing_target || req_path == "/" {
+        let index = canonical_dist.join("index.html");
+        let Ok(meta) = std::fs::symlink_metadata(&index) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return false;
+        }
+    }
+    true
+}
+
+async fn guard_web_dist_symlinks(
+    State(canonical_dist): State<PathBuf>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if !web_dist_path_is_safe(&canonical_dist, request.uri().path()) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    next.run(request).await
 }
 
 async fn apply_web_security_headers(request: Request, next: Next) -> Response {
@@ -230,6 +324,7 @@ pub fn router(state: HubState) -> Router {
         .merge(json_routes)
         .merge(cas_routes)
         .route("/v1", any(not_found))
+        .route("/v1/", any(not_found))
         .route("/v1/{*rest}", any(not_found));
 
     let app = if let Some(dist_dir) = validated_web_dist_dir(state.config.web_dist_dir.as_deref()) {
@@ -237,6 +332,10 @@ pub fn router(state: HubState) -> Router {
             ServeDir::new(&dist_dir).fallback(ServeFile::new(dist_dir.join("index.html")));
         let web_router = Router::new()
             .fallback_service(spa_service)
+            .layer(middleware::from_fn_with_state(
+                dist_dir,
+                guard_web_dist_symlinks,
+            ))
             .layer(middleware::from_fn(apply_web_security_headers));
         api_router.fallback_service(web_router)
     } else {
@@ -858,6 +957,7 @@ mod tests {
             web_dist_dir: Some(dir.clone()),
         };
         let pool = PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(50))
             .connect_lazy(&cfg.database_url)
             .expect("lazy pool");
         let app = router(HubState::new(
@@ -895,13 +995,34 @@ mod tests {
             .get(header::CONTENT_SECURITY_POLICY)
             .and_then(|v| v.to_str().ok())
             .expect("csp header");
+        assert!(csp.contains("script-src 'self'"), "{csp}");
+        assert!(csp.contains("font-src 'self' data:"), "{csp}");
+        assert!(csp.contains("object-src 'none'"), "{csp}");
+        assert!(csp.contains("form-action 'self'"), "{csp}");
+        assert!(csp.contains("frame-src 'none'"), "{csp}");
         assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
         let root_body = to_bytes(root_resp.into_body(), 1024 * 1024)
             .await
             .expect("body");
         assert!(String::from_utf8_lossy(&root_body).contains("Orbyn Web"));
 
-        // 2. Client-side SPA route (/fleet) falls back to index.html cleanly.
+        // 2. Client-side SPA route (/fleet) falls back to index.html cleanly, and /health works.
+        let health_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("health resp");
+        assert_eq!(health_resp.status(), StatusCode::OK);
+        let health_body = to_bytes(health_resp.into_body(), 1024).await.expect("body");
+        let health_json: serde_json::Value =
+            serde_json::from_slice(&health_body).expect("health json");
+        assert_eq!(health_json["version"], env!("CARGO_PKG_VERSION"));
+
         let spa_resp = app
             .clone()
             .oneshot(
@@ -918,24 +1039,26 @@ mod tests {
             .expect("body");
         assert!(String::from_utf8_lossy(&spa_body).contains("Orbyn Web"));
 
-        // 3. Missing /v1/* endpoint must return JSON 404 (never fall through to index.html!).
-        let missing_api = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/v1/does-not-exist")
-                    .body(Body::empty())
-                    .expect("req"),
-            )
-            .await
-            .expect("missing api");
-        assert_eq!(missing_api.status(), StatusCode::NOT_FOUND);
-        let missing_body = to_bytes(missing_api.into_body(), 1024 * 1024)
-            .await
-            .expect("body");
-        let missing_json: serde_json::Value =
-            serde_json::from_slice(&missing_body).expect("json 404");
-        assert_eq!(missing_json["code"], "not_found");
+        // 3. Missing /v1, /v1/, and /v1/* endpoints must return JSON 404 (never fall through to index.html!).
+        for api_path in ["/v1", "/v1/", "/v1/does-not-exist"] {
+            let missing_api = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(api_path)
+                        .body(Body::empty())
+                        .expect("req"),
+                )
+                .await
+                .expect("missing api");
+            assert_eq!(missing_api.status(), StatusCode::NOT_FOUND, "{api_path}");
+            let missing_body = to_bytes(missing_api.into_body(), 1024 * 1024)
+                .await
+                .expect("body");
+            let missing_json: serde_json::Value =
+                serde_json::from_slice(&missing_body).expect("json 404");
+            assert_eq!(missing_json["code"], "not_found", "{api_path}");
+        }
 
         // 4. Known protected /v1/jobs route still enforces 401 unauthorized JSON (not SPA fallback).
         let unauth_jobs = app
@@ -950,8 +1073,9 @@ mod tests {
             .expect("jobs unauth");
         assert_eq!(unauth_jobs.status(), StatusCode::UNAUTHORIZED);
 
-        // 5. CORS preflight OPTIONS works for allowed origins.
+        // 5. CORS preflight OPTIONS works for allowed origins and omits header for disallowed origins.
         let preflight = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method(Method::OPTIONS)
@@ -973,12 +1097,59 @@ mod tests {
             Some(&HeaderValue::from_static("https://compute.orbyn.dev"))
         );
 
-        // 6. Symlinked web_dist_dir is refused by validated_web_dist_dir.
+        let evil_preflight = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/v1/jobs")
+                    .header(header::ORIGIN, "https://evil.example")
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                    .body(Body::empty())
+                    .expect("evil preflight"),
+            )
+            .await
+            .expect("evil preflight resp");
+        assert!(
+            evil_preflight
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
+
+        // 6. Symlinked web_dist_dir, symlinked index.html, and symlinks inside dist_dir are refused.
         #[cfg(unix)]
         {
             let link_dir = dir.join("symlink-dist");
             std::os::unix::fs::symlink(&dir, &link_dir).expect("symlink");
             assert!(validated_web_dist_dir(Some(&link_dir)).is_none());
+
+            let outside_secret = std::env::temp_dir()
+                .join(format!("orbyn-outside-secret-{}.txt", uuid::Uuid::new_v4()));
+            std::fs::write(&outside_secret, b"top-secret").expect("secret");
+
+            let bad_dist =
+                std::env::temp_dir().join(format!("orbyn-bad-dist-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&bad_dist).expect("mkdir bad_dist");
+            std::os::unix::fs::symlink(&outside_secret, bad_dist.join("index.html"))
+                .expect("symlink index");
+            assert!(validated_web_dist_dir(Some(&bad_dist)).is_none());
+            let _ = std::fs::remove_dir_all(&bad_dist);
+
+            std::os::unix::fs::symlink(&outside_secret, dir.join("leak.txt"))
+                .expect("symlink file");
+            let leak_resp = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/leak.txt")
+                        .body(Body::empty())
+                        .expect("req"),
+                )
+                .await
+                .expect("leak resp");
+            assert_eq!(leak_resp.status(), StatusCode::NOT_FOUND);
+
+            let _ = std::fs::remove_file(&outside_secret);
         }
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -5,26 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="color-scheme" content="light dark" />
     <link rel="stylesheet" href="/src/styles/boot.css" />
-    <script>
-      /* Set the theme before first paint so there is no flash. Keep in step with src/lib/theme.ts. */
-      (function () {
-        var t = null;
-        try {
-          t = localStorage.getItem("orbyn-compute.theme");
-        } catch (e) {}
-        if (t !== "light" && t !== "dark" && t !== "dim") {
-          t = "light";
-          if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
-            var d = null;
-            try {
-              d = localStorage.getItem("orbyn-compute.dark-theme");
-            } catch (e) {}
-            t = d === "dim" ? "dim" : "dark";
-          }
-        }
-        document.documentElement.setAttribute("data-theme", t);
-      })();
-    </script>
+    <script src="/boot-theme.js"></script>
     <title>Orbyn Compute</title>
   </head>
   <body>
@@ -46,16 +27,7 @@
         <circle cx="148.2" cy="318.25" r="29" fill="currentColor" />
       </svg>
     </div>
-    <script>
-      /* Window starts hidden until first markup/CSS is ready; Rust shell also shows it after fallback timeout. */
-      (function () {
-        document.documentElement.dataset.bootShown = String(Date.now());
-        var internals = window.__TAURI_INTERNALS__;
-        if (!internals || typeof internals.invoke !== "function") return;
-        var background = getComputedStyle(document.documentElement).backgroundColor;
-        internals.invoke("show_window", { background: background }).catch(function () {});
-      })();
-    </script>
+    <script src="/boot-splash.js"></script>
     <div id="root" aria-busy="true"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

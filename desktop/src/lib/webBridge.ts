@@ -46,13 +46,24 @@ interface WebBridgeDeps {
 
 const DEFAULT_ENGINE_URL = "https://api.orbyn.dev";
 const DEFAULT_HUB_URL = "https://compute.orbyn.dev";
+const HUB_FETCH_TIMEOUT_MS = 15_000;
+const SAFE_RESOURCE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
 // Strictly ephemeral in-memory session; never stored in localStorage, sessionStorage, or cookies.
 let activeSession: WebHubSession | null = null;
+let sessionSeq = 0;
 
 function isLoopbackHost(hostname: string): boolean {
   const bare = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
   return bare === "localhost" || bare === "127.0.0.1" || bare === "::1";
+}
+
+function assertSafeResourceId(kind: string, value: string): string {
+  const trimmed = value.trim();
+  if (!SAFE_RESOURCE_ID_RE.test(trimmed)) {
+    throw new Error(`${kind} must be 1–128 characters of [A-Za-z0-9_-].`);
+  }
+  return trimmed;
 }
 
 export function validateWebOriginUrl(kind: string, raw: string): string {
@@ -108,6 +119,7 @@ export function defaultWebHubUrl(
 }
 
 export function resetWebHubSessionForTests(): void {
+  sessionSeq += 1;
   activeSession = null;
 }
 
@@ -131,11 +143,34 @@ function requireWebSession(): WebHubSession {
   return activeSession;
 }
 
-async function hubFetchJson<T>(
+function extractErrorMessage(text: string, status: number): string {
+  if (text.trim()) {
+    try {
+      const parsed = JSON.parse(text) as unknown;
+      const errObj =
+        parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
+      const nested =
+        errObj?.error && typeof errObj.error === "object"
+          ? (errObj.error as Record<string, unknown>)
+          : null;
+      const msg =
+        (typeof nested?.message === "string" && nested.message) ||
+        (typeof errObj?.message === "string" && errObj.message);
+      if (msg) {
+        return msg;
+      }
+    } catch {
+      // Non-JSON error body falls back to HTTP status.
+    }
+  }
+  return `Hub returned HTTP ${status}`;
+}
+
+async function hubFetchRaw(
   session: Pick<WebHubSession, "hubUrl" | "token">,
   path: string,
   init: { method?: string; body?: unknown } = {},
-): Promise<T> {
+): Promise<{ status: number; text: string }> {
   const headers: Record<string, string> = {
     Authorization: `Bearer ${session.token}`,
   };
@@ -144,37 +179,55 @@ async function hubFetchJson<T>(
     headers["Content-Type"] = "application/json";
     body = JSON.stringify(init.body);
   }
-  const resp = await fetch(`${session.hubUrl}${path}`, {
-    method: init.method ?? "GET",
-    headers,
-    body,
-  });
 
-  const text = await resp.text();
-  let parsed: unknown = null;
-  if (text.trim()) {
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      parsed = null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new Error("Request to Compute Hub timed out."));
+  }, HUB_FETCH_TIMEOUT_MS);
+
+  try {
+    const resp = await fetch(`${session.hubUrl}${path}`, {
+      method: init.method ?? "GET",
+      headers,
+      body,
+      credentials: "omit",
+      redirect: "error",
+      cache: "no-store",
+      referrerPolicy: "no-referrer",
+      signal: controller.signal,
+    });
+    const text = await resp.text();
+    if (!resp.ok) {
+      throw new Error(extractErrorMessage(text, resp.status));
     }
+    return { status: resp.status, text };
+  } finally {
+    clearTimeout(timer);
   }
+}
 
-  if (!resp.ok) {
-    const errObj =
-      parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
-    const nested =
-      errObj?.error && typeof errObj.error === "object"
-        ? (errObj.error as Record<string, unknown>)
-        : null;
-    const msg =
-      (typeof nested?.message === "string" && nested.message) ||
-      (typeof errObj?.message === "string" && errObj.message) ||
-      `Hub returned HTTP ${resp.status}`;
-    throw new Error(msg);
+async function hubFetchVoid(
+  session: Pick<WebHubSession, "hubUrl" | "token">,
+  path: string,
+  init: { method?: string; body?: unknown } = {},
+): Promise<void> {
+  await hubFetchRaw(session, path, init);
+}
+
+async function hubFetchJson<T>(
+  session: Pick<WebHubSession, "hubUrl" | "token">,
+  path: string,
+  init: { method?: string; body?: unknown } = {},
+): Promise<T> {
+  const { text } = await hubFetchRaw(session, path, init);
+  if (!text.trim()) {
+    throw new Error("Compute Hub returned an empty response where JSON was expected.");
   }
-
-  return parsed as T;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new Error("Compute Hub returned invalid JSON.");
+  }
 }
 
 function summaryFallbackToStatus(summary: JobSummaryWire): JobStatusResponse {
@@ -226,6 +279,7 @@ export function createWebBridge(deps: WebBridgeDeps): ComputeBridge {
       window.open(clean, "_blank", "noopener,noreferrer");
     },
     connectWebHub: async (request: ConnectWebHubRequest) => {
+      const seq = ++sessionSeq;
       const cleanHubUrl = validateWebOriginUrl("Hub URL", request.hubUrl);
       const cleanEngineUrl = request.engineUrl?.trim()
         ? validateWebOriginUrl("Engine URL", request.engineUrl)
@@ -238,11 +292,22 @@ export function createWebBridge(deps: WebBridgeDeps): ComputeBridge {
         throw new Error("Session bearer token contains invalid whitespace or control characters.");
       }
       const cleanLabel = request.label?.trim() || undefined;
-      // Live-verify token against Hub before holding it in module memory.
-      await hubFetchJson<QueueStatusResponse>(
+      // Live-verify token and expected /v1/queue payload shape before holding token in memory.
+      const queue = await hubFetchJson<QueueStatusResponse>(
         { hubUrl: cleanHubUrl, token: cleanToken },
         "/v1/queue",
       );
+      if (
+        !queue ||
+        typeof queue !== "object" ||
+        typeof queue.paused !== "boolean" ||
+        typeof queue.max_queued_jobs !== "number"
+      ) {
+        throw new Error("Compute Hub returned an unexpected /v1/queue payload.");
+      }
+      if (sessionSeq !== seq) {
+        throw new Error("Web session connection was cancelled before completing.");
+      }
       activeSession = {
         hubUrl: cleanHubUrl,
         engineUrl: cleanEngineUrl,
@@ -260,28 +325,31 @@ export function createWebBridge(deps: WebBridgeDeps): ComputeBridge {
     setWolMac: async () => desktopRequired("configuring Wake-on-LAN MAC"),
     wakeNode: async (deviceId) => {
       const session = requireWebSession();
+      const safeId = assertSafeResourceId("Device ID", deviceId);
       return hubFetchJson<WakeNodeResponse>(
         session,
-        `/v1/nodes/${encodeURIComponent(deviceId)}/wake`,
+        `/v1/nodes/${encodeURIComponent(safeId)}/wake`,
         { method: "POST" },
       );
     },
     pruneCache: async () => desktopRequired("pruning local CAS cache"),
     logout: async () => {
+      sessionSeq += 1;
       activeSession = null;
       return "Disconnected web session (in-memory token cleared).";
     },
     signInAccount: async () => desktopRequired("OPAQUE device registration"),
     signOutAccount: async () => {
+      sessionSeq += 1;
       activeSession = null;
       return "Disconnected web session (in-memory token cleared).";
     },
-    createPairingCode: async (suggestedName) => {
+    createPairingCode: async (suggestedName, accountEmail) => {
       const session = requireWebSession();
-      const email = session.label?.trim() ?? "";
+      const email = (accountEmail?.trim() || session.label?.trim() || "").trim();
       if (!email.includes("@")) {
         throw new Error(
-          "Enter your account email in Settings → Account before generating a pairing code.",
+          "Account email (user@domain) is required to generate a pairing code.",
         );
       }
       return hubFetchJson<CreatePairingCodeResponse>(session, "/v1/pairing/codes", {
@@ -300,70 +368,45 @@ export function createWebBridge(deps: WebBridgeDeps): ComputeBridge {
     },
     remoteControlNode: async (deviceId, action) => {
       const session = requireWebSession();
-      await hubFetchJson<unknown>(
-        session,
-        `/v1/nodes/${encodeURIComponent(deviceId)}/control`,
-        {
-          method: "POST",
-          body: { action },
-        },
-      );
+      const safeId = assertSafeResourceId("Device ID", deviceId);
+      await hubFetchVoid(session, `/v1/nodes/${encodeURIComponent(safeId)}/control`, {
+        method: "POST",
+        body: { action },
+      });
     },
     remoteUpdateBudget: async (deviceId, budget: NodeBudget) => {
       const session = requireWebSession();
-      await hubFetchJson<unknown>(
-        session,
-        `/v1/nodes/${encodeURIComponent(deviceId)}/budget`,
-        {
-          method: "PUT",
-          body: {
-            sharing_enabled: budget.sharing_enabled,
-            politeness_mode: budget.politeness_mode,
-            max_cpu_cores: budget.max_cpu_cores,
-            max_cpu_percent: budget.max_cpu_percent,
-            max_memory_bytes: budget.max_memory_bytes,
-            gpu_enabled: budget.gpu_enabled,
-            max_vram_bytes: budget.max_vram_bytes,
-            max_storage_bytes: budget.max_storage_bytes,
-            max_job_scratch_bytes: budget.max_job_scratch_bytes,
-            sandbox: budget.sandbox,
-            allow_bridge_network: budget.allow_bridge_network,
-            max_job_timeout_secs: budget.max_job_timeout_secs,
-            max_concurrent_leases: budget.max_concurrent_leases,
-          },
+      const safeId = assertSafeResourceId("Device ID", deviceId);
+      await hubFetchVoid(session, `/v1/nodes/${encodeURIComponent(safeId)}/budget`, {
+        method: "PUT",
+        body: {
+          budget,
+          max_concurrent_leases: budget.max_concurrent_leases,
         },
-      );
+      });
     },
     listTrackedJobs: async () => {
       const session = requireWebSession();
       const list = await hubFetchJson<JobListWire>(session, "/v1/jobs?limit=50");
       const summaries = Array.isArray(list?.jobs) ? list.jobs : [];
-      const details = await Promise.allSettled(
-        summaries.map((item) =>
-          hubFetchJson<JobStatusResponse>(session, `/v1/jobs/${encodeURIComponent(item.job_id)}`),
-        ),
-      );
-      return summaries.map((summary, idx) => {
-        const res = details[idx];
-        return res?.status === "fulfilled" ? res.value : summaryFallbackToStatus(summary);
-      });
+      return summaries.map(summaryFallbackToStatus);
     },
     getJobStatus: async (jobId) => {
       const session = requireWebSession();
+      const safeId = assertSafeResourceId("Job ID", jobId);
       return hubFetchJson<JobStatusResponse>(
         session,
-        `/v1/jobs/${encodeURIComponent(jobId)}`,
+        `/v1/jobs/${encodeURIComponent(safeId)}`,
       );
     },
     getJobLogs: async () =>
       desktopRequired("decrypting end-to-end encrypted job logs locally"),
     cancelJob: async (jobId) => {
       const session = requireWebSession();
-      await hubFetchJson<unknown>(
-        session,
-        `/v1/jobs/${encodeURIComponent(jobId)}/cancel`,
-        { method: "POST" },
-      );
+      const safeId = assertSafeResourceId("Job ID", jobId);
+      await hubFetchVoid(session, `/v1/jobs/${encodeURIComponent(safeId)}/cancel`, {
+        method: "POST",
+      });
     },
     getQueueStatus: async () => {
       if (!activeSession) {
@@ -381,9 +424,10 @@ export function createWebBridge(deps: WebBridgeDeps): ComputeBridge {
     },
     setJobPriority: async (jobId, priority) => {
       const session = requireWebSession();
+      const safeId = assertSafeResourceId("Job ID", jobId);
       return hubFetchJson<JobStatusResponse>(
         session,
-        `/v1/jobs/${encodeURIComponent(jobId)}/priority`,
+        `/v1/jobs/${encodeURIComponent(safeId)}/priority`,
         {
           method: "POST",
           body: { priority },

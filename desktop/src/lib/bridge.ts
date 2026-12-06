@@ -51,7 +51,7 @@ export interface ComputeBridge {
   logout: (forgetKeys: boolean) => Promise<string | null>;
   signInAccount: (request: SignInAccountRequest) => Promise<AuthSummary>;
   signOutAccount: (forgetKeys?: boolean) => Promise<string | null>;
-  createPairingCode: (suggestedName?: string) => Promise<CreatePairingCodeResponse>;
+  createPairingCode: (suggestedName?: string, accountEmail?: string) => Promise<CreatePairingCodeResponse>;
   listFleetNodes: () => Promise<NodeListResponse>;
   remoteControlNode: (deviceId: string, action: NodeControlAction) => Promise<void>;
   remoteUpdateBudget: (deviceId: string, budget: NodeBudget) => Promise<void>;
@@ -1068,7 +1068,7 @@ export const bridge: ComputeBridge = {
   },
   openLink: (url) =>
     isTauriRuntime() ? invoke<void>("open_link", { url }) : activeNonTauriBridge().openLink(url),
-  connectWebHub: (request) => {
+  connectWebHub: async (request) => {
     if (isTauriRuntime()) {
       throw new Error("Web Hub token connection is only used in web dashboard mode.");
     }
@@ -1131,10 +1131,10 @@ export const bridge: ComputeBridge = {
     isTauriRuntime()
       ? invoke<string | null>("sign_out_account", { forgetKeys })
       : activeNonTauriBridge().signOutAccount(forgetKeys),
-  createPairingCode: async (suggestedName) =>
+  createPairingCode: async (suggestedName, accountEmail) =>
     isTauriRuntime()
       ? invoke<CreatePairingCodeResponse>("create_pairing_code", { suggestedName })
-      : activeNonTauriBridge().createPairingCode(suggestedName),
+      : activeNonTauriBridge().createPairingCode(suggestedName, accountEmail),
   listFleetNodes: () =>
     isTauriRuntime()
       ? invoke<NodeListResponse>("list_fleet_nodes")

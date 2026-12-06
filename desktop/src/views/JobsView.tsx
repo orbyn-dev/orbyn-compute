@@ -206,12 +206,15 @@ export function JobsView({
   const [runError, setRunError] = useState<string | null>(null);
 
   const refreshSeqRef = useRef(0);
+  const detailSeqRef = useRef(0);
+  const attemptedHydrateIdsRef = useRef<Set<string>>(new Set());
   const lastOpenSignalRef = useRef(0);
   const runBusyRef = useRef(false);
   const loggedIn = Boolean(daemon?.auth.logged_in);
 
   const refresh = useCallback(async () => {
     const seq = ++refreshSeqRef.current;
+    attemptedHydrateIdsRef.current.clear();
     if (!loggedIn) {
       setJobs([]);
       setQueueStatus(null);
@@ -270,6 +273,30 @@ export function JobsView({
   }, [refresh]);
 
   const selectedJob = jobs.find((j) => j.job_id === selectedId) ?? null;
+  const selectedHasShards = (selectedJob?.shards.length ?? 0) > 0;
+
+  useEffect(() => {
+    if (!webMode || !loggedIn || !selectedId || !selectedJob || selectedHasShards) {
+      return;
+    }
+    if (attemptedHydrateIdsRef.current.has(selectedId)) {
+      return;
+    }
+    attemptedHydrateIdsRef.current.add(selectedId);
+    const seq = ++detailSeqRef.current;
+    const targetId = selectedId;
+    void bridgeApi
+      .getJobStatus(targetId)
+      .then((full) => {
+        if (detailSeqRef.current !== seq || activeJobIdRef.current !== targetId) {
+          return;
+        }
+        setJobs((prev) => prev.map((item) => (item.job_id === full.job_id ? full : item)));
+      })
+      .catch(() => {
+        // Keep summary row if on-demand hydration fails; user can click Refresh or Inspect.
+      });
+  }, [bridgeApi, loggedIn, selectedHasShards, selectedId, selectedJob, webMode]);
 
   const logRequestIdRef = useRef(0);
   const artifactRequestIdRef = useRef(0);
@@ -373,7 +400,7 @@ export function JobsView({
       .listFleetNodes()
       .then((res) => setFleetNodes(res.nodes.filter((n) => n.role !== "client")))
       .catch(() => undefined);
-  }, [bridgeApi, loggedIn]);
+  }, [bridgeApi, loggedIn, webMode]);
 
   useEffect(() => {
     if (openRunModalSignal > lastOpenSignalRef.current) {
@@ -402,6 +429,7 @@ export function JobsView({
     setError(null);
     try {
       const job = await bridgeApi.getJobStatus(id);
+      attemptedHydrateIdsRef.current.add(job.job_id);
       setJobs((prev) => [job, ...prev.filter((j) => j.job_id !== job.job_id)]);
       setSelectedId(job.job_id);
       setLookupId("");
@@ -687,11 +715,22 @@ export function JobsView({
 
           {jobs.length === 0 && !error ? (
             <div className="empty">
-              <h3>No local job keys found</h3>
+              <h3>{webMode ? "No account jobs found" : "No local job keys found"}</h3>
               <p>
-                Jobs submitted from this machine via <span className="mono">orbyn-compute run</span>{" "}
-                or MCP store a local <span className="mono">JobKey</span> so only your devices can
-                decrypt their logs.
+                {webMode ? (
+                  <>
+                    Jobs submitted from the Desktop app or{" "}
+                    <span className="mono">orbyn-compute run</span> will appear here for queue,
+                    priority, and cancellation management.
+                  </>
+                ) : (
+                  <>
+                    Jobs submitted from this machine via{" "}
+                    <span className="mono">orbyn-compute run</span> or MCP store a local{" "}
+                    <span className="mono">JobKey</span> so only your devices can decrypt their
+                    logs.
+                  </>
+                )}
               </p>
             </div>
           ) : (
@@ -727,7 +766,9 @@ export function JobsView({
                       >
                         <span>{statusLabel(job.kind)}</span>
                         <span className="num">
-                          {doneCount}/{job.shards.length} shards
+                          {webMode && job.shards.length === 0
+                            ? "Summary"
+                            : `${doneCount}/${job.shards.length} shards`}
                         </span>
                       </div>
                     </button>

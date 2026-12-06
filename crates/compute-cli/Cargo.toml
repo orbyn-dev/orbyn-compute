@@ -17,6 +17,7 @@ clap.workspace = true
 compute-contracts.workspace = true
 compute-core.workspace = true
 compute-crypto.workspace = true
+compute-hub.workspace = true
 compute-node.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -26,6 +27,10 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+sqlx.workspace = true
 
 [lints]
 workspace = true

@@ -58,10 +58,24 @@ pub enum Commands {
     Artifacts(ArtifactsArgs),
     /// Cancel a running or queued job.
     Cancel { job_id: String },
-    /// Hub server commands (enabled after Wave 3 Hub integration).
-    Hub(PlaceholderArgs),
+    /// Run or migrate the self-hosted Compute Hub coordinator.
+    Hub(HubArgs),
     /// MCP server commands (enabled in Unit 3).
     Mcp(PlaceholderArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct HubArgs {
+    #[command(subcommand)]
+    pub action: HubSubcommand,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum HubSubcommand {
+    /// Apply embedded Postgres SQLx migrations for Compute Hub.
+    Migrate,
+    /// Start the Compute Hub HTTP/WebSocket coordinator and scheduler.
+    Serve,
 }
 
 #[derive(Args, Debug)]
@@ -395,5 +409,22 @@ mod tests {
         assert_eq!(parse_byte_size("16GiB"), Ok(16 * 1024 * 1024 * 1024));
         assert_eq!(parse_byte_size("512MiB"), Ok(512 * 1024 * 1024));
         assert!(parse_byte_size("bad").is_err());
+
+        let hub_migrate =
+            Cli::try_parse_from(["orbyn-compute", "hub", "migrate"]).expect("parse hub migrate");
+        assert!(matches!(
+            hub_migrate.command,
+            Commands::Hub(HubArgs {
+                action: HubSubcommand::Migrate
+            })
+        ));
+        let hub_serve =
+            Cli::try_parse_from(["orbyn-compute", "hub", "serve"]).expect("parse hub serve");
+        assert!(matches!(
+            hub_serve.command,
+            Commands::Hub(HubArgs {
+                action: HubSubcommand::Serve
+            })
+        ));
     }
 }

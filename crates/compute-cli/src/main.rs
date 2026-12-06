@@ -11,8 +11,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use clap::Parser;
 use compute_contracts::{
-    DeviceRole, JobKind, JobPriority, JobSpec, LocalIpcRequest, NodeControlAction, NodeStatus,
-    SandboxKind, ShardConstraints, ShardSpec,
+    DeviceRole, JobKind, JobPriority, JobSpec, LocalIpcRequest, NodeBudget, NodeControlAction,
+    NodeStatus, SandboxKind, ShardConstraints, ShardSpec,
 };
 use compute_crypto::{DevicePublic, ManifestInputFile};
 use compute_node::cache::CasStore;
@@ -35,7 +35,8 @@ use tokio::sync::{RwLock, watch};
 use uuid::Uuid;
 
 use cli::{
-    Cli, Commands, DeviceAction, LimitsSubcommand, NodeSubcommand, ShareToggle, parse_byte_size,
+    Cli, Commands, DeviceAction, HubSubcommand, LimitsSubcommand, NodeSubcommand, ShareToggle,
+    parse_byte_size,
 };
 
 #[tokio::main]
@@ -153,7 +154,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     policy_path.clone(),
                     &target_data_dir.to_string_lossy(),
                 )?;
-                let mut snap = mgr.snapshot().await;
+                let snap = mgr.snapshot().await;
                 let mut ceiling = snap.ceiling.clone();
                 ceiling.max_cpu_cores = init.cpu;
                 ceiling.max_memory_bytes = parse_byte_size(&init.ram)?;
@@ -166,14 +167,29 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 }
                 let role: DeviceRole = init.role.into();
                 let share = role.can_share();
-                snap = mgr
-                    .update_local_ceiling(
-                        role,
-                        ceiling,
-                        Some(share),
-                        Some(target_data_dir.to_string_lossy().into_owned()),
-                    )
+                let target_dir_str = target_data_dir.to_string_lossy().into_owned();
+                let _ = mgr
+                    .update_local_ceiling(role, ceiling.clone(), Some(share), Some(target_dir_str))
                     .await?;
+                let active_req = NodeBudget {
+                    sharing_enabled: share,
+                    politeness_mode: mode,
+                    max_cpu_cores: ceiling.max_cpu_cores,
+                    max_cpu_percent: ceiling.max_cpu_percent,
+                    max_memory_bytes: ceiling.max_memory_bytes,
+                    gpu_enabled: ceiling.gpu_enabled,
+                    max_vram_bytes: ceiling.max_vram_bytes,
+                    max_storage_bytes: ceiling.max_storage_bytes,
+                    max_job_scratch_bytes: ceiling.max_job_scratch_bytes,
+                    sandbox: ceiling.max_sandbox,
+                    allow_bridge_network: ceiling.allow_bridge_network,
+                    max_job_timeout_secs: ceiling.max_job_timeout_secs,
+                    free_cpu_cores: ceiling.max_cpu_cores,
+                    free_memory_bytes: ceiling.max_memory_bytes,
+                    free_vram_bytes: ceiling.max_vram_bytes,
+                    free_storage_bytes: ceiling.max_storage_bytes,
+                };
+                let snap = mgr.apply_budget_update(&active_req).await?;
                 print_output(
                     json_mode,
                     &snap,
@@ -601,11 +617,26 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 &format!("cancelled job {job_id}"),
             );
         }
-        Commands::Hub(_) => {
-            let msg = "not enabled yet; added in Hub integration";
-            print_output(json_mode, &serde_json::json!({ "error": msg }), msg);
-            return Ok(ExitCode::from(2));
-        }
+        Commands::Hub(hub_args) => match hub_args.action {
+            HubSubcommand::Migrate => {
+                let config = compute_hub::HubConfig::from_env()?;
+                let pool = compute_hub::connect_pool(&config)
+                    .await
+                    .map_err(|_| "failed to connect to Compute Hub Postgres database")?;
+                compute_hub::migrate(&pool).await?;
+                print_output(
+                    json_mode,
+                    &serde_json::json!({ "migrated": true }),
+                    "compute-hub database migrations applied",
+                );
+            }
+            HubSubcommand::Serve => {
+                let config = compute_hub::HubConfig::from_env()?;
+                compute_hub::serve(config).await.map_err(|err| {
+                    std::io::Error::other(format!("compute-hub serve failed: {err}"))
+                })?;
+            }
+        },
         Commands::Mcp(_) => {
             let msg = "not enabled yet; added in Unit 3";
             print_output(json_mode, &serde_json::json!({ "error": msg }), msg);

@@ -1042,9 +1042,8 @@ impl WorkerRuntime {
         }
         let sealed_manifest = job_key.seal_manifest(account_id, job_id, &manifest)?;
         let sealed_bytes = sealed_manifest.to_bytes();
-        let manifest_hash = blake3::hash(&sealed_bytes).to_hex().to_string();
         self.cas_transport
-            .put_chunk(&manifest_hash, sealed_bytes)
+            .put_chunk(&manifest.root_blake3_hex, sealed_bytes)
             .await?;
 
         Ok(Some(CasDigest {

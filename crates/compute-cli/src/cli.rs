@@ -1,6 +1,7 @@
 //! Clap CLI definitions and size/argument parsers for `orbyn-compute`.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -69,8 +70,36 @@ pub enum Commands {
     Cancel { job_id: String },
     /// Run or migrate the self-hosted Compute Hub coordinator.
     Hub(HubArgs),
+    /// Issue, list, or revoke scoped compute-only worker certificates.
+    Worker(WorkerArgs),
     /// Run the local MCP server (stdio by default, or loopback --http) or print client config.
     Mcp(McpArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct WorkerArgs {
+    #[command(subcommand)]
+    pub action: WorkerSubcommand,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum WorkerSubcommand {
+    /// Issue and register a scoped compute-only worker certificate on Compute Hub.
+    IssueCert {
+        /// Unique scoped worker device identifier (`[A-Za-z0-9_-]`).
+        #[arg(long)]
+        name: String,
+        /// Certificate lifetime in days.
+        #[arg(long, default_value_t = 30)]
+        ttl_days: u32,
+        /// Output credentials file written with restrictive permissions (`0600` on Unix).
+        #[arg(long, value_name = "PATH")]
+        out: PathBuf,
+    },
+    /// List scoped workers registered for your account.
+    List,
+    /// Revoke a scoped worker certificate and disconnect its live session.
+    Revoke { worker_device_id: String },
 }
 
 #[derive(Args, Debug)]
@@ -135,11 +164,30 @@ pub enum NodeSubcommand {
     /// Show or update local resource limits.
     Limits(LimitsArgs),
     /// Run the local IPC daemon and outbound Hub worker loop.
-    Start,
+    Start(NodeStartArgs),
     /// Pause sharing and abort active leases cleanly.
     Pause,
     /// Stop accepting new leases while letting active leases finish.
     Drain,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct NodeStartArgs {
+    /// Optional LAN bind address (e.g. `127.0.0.1:9443` or `0.0.0.0:9443`) for direct CAS & offline fallback.
+    #[arg(long, value_name = "ADDR")]
+    pub lan_listen: Option<SocketAddr>,
+    /// Advertised LAN endpoint URL (defaults to `http://<lan-listen>`).
+    #[arg(long, value_name = "URL")]
+    pub lan_advertise: Option<String>,
+    /// Path to scoped worker credentials written by `orbyn-compute worker issue-cert`.
+    #[arg(long, value_name = "PATH", env = "ORBYN_COMPUTE_SCOPED_CERT")]
+    pub scoped_cert: Option<PathBuf>,
+    /// User-idle threshold in seconds for `idle-only` politeness mode.
+    #[arg(long, default_value_t = 300)]
+    pub idle_after_secs: u64,
+    /// Preempt shared/idle-only work while host runs on battery power.
+    #[arg(long)]
+    pub pause_on_battery: bool,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -397,6 +445,15 @@ pub struct RunArgs {
     pub retry_policy: CliRetryPolicy,
     #[arg(long)]
     pub idempotency_key: Option<String>,
+    /// Optional direct LAN peer endpoint URL for offline execution with zero Hub connectivity.
+    #[arg(long, requires = "lan_peer_device", value_name = "URL")]
+    pub lan_peer: Option<String>,
+    /// Trusted peer device ID corresponding to `--lan-peer`.
+    #[arg(long, requires = "lan_peer", value_name = "DEVICE_ID")]
+    pub lan_peer_device: Option<String>,
+    /// Optional directory to extract verified output artifacts from an offline `--lan-peer` run.
+    #[arg(long, value_name = "DIR")]
+    pub lan_output: Option<PathBuf>,
     #[arg(last = true, required = true)]
     pub command: Vec<String>,
 }
@@ -953,5 +1010,90 @@ mod tests {
             parse_shard_arg("a\0b=echo hi", 4).expect("nul lhs falls back to command"),
             ("shard-4".into(), vec!["a\0b=echo".into(), "hi".into()])
         );
+    }
+
+    #[test]
+    fn parses_unit6_lan_and_worker_flags() {
+        let node_start = Cli::try_parse_from([
+            "orbyn-compute",
+            "node",
+            "start",
+            "--lan-listen",
+            "127.0.0.1:9443",
+            "--scoped-cert",
+            "/tmp/worker.json",
+            "--idle-after-secs",
+            "120",
+            "--pause-on-battery",
+        ])
+        .expect("parse node start");
+        match node_start.command {
+            Commands::Node(NodeArgs {
+                action: NodeSubcommand::Start(s),
+            }) => {
+                assert_eq!(s.lan_listen, Some("127.0.0.1:9443".parse().expect("addr")));
+                assert_eq!(s.scoped_cert, Some(PathBuf::from("/tmp/worker.json")));
+                assert_eq!(s.idle_after_secs, 120);
+                assert!(s.pause_on_battery);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let lan_run = Cli::try_parse_from([
+            "orbyn-compute",
+            "run",
+            "--lan-peer",
+            "http://192.168.1.42:9443",
+            "--lan-peer-device",
+            "dev-studio",
+            "--",
+            "echo",
+            "offline",
+        ])
+        .expect("parse run --lan-peer");
+        match lan_run.command {
+            Commands::Run(r) => {
+                assert_eq!(r.lan_peer.as_deref(), Some("http://192.168.1.42:9443"));
+                assert_eq!(r.lan_peer_device.as_deref(), Some("dev-studio"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let issue = Cli::try_parse_from([
+            "orbyn-compute",
+            "worker",
+            "issue-cert",
+            "--name",
+            "gpu-box-1",
+            "--ttl-days",
+            "14",
+            "--out",
+            "/tmp/gpu-box.json",
+        ])
+        .expect("parse worker issue-cert");
+        match issue.command {
+            Commands::Worker(WorkerArgs {
+                action:
+                    WorkerSubcommand::IssueCert {
+                        name,
+                        ttl_days,
+                        out,
+                    },
+            }) => {
+                assert_eq!(name, "gpu-box-1");
+                assert_eq!(ttl_days, 14);
+                assert_eq!(out, PathBuf::from("/tmp/gpu-box.json"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let revoke = Cli::try_parse_from(["orbyn-compute", "worker", "revoke", "gpu-box-1"])
+            .expect("parse worker revoke");
+        assert!(matches!(
+            revoke.command,
+            Commands::Worker(WorkerArgs {
+                action: WorkerSubcommand::Revoke { .. }
+            })
+        ));
     }
 }

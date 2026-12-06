@@ -12,7 +12,7 @@ pub mod http;
 pub mod scheduler;
 pub mod ws;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
@@ -21,8 +21,8 @@ use sqlx::postgres::PgPoolOptions;
 use tokio::sync::{Notify, watch};
 
 pub use auth::{
-    DeviceState, HttpSessionVerifier, MockSessionVerifier, SessionVerifier, VerifiedSession,
-    VerifyError,
+    DeviceState, HttpSessionVerifier, MockSessionVerifier, ScopedNonceCache, SessionVerifier,
+    VerifiedSession, VerifyError,
 };
 pub use cas::CasStore;
 pub use config::{ConfigError, HubConfig};
@@ -39,6 +39,7 @@ pub struct HubState {
     pub cas: CasStore,
     pub live_nodes: Arc<LiveNodes>,
     pub scheduler_notify: Arc<Notify>,
+    pub scoped_nonces: Arc<Mutex<ScopedNonceCache>>,
     pub hub_started_at: Instant,
     pub hub_started_wall: DateTime<Utc>,
 }
@@ -58,6 +59,7 @@ impl HubState {
             cas,
             live_nodes: Arc::new(LiveNodes::new()),
             scheduler_notify: Arc::new(Notify::new()),
+            scoped_nonces: Arc::new(Mutex::new(ScopedNonceCache::default())),
             hub_started_at: Instant::now(),
             hub_started_wall: Utc::now(),
         }

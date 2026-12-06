@@ -206,6 +206,9 @@ pub struct NodeCapabilities {
     pub disk_pressure: bool,
     pub has_container_runtime: bool,
     pub warm_cas_digests: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub lan_endpoint: Option<String>,
 }
 
 /// Lifecycle state of a worker node connection on the hub.

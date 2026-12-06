@@ -1,7 +1,7 @@
 //! Session verification against `orbyn-engine` (`POST /internal/v1/sessions/check`)
 //! and mock verifiers for integration tests.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -13,6 +13,8 @@ use axum::http::header;
 use axum::http::request::Parts;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::Utc;
+use compute_crypto::{ScopedWorkerHttpAuth, verify_scoped_http_auth};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -262,6 +264,141 @@ impl FromRequestParts<HubState> for AuthUser {
             return Err(HubError::DeviceNotTrusted);
         }
         Ok(Self(session))
+    }
+}
+
+const SCOPED_HTTP_MAX_SKEW_SECS: i64 = 30;
+const SCOPED_NONCE_TTL_SECS: i64 = 60;
+const SCOPED_NONCE_MAX_ENTRIES: usize = 10_000;
+
+/// Bounded replay-nonce cache for `Authorization: OrbynScoped` CAS requests.
+#[derive(Default)]
+pub struct ScopedNonceCache {
+    seen: HashSet<(String, String)>,
+    order: VecDeque<(i64, String, String)>,
+}
+
+impl ScopedNonceCache {
+    fn check_and_insert(&mut self, device_id: &str, nonce: &str, now_unix: i64) -> bool {
+        while let Some((ts, _, _)) = self.order.front() {
+            if now_unix.saturating_sub(*ts) > SCOPED_NONCE_TTL_SECS
+                || self.order.len() >= SCOPED_NONCE_MAX_ENTRIES
+            {
+                if let Some((_, old_dev, old_nonce)) = self.order.pop_front() {
+                    self.seen.remove(&(old_dev, old_nonce));
+                }
+            } else {
+                break;
+            }
+        }
+        let key = (device_id.to_owned(), nonce.to_owned());
+        if !self.seen.insert(key.clone()) {
+            return false;
+        }
+        self.order.push_back((now_unix, key.0, key.1));
+        true
+    }
+}
+
+pub(crate) fn extract_orbyn_scoped(headers: &axum::http::HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| {
+            let (scheme, token) = raw.split_once(' ')?;
+            if scheme.eq_ignore_ascii_case("OrbynScoped") && !token.trim().is_empty() {
+                Some(token.trim())
+            } else {
+                None
+            }
+        })
+}
+
+/// Axum extractor strictly for `/v1/cas/*` routes accepting either a full `Bearer` session
+/// or an Ed25519-signed `Authorization: OrbynScoped` scoped worker header.
+#[allow(dead_code)]
+pub(crate) struct CasAuth {
+    pub(crate) account_id: String,
+    pub(crate) device_id: String,
+}
+
+impl FromRequestParts<HubState> for CasAuth {
+    type Rejection = HubError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &HubState) -> Result<Self, HubError> {
+        if let Some(token) = extract_bearer(&parts.headers) {
+            let session = state
+                .verifier
+                .check_session(token)
+                .await
+                .map_err(|err| match err {
+                    VerifyError::Unauthorized => HubError::Unauthorized,
+                    VerifyError::TransientUnavailable(_) => HubError::EngineUnavailable,
+                })?;
+            if session.device_state != DeviceState::Trusted {
+                return Err(HubError::DeviceNotTrusted);
+            }
+            return Ok(Self {
+                account_id: session.account_id,
+                device_id: session.device_id,
+            });
+        }
+
+        let Some(raw_b64) = extract_orbyn_scoped(&parts.headers) else {
+            return Err(HubError::Unauthorized);
+        };
+        let raw_bytes = URL_SAFE_NO_PAD
+            .decode(raw_b64)
+            .map_err(|_| HubError::Unauthorized)?;
+        let auth: ScopedWorkerHttpAuth =
+            serde_json::from_slice(&raw_bytes).map_err(|_| HubError::Unauthorized)?;
+
+        let now_unix = Utc::now().timestamp();
+        if (now_unix - auth.timestamp_unix).abs() > SCOPED_HTTP_MAX_SKEW_SECS {
+            return Err(HubError::Unauthorized);
+        }
+        if !auth.method.eq_ignore_ascii_case(parts.method.as_str()) {
+            return Err(HubError::Unauthorized);
+        }
+        let req_path = parts
+            .uri
+            .path_and_query()
+            .map(|pq| pq.as_str())
+            .unwrap_or_else(|| parts.uri.path());
+        if auth.path != req_path {
+            return Err(HubError::Unauthorized);
+        }
+        if auth.nonce.is_empty() || auth.nonce.len() > 128 {
+            return Err(HubError::Unauthorized);
+        }
+
+        let Some(worker) = crate::db::get_active_scoped_worker(
+            &state.pool,
+            &auth.worker_device_id,
+            &auth.account_id,
+        )
+        .await?
+        else {
+            return Err(HubError::Unauthorized);
+        };
+
+        let worker_signing_key =
+            decode_key32(&worker.worker_signing_key_b64).map_err(|()| HubError::Unauthorized)?;
+        verify_scoped_http_auth(&worker_signing_key, &auth).map_err(|_| HubError::Unauthorized)?;
+
+        let nonce_ok = state
+            .scoped_nonces
+            .lock()
+            .map_err(|_| HubError::Internal("scoped nonce cache lock poisoned".into()))?
+            .check_and_insert(&auth.worker_device_id, &auth.nonce, now_unix);
+        if !nonce_ok {
+            return Err(HubError::Unauthorized);
+        }
+
+        Ok(Self {
+            account_id: auth.account_id,
+            device_id: auth.worker_device_id,
+        })
     }
 }
 

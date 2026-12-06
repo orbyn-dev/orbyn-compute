@@ -31,7 +31,10 @@ zeroize.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+blake3.workspace = true
+reqwest.workspace = true
 sqlx.workspace = true
+tokio-tungstenite.workspace = true
 
 [lints]
 workspace = true

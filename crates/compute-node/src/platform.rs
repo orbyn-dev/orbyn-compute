@@ -128,6 +128,7 @@ pub fn probe_capabilities(
         disk_pressure,
         has_container_runtime: docker_available,
         warm_cas_digests,
+        lan_endpoint: None,
     }
 }
 

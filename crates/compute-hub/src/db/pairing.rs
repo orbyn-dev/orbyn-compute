@@ -3,11 +3,14 @@
 //! Only `BLAKE3` hashes of normalized Crockford Base32 codes are stored in
 //! Postgres so a database snapshot never discloses unredeemed plaintext codes.
 
+use std::net::IpAddr;
+
 use chrono::{Duration, Utc};
 use compute_contracts::{
     CreatePairingCodeRequest, CreatePairingCodeResponse, RedeemPairingCodeResponse,
 };
 use sqlx::{PgPool, Row};
+use url::Url;
 
 use crate::error::HubError;
 
@@ -56,7 +59,7 @@ pub fn normalize_pairing_code(raw: &str) -> Option<String> {
             'I' | 'L' => '1',
             other => other,
         };
-        if !CROCKFORD_ALPHABET.contains(&(mapped as u8)) {
+        if !mapped.is_ascii() || !CROCKFORD_ALPHABET.contains(&(mapped as u8)) {
             return None;
         }
         normalized.push(mapped);
@@ -79,6 +82,10 @@ pub fn hash_pairing_code(normalized_code: &str) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
+const SHELL_METACHARS: &[char] = &[
+    '\'', '"', '`', '$', ';', '&', '|', '<', '>', '(', ')', '{', '}', '\\', '*', '?', '!', '~', '#',
+];
+
 fn validate_http_url(kind: &str, raw: &str) -> Result<String, HubError> {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() || trimmed.len() > MAX_URL_LEN {
@@ -86,24 +93,39 @@ fn validate_http_url(kind: &str, raw: &str) -> Result<String, HubError> {
             "{kind} must be between 1 and {MAX_URL_LEN} characters."
         )));
     }
-    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || SHELL_METACHARS.contains(&c))
+    {
         return Err(HubError::BadRequest(format!(
-            "{kind} cannot contain whitespace or control characters."
+            "{kind} contains invalid characters."
         )));
     }
-    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
-        return Err(HubError::BadRequest(format!(
-            "{kind} must start with https:// or http://."
-        )));
-    }
-    let after_scheme = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .unwrap_or("");
-    if after_scheme.is_empty() || after_scheme.starts_with('/') {
+    let parsed = Url::parse(trimmed)
+        .map_err(|_| HubError::BadRequest(format!("{kind} is not a valid URL.")))?;
+    let Some(host) = parsed.host_str() else {
         return Err(HubError::BadRequest(format!("{kind} is missing a host.")));
+    };
+    let clean = parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+        && parsed.path() == "/";
+    if !clean {
+        return Err(HubError::BadRequest(format!(
+            "{kind} must be a clean origin URL with no path, userinfo, query, or fragment."
+        )));
     }
-    Ok(trimmed.to_string())
+    let bare_host = host.trim_start_matches('[').trim_end_matches(']');
+    let is_loopback = bare_host.eq_ignore_ascii_case("localhost")
+        || bare_host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    let scheme_ok = parsed.scheme() == "https" || (parsed.scheme() == "http" && is_loopback);
+    if !scheme_ok {
+        return Err(HubError::BadRequest(format!(
+            "{kind} must use https:// (or http:// only for loopback hosts)."
+        )));
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_owned())
 }
 
 /// Creates a 60-second single-use pairing code and stores only its BLAKE3 hash.
@@ -165,7 +187,11 @@ pub async fn create_pairing_code(
     .execute(pool)
     .await?;
 
-    let cli_command = format!("orbyn-compute pair --code {code} --hub {hub_url}");
+    let cli_command = if hub_url.contains('[') || hub_url.contains(']') {
+        format!("orbyn-compute pair --code {code} --hub '{hub_url}'")
+    } else {
+        format!("orbyn-compute pair --code {code} --hub {hub_url}")
+    };
     Ok(CreatePairingCodeResponse {
         code,
         expires_at_unix_ms: expires_at.timestamp_millis(),
@@ -255,5 +281,33 @@ mod tests {
         assert_eq!(normalize_pairing_code("ABC-DEF"), None);
         assert_eq!(normalize_pairing_code("ABCD-EFGH-I"), None);
         assert_eq!(normalize_pairing_code("ABCD-EFGU"), None); // 'U' is not in Crockford Base32
+        assert_eq!(normalize_pairing_code("ŁBCD-EFGH"), None); // non-ASCII multi-byte must fail
+        assert_eq!(normalize_pairing_code("ABĆD-EFGH"), None);
+    }
+
+    #[test]
+    fn validates_pairing_urls_strictly() {
+        assert_eq!(
+            validate_http_url("hub_url", "https://compute.orbyn.dev/").expect("https"),
+            "https://compute.orbyn.dev"
+        );
+        assert_eq!(
+            validate_http_url("hub_url", "http://127.0.0.1:8080/").expect("loopback v4"),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            validate_http_url("hub_url", "http://[::1]:8080/").expect("loopback v6"),
+            "http://[::1]:8080"
+        );
+        assert_eq!(
+            validate_http_url("hub_url", "http://localhost:8080").expect("localhost"),
+            "http://localhost:8080"
+        );
+
+        assert!(validate_http_url("hub_url", "http://compute.example.com").is_err());
+        assert!(validate_http_url("hub_url", "https://user:pass@orbyn.dev").is_err());
+        assert!(validate_http_url("hub_url", "https://orbyn.dev/path").is_err());
+        assert!(validate_http_url("hub_url", "https://orbyn.dev?x=1").is_err());
+        assert!(validate_http_url("hub_url", "https://orbyn.dev;rm").is_err());
     }
 }

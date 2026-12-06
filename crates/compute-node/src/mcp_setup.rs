@@ -85,59 +85,121 @@ fn find_spec(client_id: &str) -> Result<&'static McpClientSpec, NodeError> {
         })
 }
 
-fn client_paths(spec: &McpClientSpec, dirs: &McpBaseDirs) -> (PathBuf, PathBuf) {
+fn client_paths(spec: &McpClientSpec, dirs: &McpBaseDirs) -> (PathBuf, PathBuf, PathBuf) {
     match spec.id {
         "claude_desktop" => {
             let dir = dirs.app_config_dir.join("Claude");
             let file = dir.join("claude_desktop_config.json");
-            (dir, file)
+            (dirs.app_config_dir.clone(), dir, file)
         }
         "cursor" => {
             let dir = dirs.home_dir.join(".cursor");
             let file = dir.join("mcp.json");
-            (dir, file)
+            (dirs.home_dir.clone(), dir, file)
         }
         "windsurf" => {
             let dir = dirs.home_dir.join(".codeium").join("windsurf");
             let file = dir.join("mcp_config.json");
-            (dir, file)
+            (dirs.home_dir.clone(), dir, file)
         }
         "antigravity" => {
             let dir = dirs.home_dir.join(".gemini").join("antigravity");
             let file = dir.join("mcp_config.json");
-            (dir, file)
+            (dirs.home_dir.clone(), dir, file)
         }
         _ => unreachable!("client_id validated by find_spec"),
     }
 }
 
-fn ensure_not_symlink(path: &Path) -> Result<bool, NodeError> {
-    match fs::symlink_metadata(path) {
+fn ensure_safe_mcp_hierarchy(base_dir: &Path, target_file: &Path) -> Result<bool, NodeError> {
+    match fs::symlink_metadata(base_dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
                 return Err(NodeError::InvalidInput(format!(
-                    "refusing symlink MCP config path `{}`",
-                    path.display()
+                    "refusing symlink MCP base directory `{}`",
+                    base_dir.display()
                 )));
             }
-            if !meta.is_file() {
+            if !meta.is_dir() {
                 return Err(NodeError::InvalidInput(format!(
-                    "MCP config path `{}` exists and is not a regular file",
-                    path.display()
+                    "MCP base path `{}` is not a directory",
+                    base_dir.display()
                 )));
             }
-            Ok(true)
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(NodeError::Io {
-            context: "stat MCP config file",
-            source: err,
-        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(NodeError::Io {
+                context: "stat MCP base directory",
+                source: err,
+            });
+        }
     }
+
+    let rel = target_file.strip_prefix(base_dir).map_err(|_| {
+        NodeError::InvalidInput(format!(
+            "MCP config `{}` escapes base directory `{}`",
+            target_file.display(),
+            base_dir.display()
+        ))
+    })?;
+    let components: Vec<_> = rel.components().collect();
+    if components.is_empty() {
+        return Err(NodeError::InvalidInput(format!(
+            "invalid MCP config path `{}`",
+            target_file.display()
+        )));
+    }
+
+    let mut cursor = base_dir.to_path_buf();
+    for (idx, comp) in components.iter().enumerate() {
+        let std::path::Component::Normal(part) = comp else {
+            return Err(NodeError::InvalidInput(format!(
+                "unsafe component in MCP config path `{}`",
+                target_file.display()
+            )));
+        };
+        cursor.push(part);
+        let is_last = idx + 1 == components.len();
+        match fs::symlink_metadata(&cursor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(NodeError::InvalidInput(format!(
+                        "refusing symlink in MCP config path `{}`",
+                        cursor.display()
+                    )));
+                }
+                if is_last {
+                    if !meta.is_file() {
+                        return Err(NodeError::InvalidInput(format!(
+                            "MCP config path `{}` exists and is not a regular file",
+                            cursor.display()
+                        )));
+                    }
+                    return Ok(true);
+                } else if !meta.is_dir() {
+                    return Err(NodeError::InvalidInput(format!(
+                        "MCP config parent `{}` exists and is not a directory",
+                        cursor.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(false);
+            }
+            Err(err) => {
+                return Err(NodeError::Io {
+                    context: "stat MCP config hierarchy",
+                    source: err,
+                });
+            }
+        }
+    }
+    Ok(false)
 }
 
-fn read_json_object(path: &Path) -> Result<(bool, Map<String, Value>), NodeError> {
-    let exists = ensure_not_symlink(path)?;
+fn read_json_object(base_dir: &Path, path: &Path) -> Result<(bool, Map<String, Value>), NodeError> {
+    let exists = ensure_safe_mcp_hierarchy(base_dir, path)?;
     if !exists {
         return Ok((false, Map::new()));
     }
@@ -163,7 +225,12 @@ fn read_json_object(path: &Path) -> Result<(bool, Map<String, Value>), NodeError
     Ok((true, obj))
 }
 
-fn write_json_atomic(path: &Path, root: &Map<String, Value>) -> Result<(), NodeError> {
+fn write_json_atomic(
+    base_dir: &Path,
+    path: &Path,
+    root: &Map<String, Value>,
+) -> Result<(), NodeError> {
+    let _ = ensure_safe_mcp_hierarchy(base_dir, path)?;
     let parent = path.parent().ok_or_else(|| {
         NodeError::InvalidInput(format!("MCP config `{}` has no parent dir", path.display()))
     })?;
@@ -171,7 +238,7 @@ fn write_json_atomic(path: &Path, root: &Map<String, Value>) -> Result<(), NodeE
         context: "create MCP config directory",
         source,
     })?;
-    let _ = ensure_not_symlink(path)?;
+    let _ = ensure_safe_mcp_hierarchy(base_dir, path)?;
 
     let mut bytes = serde_json::to_vec_pretty(&Value::Object(root.clone()))?;
     bytes.push(b'\n');
@@ -214,11 +281,11 @@ fn write_json_atomic(path: &Path, root: &Map<String, Value>) -> Result<(), NodeE
 }
 
 fn inspect_client(spec: &McpClientSpec, dirs: &McpBaseDirs) -> McpClientStatus {
-    let (detect_dir, config_path) = client_paths(spec, dirs);
+    let (base_dir, detect_dir, config_path) = client_paths(spec, dirs);
     let path_str = config_path.to_string_lossy().into_owned();
     let dir_exists = fs::symlink_metadata(&detect_dir).is_ok();
 
-    match read_json_object(&config_path) {
+    match read_json_object(&base_dir, &config_path) {
         Ok((file_exists, root)) => {
             let detected = file_exists || dir_exists;
             let configured = root
@@ -294,8 +361,8 @@ pub fn configure_mcp_client_with_dirs(
         ));
     }
 
-    let (_, config_path) = client_paths(spec, dirs);
-    let (_, mut root) = read_json_object(&config_path)?;
+    let (base_dir, _, config_path) = client_paths(spec, dirs);
+    let (_, mut root) = read_json_object(&base_dir, &config_path)?;
 
     let servers_val = root
         .entry("mcpServers".to_owned())
@@ -315,7 +382,7 @@ pub fn configure_mcp_client_with_dirs(
         }),
     );
 
-    write_json_atomic(&config_path, &root)?;
+    write_json_atomic(&base_dir, &config_path, &root)?;
     Ok(inspect_client(spec, dirs))
 }
 
@@ -331,8 +398,8 @@ pub fn remove_mcp_client_with_dirs(
     dirs: &McpBaseDirs,
 ) -> Result<McpClientStatus, NodeError> {
     let spec = find_spec(client_id)?;
-    let (_, config_path) = client_paths(spec, dirs);
-    let (exists, mut root) = read_json_object(&config_path)?;
+    let (base_dir, _, config_path) = client_paths(spec, dirs);
+    let (exists, mut root) = read_json_object(&base_dir, &config_path)?;
     if !exists {
         return Ok(inspect_client(spec, dirs));
     }
@@ -345,7 +412,7 @@ pub fn remove_mcp_client_with_dirs(
             ))
         })?;
         if servers.remove(MCP_ENTRY_KEY).is_some() {
-            write_json_atomic(&config_path, &root)?;
+            write_json_atomic(&base_dir, &config_path, &root)?;
         }
     }
 
@@ -492,6 +559,31 @@ mod tests {
             .expect_err("symlink config file must be refused");
         assert!(matches!(err, NodeError::InvalidInput(_)));
         assert_eq!(fs::read_to_string(&decoy).expect("read decoy"), "{}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_parent_directory_without_writing_outside_base_dir() {
+        use std::os::unix::fs::symlink;
+
+        let (root, dirs) = temp_dirs("parent-symlink");
+        let outside_dir = root.join("outside");
+        fs::create_dir_all(&outside_dir).expect("mkdir outside");
+
+        let cursor_symlink = dirs.home_dir.join(".cursor");
+        symlink(&outside_dir, &cursor_symlink).expect("symlink parent dir");
+
+        let err = configure_mcp_client_with_dirs("cursor", &dirs, "orbyn-compute")
+            .expect_err("symlinked parent dir must be refused");
+        assert!(matches!(err, NodeError::InvalidInput(_)));
+        assert!(!outside_dir.join("mcp.json").exists());
+
+        let listed = list_mcp_clients_with_dirs(&dirs);
+        let cursor = listed.iter().find(|c| c.id == "cursor").expect("cursor");
+        assert!(!cursor.configured);
+        assert!(cursor.detail.contains("refusing symlink"));
 
         let _ = fs::remove_dir_all(&root);
     }

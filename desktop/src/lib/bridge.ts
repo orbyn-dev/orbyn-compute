@@ -840,10 +840,15 @@ export const bridge: ComputeBridge = {
       deviceName: request.device_name,
     });
   },
-  signOutAccount: (forgetKeys = true) =>
-    isDemoPreview()
-      ? demoBridge().signOutAccount(forgetKeys)
-      : invoke<string | null>("sign_out_account", { forgetKeys }),
+  signOutAccount: async (forgetKeys = true) => {
+    if (isDemoPreview()) {
+      return demoBridge().signOutAccount(forgetKeys);
+    }
+    if (!isTauriRuntime()) {
+      throw new Error("Launch the desktop app to sign out.");
+    }
+    return invoke<string | null>("sign_out_account", { forgetKeys });
+  },
   createPairingCode: async (suggestedName) => {
     if (isDemoPreview()) {
       return demoBridge().createPairingCode(suggestedName);

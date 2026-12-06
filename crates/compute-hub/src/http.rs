@@ -1,13 +1,13 @@
 //! Axum HTTP router and handlers for Compute Hub.
 
 use std::collections::{HashMap, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequest, Path, Query, Request, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
@@ -93,12 +93,7 @@ pub fn router(state: HubState) -> Router {
         .iter()
         .filter_map(|o| o.parse().ok())
         .collect();
-    let mut allowed_headers = vec![header::CONTENT_TYPE, header::AUTHORIZATION];
-    if let Some(ip_hdr) = &state.config.client_ip_header
-        && let Ok(name) = HeaderName::from_bytes(ip_hdr.as_bytes())
-    {
-        allowed_headers.push(name);
-    }
+    let allowed_headers = vec![header::CONTENT_TYPE, header::AUTHORIZATION];
     let cors = CorsLayer::new()
         .allow_origin(origins)
         .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE])
@@ -562,13 +557,10 @@ fn extract_pairing_client_ip(
 ) -> String {
     if let Some(name) = header_name
         && let Some(raw) = headers.get(name).and_then(|v| v.to_str().ok())
-        && let Some(first) = raw
-            .split(',')
-            .next()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        && let Some(rightmost) = raw.split(',').rev().map(str::trim).find(|s| !s.is_empty())
+        && let Ok(ip) = rightmost.parse::<IpAddr>()
     {
-        return first.to_owned();
+        return ip.to_string();
     }
     if let Some(ci) = extensions.get::<ConnectInfo<SocketAddr>>() {
         return ci.0.ip().to_string();
@@ -607,4 +599,38 @@ async fn redeem_pairing_code(
     let JsonBody(body) = JsonBody::<RedeemPairingCodeRequest>::from_request(req, &state).await?;
     let redeemed = db::redeem_pairing_code(&state.pool, &body.code).await?;
     Ok(Json(redeemed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::Extensions;
+
+    #[test]
+    fn extract_pairing_client_ip_uses_rightmost_valid_ip_and_falls_back_to_connect_info() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.1, 203.0.113.9"),
+        );
+        let mut ext = Extensions::new();
+        ext.insert(ConnectInfo(
+            "10.0.0.5:43210".parse::<SocketAddr>().expect("addr"),
+        ));
+
+        assert_eq!(
+            extract_pairing_client_ip(&headers, &ext, Some("x-forwarded-for")),
+            "203.0.113.9"
+        );
+
+        // Non-IP / spoofed header value must fall back to ConnectInfo peer IP.
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("not-an-ip, attacker-bucket"),
+        );
+        assert_eq!(
+            extract_pairing_client_ip(&headers, &ext, Some("x-forwarded-for")),
+            "10.0.0.5"
+        );
+    }
 }

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../components/Icon";
 import { bridge, isDemoPreview, isTauriRuntime, type ComputeBridge } from "../lib/bridge";
 import { CHOICES, type DarkTheme, type ThemeChoice } from "../lib/theme";
@@ -48,6 +48,8 @@ export function SettingsView({
   const [find, setFind] = useState("");
   const [mcpConfig, setMcpConfig] = useState<McpConfigSnippet | null>(null);
   const [mcpClients, setMcpClients] = useState<McpClientStatus[] | null>(null);
+  const [mcpLoading, setMcpLoading] = useState(false);
+  const [mcpError, setMcpError] = useState<string | null>(null);
   const [mcpBusyId, setMcpBusyId] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [copiedPairCmd, setCopiedPairCmd] = useState(false);
@@ -66,7 +68,35 @@ export function SettingsView({
   const [pairing, setPairing] = useState<CreatePairingCodeResponse | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
+  const authLockRef = useRef(false);
+  const pairingLockRef = useRef(false);
+  const pairingSeqRef = useRef(0);
+  const mcpWriteLockRef = useRef(false);
+  const mcpLoadSeqRef = useRef(0);
+  const copyMcpTimerRef = useRef<number | null>(null);
+  const copyPairTimerRef = useRef<number | null>(null);
+
   const canWriteLocal = bridgeApi !== bridge || isTauriRuntime() || isDemoPreview();
+
+  const loadMcpClients = useCallback(async () => {
+    const seq = ++mcpLoadSeqRef.current;
+    setMcpLoading(true);
+    setMcpError(null);
+    try {
+      const clients = await bridgeApi.listMcpClients();
+      if (mcpLoadSeqRef.current === seq) {
+        setMcpClients(clients);
+      }
+    } catch (err) {
+      if (mcpLoadSeqRef.current === seq) {
+        setMcpError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (mcpLoadSeqRef.current === seq) {
+        setMcpLoading(false);
+      }
+    }
+  }, [bridgeApi]);
 
   useEffect(() => {
     if (section !== "mcp") return;
@@ -81,31 +111,42 @@ export function SettingsView({
           if (active) setError(err instanceof Error ? err.message : String(err));
         });
     }
-    if (!mcpClients) {
-      void bridgeApi
-        .listMcpClients()
-        .then((clients) => {
-          if (active) setMcpClients(clients);
-        })
-        .catch((err) => {
-          if (active) setError(err instanceof Error ? err.message : String(err));
-        });
+    if (mcpClients === null && !mcpLoading && !mcpError) {
+      void loadMcpClients();
     }
     return () => {
       active = false;
     };
-  }, [bridgeApi, mcpClients, mcpConfig, section]);
+  }, [bridgeApi, loadMcpClients, mcpClients, mcpConfig, mcpError, mcpLoading, section]);
 
   useEffect(() => {
     if (!pairing) return;
     setNowMs(Date.now());
+    if (Date.now() >= pairing.expires_at_unix_ms) {
+      return;
+    }
     const timer = window.setInterval(() => {
-      setNowMs(Date.now());
+      const nextNow = Date.now();
+      setNowMs(nextNow);
+      if (nextNow >= pairing.expires_at_unix_ms) {
+        window.clearInterval(timer);
+      }
     }, 1000);
     return () => {
       window.clearInterval(timer);
     };
   }, [pairing]);
+
+  useEffect(() => {
+    return () => {
+      if (copyMcpTimerRef.current !== null) {
+        window.clearTimeout(copyMcpTimerRef.current);
+      }
+      if (copyPairTimerRef.current !== null) {
+        window.clearTimeout(copyPairTimerRef.current);
+      }
+    };
+  }, []);
 
   const selectSection = (next: SettingsSection) => {
     setSection(next);
@@ -118,7 +159,13 @@ export function SettingsView({
     try {
       await navigator.clipboard.writeText(mcpConfig.json);
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1800);
+      if (copyMcpTimerRef.current !== null) {
+        window.clearTimeout(copyMcpTimerRef.current);
+      }
+      copyMcpTimerRef.current = window.setTimeout(() => {
+        setCopied(false);
+        copyMcpTimerRef.current = null;
+      }, 1800);
     } catch {
       setError("Clipboard permission unavailable in this environment.");
     }
@@ -129,7 +176,13 @@ export function SettingsView({
     try {
       await navigator.clipboard.writeText(pairing.cli_command);
       setCopiedPairCmd(true);
-      window.setTimeout(() => setCopiedPairCmd(false), 1800);
+      if (copyPairTimerRef.current !== null) {
+        window.clearTimeout(copyPairTimerRef.current);
+      }
+      copyPairTimerRef.current = window.setTimeout(() => {
+        setCopiedPairCmd(false);
+        copyPairTimerRef.current = null;
+      }, 1800);
     } catch {
       setError("Clipboard permission unavailable in this environment.");
     }
@@ -137,6 +190,8 @@ export function SettingsView({
 
   const handleSignIn = async (event: React.FormEvent) => {
     event.preventDefault();
+    if (authLockRef.current) return;
+    authLockRef.current = true;
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -154,43 +209,58 @@ export function SettingsView({
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      authLockRef.current = false;
       setBusy(false);
     }
   };
 
   const handleLogout = async () => {
+    if (authLockRef.current) return;
+    authLockRef.current = true;
     setBusy(true);
     setError(null);
     setNotice(null);
     try {
       const msg = await bridgeApi.signOutAccount(true);
+      pairingSeqRef.current += 1;
       setPairing(null);
       await onRefreshDaemon();
       setNotice(msg ?? "Signed out and cleared local device keys.");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      authLockRef.current = false;
       setBusy(false);
     }
   };
 
   const handleCreatePairingCode = async () => {
+    if (pairingLockRef.current) return;
+    pairingLockRef.current = true;
+    const seq = ++pairingSeqRef.current;
     setPairingBusy(true);
     setError(null);
     setNotice(null);
     try {
       const next = await bridgeApi.createPairingCode(pairingSuggestedName.trim() || undefined);
-      setPairing(next);
-      setCopiedPairCmd(false);
-      setNowMs(Date.now());
+      if (pairingSeqRef.current === seq) {
+        setPairing(next);
+        setCopiedPairCmd(false);
+        setNowMs(Date.now());
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (pairingSeqRef.current === seq) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
+      pairingLockRef.current = false;
       setPairingBusy(false);
     }
   };
 
   const handleConfigureMcpClient = async (clientId: string) => {
+    if (mcpWriteLockRef.current) return;
+    mcpWriteLockRef.current = true;
     setMcpBusyId(clientId);
     setError(null);
     setNotice(null);
@@ -203,11 +273,14 @@ export function SettingsView({
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      mcpWriteLockRef.current = false;
       setMcpBusyId(null);
     }
   };
 
   const handleRemoveMcpClient = async (clientId: string) => {
+    if (mcpWriteLockRef.current) return;
+    mcpWriteLockRef.current = true;
     setMcpBusyId(clientId);
     setError(null);
     setNotice(null);
@@ -220,9 +293,12 @@ export function SettingsView({
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      mcpWriteLockRef.current = false;
       setMcpBusyId(null);
     }
   };
+
+  const mcpBusy = mcpBusyId !== null;
 
   const pairingRemainingSecs = pairing
     ? Math.max(0, Math.ceil((pairing.expires_at_unix_ms - nowMs) / 1000))
@@ -372,7 +448,7 @@ export function SettingsView({
                       </label>
                       <button
                         type="button"
-                        className="primary"
+                        className="btn"
                         disabled={pairingBusy || !canWriteLocal}
                         onClick={() => void handleCreatePairingCode()}
                       >
@@ -499,7 +575,7 @@ export function SettingsView({
                     <div className="auth-form-foot">
                       <button
                         type="submit"
-                        className="primary"
+                        className="btn"
                         disabled={busy || !canWriteLocal || !email.trim() || !password}
                       >
                         <Icon name="key" small />
@@ -583,7 +659,19 @@ export function SettingsView({
               </div>
 
               <div className="card settings-card">
-                {mcpClients === null ? (
+                {mcpError ? (
+                  <div className="kv settings-row">
+                    <span>Could not inspect installed AI agents: {mcpError}</span>
+                    <button
+                      type="button"
+                      className="ghost"
+                      disabled={mcpLoading}
+                      onClick={() => void loadMcpClients()}
+                    >
+                      {mcpLoading ? "Retrying..." : "Retry"}
+                    </button>
+                  </div>
+                ) : mcpClients === null ? (
                   <div className="kv settings-row">
                     <span>Inspecting installed AI agents...</span>
                   </div>
@@ -614,7 +702,7 @@ export function SettingsView({
                             <button
                               type="button"
                               className="ghost"
-                              disabled={rowBusy || !canWriteLocal}
+                              disabled={mcpBusy || !canWriteLocal}
                               aria-label={`Remove ${client.name}`}
                               onClick={() => void handleRemoveMcpClient(client.id)}
                             >
@@ -623,8 +711,8 @@ export function SettingsView({
                           ) : (
                             <button
                               type="button"
-                              className="primary"
-                              disabled={rowBusy || !canWriteLocal}
+                              className="btn"
+                              disabled={mcpBusy || !canWriteLocal}
                               aria-label={`Configure ${client.name}`}
                               onClick={() => void handleConfigureMcpClient(client.id)}
                             >

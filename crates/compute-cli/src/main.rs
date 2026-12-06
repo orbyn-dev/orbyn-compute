@@ -89,7 +89,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 &config_dir,
                 LoginDeviceRequest {
                     email: args.email,
-                    password,
+                    password: password.to_string(),
                     engine_url: args.engine,
                     hub_url: args.hub,
                     device_name: args.device_name,
@@ -114,13 +114,31 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             );
         }
         Commands::Pair(args) => {
+            let pre_resolved =
+                resolve_non_interactive_password(args.password.clone(), &args.password_env)?;
+            if pre_resolved.is_none() && !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                return Err(format!(
+                    "provide --password or set environment variable {} before redeeming a pairing code",
+                    args.password_env
+                )
+                .into());
+            }
             let redeemed = redeem_pairing_code(&args.hub, &args.code).await?;
-            let password = resolve_cli_password(args.password, &args.password_env, true)?;
+            let password = match pre_resolved {
+                Some(pw) => pw,
+                None => {
+                    eprintln!(
+                        "Pairing machine with {} on {} (hub: {})",
+                        redeemed.account_email, redeemed.engine_url, redeemed.hub_url
+                    );
+                    resolve_cli_password(None, &args.password_env, true)?
+                }
+            };
             let summary = login_device(
                 &config_dir,
                 LoginDeviceRequest {
                     email: redeemed.account_email,
-                    password,
+                    password: password.to_string(),
                     engine_url: redeemed.engine_url,
                     hub_url: redeemed.hub_url,
                     device_name: args.device_name.or(redeemed.suggested_name),
@@ -1583,27 +1601,37 @@ fn format_nodes_human(nodes: &[RegisteredNode]) -> String {
     lines.join("\n")
 }
 
-fn resolve_cli_password(
+fn resolve_non_interactive_password(
     flag: Option<String>,
     password_env: &str,
-    allow_prompt: bool,
-) -> Result<String, Box<dyn std::error::Error>> {
+) -> Result<Option<zeroize::Zeroizing<String>>, Box<dyn std::error::Error>> {
     if let Some(pw) = flag {
-        return Ok(pw);
+        return Ok(Some(zeroize::Zeroizing::new(pw)));
     }
     if let Ok(pw) = std::env::var(password_env)
         && !pw.is_empty()
     {
+        return Ok(Some(zeroize::Zeroizing::new(pw)));
+    }
+    Ok(None)
+}
+
+fn resolve_cli_password(
+    flag: Option<String>,
+    password_env: &str,
+    allow_prompt: bool,
+) -> Result<zeroize::Zeroizing<String>, Box<dyn std::error::Error>> {
+    if let Some(pw) = resolve_non_interactive_password(flag, password_env)? {
         return Ok(pw);
     }
     if allow_prompt && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
         eprint!("Orbyn account password: ");
         std::io::stderr().flush()?;
-        let mut line = String::new();
+        let mut line = zeroize::Zeroizing::new(String::new());
         std::io::stdin().read_line(&mut line)?;
         let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_owned();
         if !trimmed.is_empty() {
-            return Ok(trimmed);
+            return Ok(zeroize::Zeroizing::new(trimmed));
         }
     }
     Err(format!("provide --password or set environment variable {password_env}").into())
@@ -1652,7 +1680,9 @@ mod tests {
         }
 
         assert_eq!(
-            resolve_cli_password(Some("pw".into()), "UNUSED_ENV", false).expect("flag pw"),
+            resolve_cli_password(Some("pw".into()), "UNUSED_ENV", false)
+                .expect("flag pw")
+                .as_str(),
             "pw"
         );
         assert!(resolve_cli_password(None, "ORBYN_MISSING_PW_VAR_9999", false).is_err());

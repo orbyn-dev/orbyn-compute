@@ -709,14 +709,16 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
       />,
     );
 
-    // 1. Signed-out inline Sign In form invokes signInAccount and clears password input.
+    // 1. Signed-out inline Sign In form uses `.btn`, invokes signInAccount, and clears password input.
     const emailInput = screen.getByLabelText("Email");
     const passwordInput = screen.getByLabelText("Password");
     const deviceInput = screen.getByLabelText("Device Name (optional)");
+    const signInBtn = screen.getByRole("button", { name: /^Sign In$/i });
+    expect(signInBtn).toHaveClass("btn");
     await userEvent.type(emailInput, "user@orbyn.dev");
     await userEvent.type(passwordInput, "s3cret-passphrase");
     await userEvent.type(deviceInput, "mac-studio");
-    await userEvent.click(screen.getByRole("button", { name: /^Sign In$/i }));
+    await userEvent.click(signInBtn);
 
     expect(bridgeOut.signInAccount).toHaveBeenCalledWith({
       email: "user@orbyn.dev",
@@ -729,7 +731,7 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     expect(passwordInput).toHaveValue("");
     expect(await screen.findByRole("status")).toHaveTextContent("Signed in as user@orbyn.dev");
 
-    // 2. Signed-in view can generate a 60s pairing code with live countdown & copyable CLI command.
+    // 2. Signed-in view can generate a 60s pairing code with `.btn`, live countdown & expiry, and copyable CLI command.
     const online = makeDaemonStatus();
     const bridgeOnline = makeMockBridge(online);
     rerender(
@@ -744,8 +746,10 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
       />,
     );
 
+    const pairBtn = screen.getByRole("button", { name: /Generate 60s Pairing Code/i });
+    expect(pairBtn).toHaveClass("btn");
     await userEvent.type(screen.getByLabelText("Suggested Device Name (optional)"), "gpu-box");
-    await userEvent.click(screen.getByRole("button", { name: /Generate 60s Pairing Code/i }));
+    await userEvent.click(pairBtn);
     expect(bridgeOnline.createPairingCode).toHaveBeenCalledWith("gpu-box");
     expect(await screen.findByLabelText("Pairing code")).toHaveTextContent("ABCD-2345");
     expect(screen.getByLabelText("Pairing code countdown")).toHaveTextContent(/Expires in \d+s/);
@@ -757,7 +761,17 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
       "orbyn-compute pair --code ABCD-2345 --hub https://compute.orbyn.dev",
     );
 
-    // 3. MCP & Agents lists all 4 clients and runs one-click Configure / Remove.
+    // Expired pairing code transitions badge cleanly to "Expired".
+    vi.mocked(bridgeOnline.createPairingCode).mockResolvedValueOnce({
+      code: "EXPD-1234",
+      expires_at_unix_ms: Date.now() - 1000,
+      cli_command: "orbyn-compute pair --code EXPD-1234 --hub https://compute.orbyn.dev",
+    });
+    await userEvent.click(pairBtn);
+    expect(await screen.findByLabelText("Pairing code")).toHaveTextContent("EXPD-1234");
+    expect(screen.getByLabelText("Pairing code countdown")).toHaveTextContent("Expired");
+
+    // 3. MCP & Agents lists all 4 clients, uses `.btn` on Configure, and runs one-click Configure / Remove.
     const categories = screen.getByLabelText("Settings categories");
     await userEvent.click(within(categories).getByRole("button", { name: "MCP & Agents" }));
     expect(await screen.findByText("Claude Desktop")).toBeInTheDocument();
@@ -765,7 +779,9 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     expect(screen.getByText("Windsurf")).toBeInTheDocument();
     expect(screen.getByText("Antigravity")).toBeInTheDocument();
 
-    await userEvent.click(screen.getByRole("button", { name: "Configure Claude Desktop" }));
+    const configureClaudeBtn = screen.getByRole("button", { name: "Configure Claude Desktop" });
+    expect(configureClaudeBtn).toHaveClass("btn");
+    await userEvent.click(configureClaudeBtn);
     expect(bridgeOnline.configureMcpClient).toHaveBeenCalledWith("claude_desktop");
     expect(await screen.findByRole("status")).toHaveTextContent(
       "Configured Orbyn Compute MCP for Claude Desktop",
@@ -778,6 +794,37 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
       "Removed Orbyn Compute MCP from Cursor",
     );
     expect(screen.getByRole("button", { name: "Configure Cursor" })).toBeInTheDocument();
+  });
+
+  it("shows MCP inspection error with working Retry fallback and blocks signOutAccount in browser preview", async () => {
+    await expect(bridge.signOutAccount(true)).rejects.toThrow(
+      /Launch the desktop app to sign out/i,
+    );
+
+    const online = makeDaemonStatus();
+    const bridgeErr = makeMockBridge(online);
+    vi.mocked(bridgeErr.listMcpClients).mockRejectedValueOnce(new Error("permission denied"));
+
+    render(
+      <SettingsView
+        daemon={online}
+        themeChoice="system"
+        darkTheme="dark"
+        onThemeChange={vi.fn()}
+        onDarkThemeChange={vi.fn()}
+        onRefreshDaemon={vi.fn(async () => undefined)}
+        initialSection="mcp"
+        bridgeApi={bridgeErr}
+      />,
+    );
+
+    expect(
+      await screen.findByText(/Could not inspect installed AI agents: permission denied/i),
+    ).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Claude Desktop")).toBeInTheDocument();
+    expect(bridgeErr.listMcpClients).toHaveBeenCalledTimes(2);
   });
 
   it("provides clean offline DaemonStatusView and MCP config in browser preview", async () => {

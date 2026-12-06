@@ -1402,7 +1402,7 @@ select.field.priority-select {
 .auth-form-grid .field,
 .pair-name-field .field {
   width: 100%;
-  height: var(--sp-32);
+  height: var(--sp-30);
   border: var(--bw) solid var(--line);
   border-radius: var(--r-8);
   padding: 0 var(--sp-10);

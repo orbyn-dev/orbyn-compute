@@ -186,46 +186,57 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
     };
   }, [refreshDaemon]);
 
+  const toggleSidebar = useCallback(() => {
+    dragCleanupRef.current?.();
+    setSidebarHidden((prev) => !prev);
+  }, []);
+
   const openPalette = useCallback(() => {
-    setPaletteQuery("");
-    setPaletteIndex(0);
     setPaletteOpen(true);
   }, []);
 
   useEffect(() => {
     if (paletteOpen) {
+      setPaletteQuery("");
+      setPaletteIndex(0);
       paletteInputRef.current?.focus();
     }
   }, [paletteOpen]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "k") {
+      if (paletteOpen && e.key === "Escape") {
         e.preventDefault();
-        setPaletteOpen((prev) => {
-          if (!prev) {
-            setPaletteQuery("");
-            setPaletteIndex(0);
-          }
-          return !prev;
-        });
+        setPaletteOpen(false);
         return;
       }
 
       if (
         (e.metaKey || e.ctrlKey) &&
+        !e.shiftKey &&
+        !e.altKey &&
+        e.key.toLowerCase() === "k"
+      ) {
+        e.preventDefault();
+        setPaletteOpen((prev) => !prev);
+        return;
+      }
+
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        !e.shiftKey &&
         !e.altKey &&
         (e.key === "\\" || e.code === "Backslash") &&
         !isEditableTarget(e.target)
       ) {
         e.preventDefault();
-        setSidebarHidden((prev) => !prev);
+        toggleSidebar();
       }
     };
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [paletteOpen, toggleSidebar]);
 
   const handleThemeChange = (choice: ThemeChoice) => {
     chooseTheme(choice);
@@ -256,6 +267,7 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", stop);
       window.removeEventListener("pointercancel", stop);
+      window.removeEventListener("blur", stop);
       dragCleanupRef.current = null;
       setDraggingRail(false);
       writeStoredSidebarWidth(latestWidth);
@@ -265,6 +277,7 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", stop);
     window.addEventListener("pointercancel", stop);
+    window.addEventListener("blur", stop);
   };
 
   const handleRailDoubleClick = () => {
@@ -334,7 +347,7 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
         keywords: "toggle sidebar collapse expand",
         hint: "⌘\\",
         icon: "sidebar",
-        run: () => setSidebarHidden((prev) => !prev),
+        run: toggleSidebar,
       },
       {
         id: "act-refresh",
@@ -357,7 +370,12 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
           hint: "Node",
           icon: "pause",
           run: () => {
-            void bridgeApi.controlLocalNode("pause").then(() => refreshDaemon(true));
+            void bridgeApi
+              .controlLocalNode("pause")
+              .then(() => refreshDaemon(true))
+              .catch((err) =>
+                setDaemonError(err instanceof Error ? err.message : String(err)),
+              );
           },
         },
         {
@@ -367,14 +385,19 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
           hint: "Node",
           icon: "play",
           run: () => {
-            void bridgeApi.controlLocalNode("resume").then(() => refreshDaemon(true));
+            void bridgeApi
+              .controlLocalNode("resume")
+              .then(() => refreshDaemon(true))
+              .catch((err) =>
+                setDaemonError(err instanceof Error ? err.message : String(err)),
+              );
           },
         },
       );
     }
 
     return cmds;
-  }, [bridgeApi, canControlNode, refreshDaemon, sidebarHidden]);
+  }, [bridgeApi, canControlNode, refreshDaemon, sidebarHidden, toggleSidebar]);
 
   const filteredPalette = useMemo(() => {
     const q = paletteQuery.trim().toLowerCase();
@@ -435,6 +458,19 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
       daemon.status === "ready" &&
       !daemon.cache.disk_pressure,
   );
+  const machineDotClass = !daemon
+    ? "amber"
+    : daemon.status === "revoked"
+      ? "red"
+      : machineReady
+        ? "green"
+        : "amber";
+  const machineDotLabel =
+    daemon?.status === "revoked"
+      ? "Node revoked"
+      : machineReady
+        ? "Node ready"
+        : "Node paused or offline";
 
   return (
     <div
@@ -448,7 +484,7 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
           aria-label="Toggle sidebar"
           aria-expanded={!sidebarHidden}
           title="Toggle sidebar (⌘\)"
-          onClick={() => setSidebarHidden((prev) => !prev)}
+          onClick={toggleSidebar}
         >
           <Icon name="sidebar" size={16} />
         </button>
@@ -484,8 +520,8 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
                   <span className="nav-right">
                     {activeLeaseCount > 0 && <span className="n">{activeLeaseCount}</span>}
                     <span
-                      className={`dot ${machineReady ? "green" : "amber"}`}
-                      aria-label={machineReady ? "Node ready" : "Node paused or offline"}
+                      className={`dot ${machineDotClass}`}
+                      aria-label={machineDotLabel}
                     />
                   </span>
                 )}

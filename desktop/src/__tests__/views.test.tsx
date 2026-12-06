@@ -520,6 +520,24 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
       expect(updatedMachine.querySelector(".dot.amber")).not.toBeNull();
       expect(updatedMachine.querySelector(".n")).toHaveTextContent("3");
     });
+
+    // When node status is revoked, dot turns red with Node revoked label.
+    const revokedStatus = makeDaemonStatus({
+      running: false,
+      status: "revoked",
+      sharing_enabled: false,
+      capabilities: {
+        ...makeDaemonStatus().capabilities,
+        active_lease_count: 0,
+      },
+    });
+    rerender(<App bridgeApi={makeMockBridge(revokedStatus)} />);
+    await waitFor(() => {
+      const updatedMachine = within(aside).getByRole("button", { name: /This Machine/i });
+      const redDot = updatedMachine.querySelector(".dot.red");
+      expect(redDot).not.toBeNull();
+      expect(redDot).toHaveAttribute("aria-label", "Node revoked");
+    });
   });
 
   it("toggles sidebar collapse via top-bar button and Cmd/Ctrl+Backslash shortcut", async () => {
@@ -551,20 +569,33 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
 
   it("resizes sidebar via rail, persists width, and resets to 224px on double-click", async () => {
     localStorage.setItem(SIDEBAR_WIDTH_KEY, "300");
-    const bridgeApi = makeMockBridge();
-    const { container } = render(<App bridgeApi={bridgeApi} />);
+    try {
+      const bridgeApi = makeMockBridge();
+      const { container } = render(<App bridgeApi={bridgeApi} />);
 
-    const appRoot = container.querySelector(".app") as HTMLElement;
-    expect(appRoot.style.getPropertyValue("--side-w")).toBe("300px");
+      const appRoot = container.querySelector(".app") as HTMLElement;
+      expect(appRoot.style.getPropertyValue("--side-w")).toBe("300px");
 
-    const rail = await screen.findByRole("separator", { name: "Resize sidebar" });
-    fireEvent.keyDown(rail, { key: "ArrowRight" });
-    expect(appRoot.style.getPropertyValue("--side-w")).toBe("312px");
-    expect(localStorage.getItem(SIDEBAR_WIDTH_KEY)).toBe("312");
+      const rail = await screen.findByRole("separator", { name: "Resize sidebar" });
+      fireEvent.keyDown(rail, { key: "ArrowRight" });
+      expect(appRoot.style.getPropertyValue("--side-w")).toBe("312px");
+      expect(localStorage.getItem(SIDEBAR_WIDTH_KEY)).toBe("312");
 
-    fireEvent.doubleClick(rail);
-    expect(appRoot.style.getPropertyValue("--side-w")).toBe("224px");
-    expect(localStorage.getItem(SIDEBAR_WIDTH_KEY)).toBe("224");
+      // Pointer drag clamps between 180px and 420px and persists on pointerup.
+      fireEvent.pointerDown(rail, { button: 0, clientX: 312 });
+      fireEvent.pointerMove(window, { clientX: 100 });
+      expect(appRoot.style.getPropertyValue("--side-w")).toBe("180px");
+      fireEvent.pointerMove(window, { clientX: 600 });
+      expect(appRoot.style.getPropertyValue("--side-w")).toBe("420px");
+      fireEvent.pointerUp(window);
+      expect(localStorage.getItem(SIDEBAR_WIDTH_KEY)).toBe("420");
+
+      fireEvent.doubleClick(rail);
+      expect(appRoot.style.getPropertyValue("--side-w")).toBe("224px");
+      expect(localStorage.getItem(SIDEBAR_WIDTH_KEY)).toBe("224");
+    } finally {
+      localStorage.removeItem(SIDEBAR_WIDTH_KEY);
+    }
   });
 
   it("opens Cmd+K Quick Jump palette, filters, navigates, runs actions, and closes on Escape", async () => {
@@ -586,17 +617,22 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     expect(screen.queryByRole("dialog", { name: "Quick jump palette" })).not.toBeInTheDocument();
     expect(await screen.findByRole("heading", { level: 1, name: "Fleet" })).toBeInTheDocument();
 
-    // Re-open with Cmd+K, navigate with ArrowDown, run Pause, and check Escape close.
+    // Re-open with Cmd+K, run Pause, and check error surfacing on rejection.
+    vi.mocked(bridgeApi.controlLocalNode).mockRejectedValueOnce(new Error("Daemon IPC refused"));
     fireEvent.keyDown(window, { key: "k", metaKey: true });
     const dialog2 = screen.getByRole("dialog", { name: "Quick jump palette" });
     const searchInput2 = within(dialog2).getByLabelText("Quick jump search");
     await userEvent.type(searchInput2, "pause");
     fireEvent.keyDown(dialog2, { key: "Enter" });
     expect(bridgeApi.controlLocalNode).toHaveBeenCalledWith("pause");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Daemon IPC refused");
 
+    // Global Escape on window closes the palette even when focus is outside .cmdk.
     fireEvent.keyDown(window, { key: "k", metaKey: true });
     const dialog3 = screen.getByRole("dialog", { name: "Quick jump palette" });
-    fireEvent.keyDown(dialog3, { key: "Escape" });
+    expect(dialog3).toBeInTheDocument();
+    (document.activeElement as HTMLElement | null)?.blur();
+    fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByRole("dialog", { name: "Quick jump palette" })).not.toBeInTheDocument();
   });
 

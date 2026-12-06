@@ -22,7 +22,7 @@ body,
   position: fixed;
   inset: 0 0 auto 0;
   height: var(--sp-28);
-  z-index: 200;
+  z-index: 4;
 }
 
 body {
@@ -192,7 +192,7 @@ button.search kbd {
   top: 0;
   left: 0;
   height: var(--sp-44);
-  z-index: 6;
+  z-index: 10;
   display: flex;
   align-items: center;
   gap: var(--sp-2);
@@ -214,6 +214,7 @@ button.search kbd {
   align-items: center;
   justify-content: center;
   padding: 0;
+  -webkit-app-region: no-drag;
   transition: background-color var(--m-fast) var(--m-io), color var(--m-fast) var(--m-io);
 }
 
@@ -241,9 +242,10 @@ button.search kbd {
   bottom: 0;
   left: calc(var(--side-w, var(--sp-224)) - var(--sp-8));
   width: var(--sp-16);
-  z-index: 5;
+  z-index: 6;
   cursor: col-resize;
   touch-action: none;
+  -webkit-app-region: no-drag;
   display: flex;
   justify-content: center;
 }
@@ -346,6 +348,16 @@ button.search kbd {
   z-index: 1;
 }
 
+.nav.bottom:hover {
+  background: color-mix(in srgb, var(--raise), var(--bg));
+  color: var(--t1);
+}
+
+.nav.bottom.on {
+  background: color-mix(in srgb, var(--sel), var(--bg));
+  color: var(--t1);
+}
+
 .dot {
   width: var(--sp-7);
   height: var(--sp-7);
@@ -375,6 +387,7 @@ button.search kbd {
   position: fixed;
   inset: 0;
   z-index: 120;
+  -webkit-app-region: no-drag;
   background: rgba(0, 0, 0, 0.32);
   display: flex;
   align-items: flex-start;
@@ -492,19 +505,27 @@ button.search kbd {
   flex: none;
 }
 
-.app.side-hidden .sheet .ph {
+.app.side-hidden .sheet > .ph {
   padding-left: var(--sp-56);
 }
 
-:root[data-titlebar="overlay"] .app.side-hidden .sheet .ph {
+:root[data-titlebar="overlay"] .app.side-hidden .sheet > .ph {
   padding-left: var(--sp-176);
 }
 
-.app.side-hidden .split > .l {
+.app.side-hidden .sheet > .split > .l {
   padding-top: var(--sp-52);
 }
 
-:root[data-titlebar="overlay"] .app.side-hidden .split > .l {
+:root[data-titlebar="overlay"] .app.side-hidden .sheet > .split > .l {
+  padding-top: var(--sp-56);
+}
+
+.app.side-hidden .sheet > .banner-wrap:first-child {
+  padding-top: var(--sp-52);
+}
+
+:root[data-titlebar="overlay"] .app.side-hidden .sheet > .banner-wrap:first-child {
   padding-top: var(--sp-56);
 }
 

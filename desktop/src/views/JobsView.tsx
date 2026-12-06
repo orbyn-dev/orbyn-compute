@@ -1,14 +1,87 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../components/Icon";
 import { bridge, type ComputeBridge } from "../lib/bridge";
-import { jobStateTone, priorityLabel, shardStateTone, shortId, statusLabel } from "../lib/format";
+import {
+  formatBytes,
+  jobStateTone,
+  priorityLabel,
+  shardStateTone,
+  shortId,
+  statusLabel,
+} from "../lib/format";
 import type {
   DaemonStatusView,
   DecryptedLogEntry,
+  DownloadArtifactsResult,
+  JobArtifactEntry,
   JobPriority,
   JobStatusResponse,
   QueueStatusResponse,
+  RegisteredNode,
 } from "../lib/types";
+
+const IMAGE_PRESETS = [
+  "alpine:3.20",
+  "node:22-alpine",
+  "python:3.12-slim",
+  "rust:1.86-slim",
+] as const;
+
+export function parseCommandArgs(raw: string, wrapInShell: boolean): string[] {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  if (wrapInShell) {
+    return ["sh", "-c", trimmed];
+  }
+  const args: string[] = [];
+  let current = "";
+  let inToken = false;
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed.charAt(i);
+    if (escaped) {
+      current += ch;
+      inToken = true;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && quote !== "'") {
+      escaped = true;
+      inToken = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      inToken = true;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        args.push(current);
+        current = "";
+        inToken = false;
+      }
+      continue;
+    }
+    current += ch;
+    inToken = true;
+  }
+  if (inToken) {
+    args.push(current);
+  }
+  return args;
+}
 
 function isTerminalJob(state: JobStatusResponse["state"]): boolean {
   return (
@@ -19,9 +92,11 @@ function isTerminalJob(state: JobStatusResponse["state"]): boolean {
 export function JobsView({
   daemon,
   bridgeApi = bridge,
+  openRunModalSignal = 0,
 }: {
   daemon: DaemonStatusView | null;
   bridgeApi?: ComputeBridge;
+  openRunModalSignal?: number;
 }) {
   const [jobs, setJobs] = useState<JobStatusResponse[]>([]);
   const [queueStatus, setQueueStatus] = useState<QueueStatusResponse | null>(null);
@@ -39,7 +114,29 @@ export function JobsView({
   const [logsError, setLogsError] = useState<string | null>(null);
   const [cancelling, setCancelling] = useState(false);
 
+  const [artifacts, setArtifacts] = useState<JobArtifactEntry[]>([]);
+  const [artifactsLoading, setArtifactsLoading] = useState(false);
+  const [artifactsError, setArtifactsError] = useState<string | null>(null);
+  const [selectedArtifactKey, setSelectedArtifactKey] = useState<string | null>(null);
+  const [downloadDir, setDownloadDir] = useState("");
+  const [downloadingArtifacts, setDownloadingArtifacts] = useState(false);
+  const [downloadResult, setDownloadResult] = useState<DownloadArtifactsResult | null>(null);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
+
+  const [runModalOpen, setRunModalOpen] = useState(false);
+  const [runCommand, setRunCommand] = useState("");
+  const [runWrapShell, setRunWrapShell] = useState(false);
+  const [runImage, setRunImage] = useState("alpine:3.20");
+  const [runSyncDir, setRunSyncDir] = useState("");
+  const [runPriority, setRunPriority] = useState<JobPriority>("batch");
+  const [runTargetNode, setRunTargetNode] = useState("");
+  const [fleetNodes, setFleetNodes] = useState<RegisteredNode[]>([]);
+  const [runBusy, setRunBusy] = useState(false);
+  const [runError, setRunError] = useState<string | null>(null);
+
   const refreshSeqRef = useRef(0);
+  const lastOpenSignalRef = useRef(0);
+  const runBusyRef = useRef(false);
   const loggedIn = Boolean(daemon?.auth.logged_in);
 
   const refresh = useCallback(async () => {
@@ -104,8 +201,42 @@ export function JobsView({
   const selectedJob = jobs.find((j) => j.job_id === selectedId) ?? null;
 
   const logRequestIdRef = useRef(0);
+  const artifactRequestIdRef = useRef(0);
+  const downloadRequestIdRef = useRef(0);
   const activeJobIdRef = useRef<string | null>(null);
   activeJobIdRef.current = selectedId;
+
+  const loadArtifacts = useCallback(
+    async (jobId: string) => {
+      const requestId = ++artifactRequestIdRef.current;
+      setArtifactsLoading(true);
+      setArtifactsError(null);
+      try {
+        const items = await bridgeApi.listJobArtifacts(jobId);
+        if (artifactRequestIdRef.current !== requestId || activeJobIdRef.current !== jobId) {
+          return;
+        }
+        setArtifacts(items);
+        setSelectedArtifactKey((prev) => {
+          if (prev && items.some((a) => `${a.shard_name}:${a.path}` === prev)) {
+            return prev;
+          }
+          const first = items.find((a) => a.preview_text != null) ?? items[0];
+          return first ? `${first.shard_name}:${first.path}` : null;
+        });
+      } catch (err) {
+        if (artifactRequestIdRef.current !== requestId || activeJobIdRef.current !== jobId) {
+          return;
+        }
+        setArtifactsError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (artifactRequestIdRef.current === requestId && activeJobIdRef.current === jobId) {
+          setArtifactsLoading(false);
+        }
+      }
+    },
+    [bridgeApi],
+  );
 
   const loadLogs = useCallback(
     async (jobId: string, append: boolean, afterCursor?: number) => {
@@ -137,18 +268,60 @@ export function JobsView({
   useEffect(() => {
     activeJobIdRef.current = selectedId;
     logRequestIdRef.current += 1;
+    artifactRequestIdRef.current += 1;
+    downloadRequestIdRef.current += 1;
     setLogs([]);
     setLogCursor(undefined);
     setLogsHasMore(false);
     setLogsError(null);
     setLogsLoading(false);
+    setArtifacts([]);
+    setArtifactsError(null);
+    setArtifactsLoading(false);
+    setSelectedArtifactKey(null);
+    setDownloadDir("");
+    setDownloadingArtifacts(false);
+    setDownloadResult(null);
+    setDownloadError(null);
     if (selectedId && loggedIn) {
       void loadLogs(selectedId, false);
+      void loadArtifacts(selectedId);
     }
     return () => {
       logRequestIdRef.current += 1;
+      artifactRequestIdRef.current += 1;
+      downloadRequestIdRef.current += 1;
     };
-  }, [selectedId, loggedIn, loadLogs]);
+  }, [selectedId, loggedIn, loadLogs, loadArtifacts]);
+
+  const openRunModal = useCallback(() => {
+    if (!loggedIn) return;
+    setRunError(null);
+    setRunModalOpen(true);
+    void bridgeApi
+      .listFleetNodes()
+      .then((res) => setFleetNodes(res.nodes.filter((n) => n.role !== "client")))
+      .catch(() => undefined);
+  }, [bridgeApi, loggedIn]);
+
+  useEffect(() => {
+    if (openRunModalSignal > lastOpenSignalRef.current) {
+      lastOpenSignalRef.current = openRunModalSignal;
+      openRunModal();
+    }
+  }, [openRunModalSignal, openRunModal]);
+
+  useEffect(() => {
+    if (!runModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !runBusyRef.current && !document.querySelector(".cmdk")) {
+        e.preventDefault();
+        setRunModalOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [runModalOpen]);
 
   const handleInspectLookup = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -222,6 +395,74 @@ export function JobsView({
     }
   };
 
+  const handleRunJobSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (runBusyRef.current) return;
+    const commandArgs = parseCommandArgs(runCommand, runWrapShell);
+    if (commandArgs.length === 0) {
+      setRunError("Enter a command to execute.");
+      return;
+    }
+    runBusyRef.current = true;
+    const seq = ++refreshSeqRef.current;
+    setRunBusy(true);
+    setRunError(null);
+    try {
+      const created = await bridgeApi.runJob({
+        command: commandArgs,
+        image: runImage.trim() || undefined,
+        sync_dir: runSyncDir.trim() || undefined,
+        priority: runPriority,
+        target_device_id: runTargetNode || undefined,
+      });
+      setJobs((prev) => [created, ...prev.filter((j) => j.job_id !== created.job_id)]);
+      setSelectedId(created.job_id);
+      setRunModalOpen(false);
+      setRunCommand("");
+      setRunSyncDir("");
+      setRunTargetNode("");
+      void bridgeApi
+        .getQueueStatus()
+        .then((q) => {
+          if (refreshSeqRef.current === seq) {
+            setQueueStatus(q);
+          }
+        })
+        .catch(() => undefined);
+    } catch (err) {
+      setRunError(err instanceof Error ? err.message : String(err));
+    } finally {
+      runBusyRef.current = false;
+      setRunBusy(false);
+    }
+  };
+
+  const handleDownloadArtifacts = async (jobId: string) => {
+    const requestId = ++downloadRequestIdRef.current;
+    setDownloadingArtifacts(true);
+    setDownloadError(null);
+    setDownloadResult(null);
+    try {
+      const res = await bridgeApi.downloadJobArtifacts(jobId, downloadDir.trim());
+      if (downloadRequestIdRef.current !== requestId || activeJobIdRef.current !== jobId) {
+        return;
+      }
+      setDownloadResult(res);
+    } catch (err) {
+      if (downloadRequestIdRef.current !== requestId || activeJobIdRef.current !== jobId) {
+        return;
+      }
+      setDownloadError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (downloadRequestIdRef.current === requestId && activeJobIdRef.current === jobId) {
+        setDownloadingArtifacts(false);
+      }
+    }
+  };
+
+  const selectedArtifact =
+    artifacts.find((a) => `${a.shard_name}:${a.path}` === selectedArtifactKey) ?? null;
+
   return (
     <>
       <div className="ph">
@@ -256,6 +497,15 @@ export function JobsView({
           >
             <Icon name="refresh" small />
             {loading ? "Refreshing..." : "Refresh"}
+          </button>
+          <button
+            type="button"
+            className="btn"
+            onClick={openRunModal}
+            disabled={!loggedIn}
+          >
+            <Icon name="plus" small />
+            Run Job
           </button>
         </div>
       </div>
@@ -493,6 +743,121 @@ export function JobsView({
 
                     <div className="blk">
                       <div className="bh">
+                        <b>Artifacts</b>
+                        <div className="artifact-acts">
+                          <span className="t3">
+                            {artifactsLoading
+                              ? "Loading..."
+                              : `${artifacts.length} file${artifacts.length === 1 ? "" : "s"}`}
+                          </span>
+                          <input
+                            aria-label="Artifact destination directory"
+                            className="field mono artifact-dest"
+                            placeholder={`~/Downloads/orbyn-compute-${selectedJob.job_id}`}
+                            value={downloadDir}
+                            disabled={downloadingArtifacts}
+                            onChange={(e) => setDownloadDir(e.target.value)}
+                          />
+                          <button
+                            type="button"
+                            className="ghost"
+                            disabled={artifacts.length === 0 || downloadingArtifacts}
+                            onClick={() => void handleDownloadArtifacts(selectedJob.job_id)}
+                          >
+                            <Icon name="download" small />
+                            {downloadingArtifacts ? "Saving..." : "Download All"}
+                          </button>
+                        </div>
+                      </div>
+
+                      {artifactsError && (
+                        <div className="ask" role="note">
+                          <span className="lab">
+                            <Icon name="lock" small />
+                            Artifacts unavailable
+                          </span>
+                          <span className="msg">{artifactsError}</span>
+                        </div>
+                      )}
+
+                      {downloadError && (
+                        <div className="ask error" role="alert">
+                          <span className="lab">
+                            <Icon name="alert" small />
+                            Download failed
+                          </span>
+                          <span className="msg">{downloadError}</span>
+                        </div>
+                      )}
+
+                      {downloadResult && (
+                        <div className="ask" role="status">
+                          <span className="lab">
+                            <Icon name="ok" small />
+                            Saved
+                          </span>
+                          <span className="msg">
+                            Verified {downloadResult.file_count} file
+                            {downloadResult.file_count === 1 ? "" : "s"} (
+                            {formatBytes(downloadResult.total_bytes)}) to{" "}
+                            <span className="mono">{downloadResult.output_dir}</span>
+                          </span>
+                        </div>
+                      )}
+
+                      {!artifactsError && artifacts.length === 0 ? (
+                        <div className="term t3">
+                          {artifactsLoading
+                            ? "Decrypting artifact manifest..."
+                            : "No output artifacts emitted yet."}
+                        </div>
+                      ) : (
+                        <>
+                          <ul className="artifact-list" aria-label="Job artifacts">
+                            {artifacts.map((entry) => {
+                              const key = `${entry.shard_name}:${entry.path}`;
+                              const active = key === selectedArtifactKey;
+                              return (
+                                <li key={key}>
+                                  <button
+                                    type="button"
+                                    aria-pressed={active}
+                                    className={`artifact-row${active ? " on" : ""}`}
+                                    onClick={() => setSelectedArtifactKey(key)}
+                                  >
+                                    <Icon name="files" small />
+                                    <span className="mono truncate">{entry.path}</span>
+                                    <span className="t3 artifact-shard">{entry.shard_name}</span>
+                                    <span className="mono t3 num">
+                                      {formatBytes(entry.size_bytes)}
+                                    </span>
+                                  </button>
+                                </li>
+                              );
+                            })}
+                          </ul>
+
+                          {selectedArtifact &&
+                            (selectedArtifact.preview_text !== undefined &&
+                            selectedArtifact.preview_text !== null ? (
+                              <pre
+                                className="term artifact-preview"
+                                aria-label="Artifact preview"
+                              >
+                                {selectedArtifact.preview_text}
+                              </pre>
+                            ) : (
+                              <div className="term t3">
+                                Preview unavailable for binary or &gt; 16 KiB artifacts — use{" "}
+                                <b>Download All</b> to extract locally.
+                              </div>
+                            ))}
+                        </>
+                      )}
+                    </div>
+
+                    <div className="blk">
+                      <div className="bh">
                         <b>Decrypted Output Logs</b>
                         <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
                           <button
@@ -547,6 +912,174 @@ export function JobsView({
             </div>
           )}
         </>
+      )}
+
+      {runModalOpen && (
+        <div
+          className="modal-backdrop"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget && !runBusy) {
+              setRunModalOpen(false);
+            }
+          }}
+        >
+          <div
+            className="modal-card"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Run encrypted job"
+          >
+            <div className="modal-head">
+              <div>
+                <h2>Run Encrypted Job</h2>
+                <p className="t3">
+                  Inputs and outputs stay E2E encrypted; submitted through the account queue.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="ghost"
+                aria-label="Close modal"
+                disabled={runBusy}
+                onClick={() => setRunModalOpen(false)}
+              >
+                <Icon name="x" small />
+              </button>
+            </div>
+
+            <form className="modal-body" onSubmit={(e) => void handleRunJobSubmit(e)}>
+              {runError && (
+                <div className="ask error" role="alert">
+                  <span className="lab">
+                    <Icon name="alert" small />
+                    Error
+                  </span>
+                  <span className="msg">{runError}</span>
+                </div>
+              )}
+
+              <div className="modal-field">
+                <label htmlFor="run-job-command-input">Command</label>
+                <input
+                  id="run-job-command-input"
+                  autoFocus
+                  aria-label="Job command"
+                  className="field mono"
+                  type="text"
+                  placeholder='sh -c "echo hello && uname -a"'
+                  value={runCommand}
+                  disabled={runBusy}
+                  onChange={(e) => setRunCommand(e.target.value)}
+                />
+                <label className="modal-check">
+                  <input
+                    aria-label="Run inside sh -c"
+                    type="checkbox"
+                    checked={runWrapShell}
+                    disabled={runBusy}
+                    onChange={(e) => setRunWrapShell(e.target.checked)}
+                  />
+                  <span>
+                    Wrap command in <span className="mono">sh -c</span>
+                  </span>
+                </label>
+              </div>
+
+              <div className="modal-field">
+                <span>Container image</span>
+                <input
+                  aria-label="Container image"
+                  className="field mono"
+                  type="text"
+                  placeholder="alpine:3.20"
+                  value={runImage}
+                  disabled={runBusy}
+                  onChange={(e) => setRunImage(e.target.value)}
+                />
+                <div className="preset-pills" aria-label="Container image presets">
+                  {IMAGE_PRESETS.map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      className={`preset-pill mono${runImage.trim() === preset ? " on" : ""}`}
+                      disabled={runBusy}
+                      onClick={() => setRunImage(preset)}
+                    >
+                      {preset}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <label className="modal-field">
+                <span>Workspace folder (optional)</span>
+                <input
+                  aria-label="Workspace folder"
+                  className="field mono"
+                  type="text"
+                  placeholder="/path/to/project"
+                  value={runSyncDir}
+                  disabled={runBusy}
+                  onChange={(e) => setRunSyncDir(e.target.value)}
+                />
+              </label>
+
+              <div className="modal-grid">
+                <label className="modal-field">
+                  <span>Priority</span>
+                  <select
+                    aria-label="New job priority"
+                    className="field"
+                    value={runPriority}
+                    disabled={runBusy}
+                    onChange={(e) => setRunPriority(e.target.value as JobPriority)}
+                  >
+                    <option value="batch">Normal</option>
+                    <option value="interactive">Urgent</option>
+                    <option value="background">Background</option>
+                  </select>
+                </label>
+
+                <label className="modal-field">
+                  <span>Target node</span>
+                  <select
+                    aria-label="Target node"
+                    className="field"
+                    value={runTargetNode}
+                    disabled={runBusy}
+                    onChange={(e) => setRunTargetNode(e.target.value)}
+                  >
+                    <option value="">Auto (best available)</option>
+                    {fleetNodes.map((node) => (
+                      <option key={node.device_id} value={node.device_id}>
+                        {node.name || shortId(node.device_id, 12)} ({statusLabel(node.status)})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+
+              <div className="modal-foot">
+                <button
+                  type="button"
+                  className="ghost"
+                  disabled={runBusy}
+                  onClick={() => setRunModalOpen(false)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="btn"
+                  disabled={runBusy || !runCommand.trim()}
+                >
+                  <Icon name="play" small />
+                  {runBusy ? "Encrypting & Submitting..." : "Run Job"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
       )}
     </>
   );

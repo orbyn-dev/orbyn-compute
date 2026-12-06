@@ -2,16 +2,22 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
   DaemonStatusView,
+  DecryptedLogsPage,
+  DownloadArtifactsResult,
+  JobArtifactEntry,
   JobPriority,
   JobStatusResponse,
+  McpConfigSnippet,
   NodeBudget,
   NodeControlAction,
   NodeListResponse,
   NodePolicyFile,
+  PruneCacheResult,
   QueueStatusResponse,
   RegisteredNode,
+  RunJobRequest,
+  ServiceStatusView,
 } from "./types";
-import type { DecryptedLogsPage, McpConfigSnippet, PruneCacheResult } from "./types";
 
 export const POLICY_UPDATED_EVENT = "orbyn://policy-updated";
 
@@ -36,6 +42,11 @@ export interface ComputeBridge {
   pauseQueue: () => Promise<QueueStatusResponse>;
   resumeQueue: () => Promise<QueueStatusResponse>;
   setJobPriority: (jobId: string, priority: JobPriority) => Promise<JobStatusResponse>;
+  runJob: (request: RunJobRequest) => Promise<JobStatusResponse>;
+  listJobArtifacts: (jobId: string) => Promise<JobArtifactEntry[]>;
+  downloadJobArtifacts: (jobId: string, outputDir: string) => Promise<DownloadArtifactsResult>;
+  getServiceStatus: () => Promise<ServiceStatusView>;
+  setStartOnLogin: (enabled: boolean) => Promise<ServiceStatusView>;
   getMcpConfig: () => Promise<McpConfigSnippet>;
   onPolicyUpdated: (cb: (policy: NodePolicyFile) => void) => Promise<() => void>;
 }
@@ -198,7 +209,55 @@ export function previewBridge(): ComputeBridge {
   let daemon = buildDemoDaemonStatus();
   let nodes = buildDemoFleetNodes(daemon);
   let queuePaused = false;
+  let serviceInstalled = false;
+  let demoJobSeq = 4;
+  const demoArtifactsByJob: Record<string, JobArtifactEntry[]> = {
+    job_demo_00: [
+      {
+        path: "out/summary.json",
+        size_bytes: 112,
+        shard_name: "unit-tests",
+        preview_text: JSON.stringify(
+          { status: "passed", tests: 42, duration_ms: 1240, target: "mac-local" },
+          null,
+          2,
+        ),
+      },
+      {
+        path: "out/build.log",
+        size_bytes: 138,
+        shard_name: "unit-tests",
+        preview_text:
+          "Compiling compute-core v0.1.0\nFinished test profile in 1.42s\n42 passed; 0 failed\n",
+      },
+    ],
+  };
   let demoJobs: JobStatusResponse[] = [
+    {
+      job_id: "job_demo_00",
+      submitter_device_id: "0cbda9ba-0176-4a3f-9d12-111122223333",
+      state: "completed",
+      kind: "single",
+      priority: "interactive",
+      retry_policy: "idempotent",
+      failure_policy: "fail_fast",
+      sealed_manifest: "",
+      wrapped_keys: [],
+      shards: [
+        {
+          shard_id: "unit-tests",
+          shard_index: 0,
+          state: "completed",
+          attempt: 1,
+          max_attempts: 2,
+          lease_id: 2,
+          assigned_device_id: "0cbda9ba-0176-4a3f-9d12-111122223333",
+          exit_code: 0,
+        },
+      ],
+      created_at: "2026-12-06T05:57:00.000Z",
+      completed_at: "2026-12-06T05:59:12.000Z",
+    },
     {
       job_id: "job_demo_01",
       submitter_device_id: "0cbda9ba-0176-4a3f-9d12-111122223333",
@@ -393,7 +452,16 @@ export function previewBridge(): ComputeBridge {
                 text: "running cargo test -p compute-core...\n33 passed; 0 failed\n",
               },
             ]
-          : [],
+          : jobId === "job_demo_00"
+            ? [
+                {
+                  shard_id: "unit-tests",
+                  lease_id: 2,
+                  seq: 1,
+                  text: "running unit test suite...\n42 passed; 0 failed\nwrote out/summary.json and out/build.log\n",
+                },
+              ]
+            : [],
       next_cursor: null,
       has_more: false,
     }),
@@ -418,6 +486,64 @@ export function previewBridge(): ComputeBridge {
         throw new Error(`Job ${jobId} not found in demo preview`);
       }
       return structuredClone(updated);
+    },
+    runJob: async (request) => {
+      const cmd = request.command.filter((part) => part.trim().length > 0);
+      if (cmd.length === 0) {
+        throw new Error("Command cannot be empty");
+      }
+      const nextNum = String(demoJobSeq++).padStart(2, "0");
+      const created: JobStatusResponse = {
+        job_id: `job_demo_${nextNum}`,
+        submitter_device_id: daemon.auth.device_id ?? "0cbda9ba-0176-4a3f-9d12-111122223333",
+        state: "queued",
+        kind: "single",
+        priority: request.priority,
+        retry_policy: "idempotent",
+        failure_policy: "fail_fast",
+        sealed_manifest: "",
+        wrapped_keys: [],
+        shards: [
+          {
+            shard_id: "shard-0",
+            shard_index: 0,
+            state: "queued",
+            attempt: 0,
+            max_attempts: 2,
+            assigned_device_id: request.target_device_id ?? undefined,
+          },
+        ],
+        created_at: new Date().toISOString(),
+      };
+      demoJobs = [created, ...demoJobs];
+      return structuredClone(created);
+    },
+    listJobArtifacts: async (jobId) => structuredClone(demoArtifactsByJob[jobId] ?? []),
+    downloadJobArtifacts: async (jobId, outputDir) => {
+      const items = demoArtifactsByJob[jobId] ?? [];
+      const totalBytes = items.reduce((acc, item) => acc + item.size_bytes, 0);
+      return {
+        output_dir: outputDir.trim() || `~/Downloads/orbyn-compute-${jobId}`,
+        file_count: items.length,
+        total_bytes: totalBytes,
+      };
+    },
+    getServiceStatus: async () => ({
+      installed: serviceInstalled,
+      platform: "launchd",
+      detail: serviceInstalled
+        ? "installed (launchd: ~/Library/LaunchAgents/dev.orbyn.compute.plist)"
+        : "not installed (launchd)",
+    }),
+    setStartOnLogin: async (enabled) => {
+      serviceInstalled = enabled;
+      return {
+        installed: serviceInstalled,
+        platform: "launchd",
+        detail: serviceInstalled
+          ? "installed (launchd: ~/Library/LaunchAgents/dev.orbyn.compute.plist)"
+          : "not installed (launchd)",
+      };
     },
     getMcpConfig: async () => standardMcpConfig(),
     onPolicyUpdated: async () => () => undefined,
@@ -601,6 +727,35 @@ export const bridge: ComputeBridge = {
     isDemoPreview()
       ? demoBridge().setJobPriority(jobId, priority)
       : invoke<JobStatusResponse>("set_job_priority", { jobId, priority }),
+  runJob: (request) =>
+    isDemoPreview() ? demoBridge().runJob(request) : invoke<JobStatusResponse>("run_job", { request }),
+  listJobArtifacts: (jobId) =>
+    isDemoPreview()
+      ? demoBridge().listJobArtifacts(jobId)
+      : invoke<JobArtifactEntry[]>("list_job_artifacts", { jobId }),
+  downloadJobArtifacts: (jobId, outputDir) =>
+    isDemoPreview()
+      ? demoBridge().downloadJobArtifacts(jobId, outputDir)
+      : invoke<DownloadArtifactsResult>("download_job_artifacts", { jobId, outputDir }),
+  getServiceStatus: async () =>
+    isTauriRuntime()
+      ? invoke<ServiceStatusView>("get_service_status")
+      : isDemoPreview()
+        ? demoBridge().getServiceStatus()
+        : {
+            installed: false,
+            platform: "browser",
+            detail: "Launch the desktop app to configure login startup.",
+          },
+  setStartOnLogin: async (enabled) => {
+    if (isDemoPreview()) {
+      return demoBridge().setStartOnLogin(enabled);
+    }
+    if (!isTauriRuntime()) {
+      throw new Error("Launch the desktop app to configure OS login startup.");
+    }
+    return invoke<ServiceStatusView>("set_start_on_login", { enabled });
+  },
   getMcpConfig: async () =>
     isTauriRuntime() ? invoke<McpConfigSnippet>("get_mcp_config") : standardMcpConfig(),
   onPolicyUpdated: async (cb) => {

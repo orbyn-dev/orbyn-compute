@@ -23,6 +23,7 @@ export type { ShardStatusView } from "../../../crates/compute-contracts/bindings
 export type { UpdateJobPriorityRequest } from "../../../crates/compute-contracts/bindings/UpdateJobPriorityRequest";
 
 import type { CacheStatusView } from "../../../crates/compute-contracts/bindings/CacheStatusView";
+import type { JobPriority } from "../../../crates/compute-contracts/bindings/JobPriority";
 
 export interface PruneCacheResult {
   reclaimed_bytes: number;
@@ -47,4 +48,32 @@ export interface McpConfigSnippet {
   command: string;
   args: string[];
   json: string;
+}
+
+export interface RunJobRequest {
+  command: string[];
+  image?: string;
+  sync_dir?: string;
+  priority: JobPriority;
+  target_device_id?: string;
+  timeout_secs?: number;
+}
+
+export interface JobArtifactEntry {
+  path: string;
+  size_bytes: number;
+  shard_name: string;
+  preview_text?: string | null;
+}
+
+export interface DownloadArtifactsResult {
+  output_dir: string;
+  file_count: number;
+  total_bytes: number;
+}
+
+export interface ServiceStatusView {
+  installed: boolean;
+  platform: string;
+  detail: string;
 }

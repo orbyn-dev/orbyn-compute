@@ -17,6 +17,7 @@ import type {
   NodeControlAction,
   PolitenessMode,
   SandboxKind,
+  ServiceStatusView,
 } from "../lib/types";
 
 const GIB = 1024 ** 3;
@@ -104,8 +105,40 @@ export function MachineView({
   const [nameInput, setNameInput] = useState<string>(daemon?.node_name ?? "");
   const [nameDirty, setNameDirty] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [serviceStatus, setServiceStatus] = useState<ServiceStatusView | null>(null);
+  const [serviceLoading, setServiceLoading] = useState(true);
+  const [serviceError, setServiceError] = useState<string | null>(null);
+  const [serviceBusy, setServiceBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const serviceSeqRef = useRef(0);
+  const serviceBusyRef = useRef(false);
+
+  useEffect(() => {
+    let active = true;
+    const seq = ++serviceSeqRef.current;
+    setServiceLoading(true);
+    setServiceError(null);
+    void bridgeApi
+      .getServiceStatus()
+      .then((status) => {
+        if (active && serviceSeqRef.current === seq) {
+          setServiceStatus(status);
+          setServiceError(null);
+          setServiceLoading(false);
+        }
+      })
+      .catch((err) => {
+        if (active && serviceSeqRef.current === seq) {
+          setServiceStatus(null);
+          setServiceError(err instanceof Error ? err.message : String(err));
+          setServiceLoading(false);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [bridgeApi]);
 
   const policySyncKey = daemon
     ? JSON.stringify([daemon.role, daemon.ceiling, daemon.active_budget])
@@ -186,6 +219,34 @@ export function MachineView({
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleToggleStartOnLogin = async (next: boolean) => {
+    if (serviceBusyRef.current || !serviceStatus || serviceStatus.platform === "browser") {
+      return;
+    }
+    serviceBusyRef.current = true;
+    const seq = ++serviceSeqRef.current;
+    setServiceBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const updated = await bridgeApi.setStartOnLogin(next);
+      if (serviceSeqRef.current === seq) {
+        setServiceStatus(updated);
+        setServiceError(null);
+        setNotice(
+          updated.installed
+            ? "Daemon auto-start on login enabled."
+            : "Daemon auto-start on login disabled.",
+        );
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      serviceBusyRef.current = false;
+      setServiceBusy(false);
     }
   };
 
@@ -545,6 +606,33 @@ export function MachineView({
                 on={daemon.sharing_enabled}
                 disabled={!canShare || busy}
                 onChange={(next) => void handleToggleSharing(next)}
+              />
+            </div>
+          </div>
+
+          <div className="srow">
+            <div className="lab2">
+              <b>Start daemon on login</b>
+              <small>
+                {serviceLoading
+                  ? "Checking OS service configuration..."
+                  : serviceError
+                    ? `Service status unavailable (${serviceError})`
+                    : serviceStatus?.detail}
+              </small>
+            </div>
+            <div className="ctrl">
+              <span className="mono t3">{serviceStatus?.installed ? "On" : "Off"}</span>
+              <Toggle
+                label="Start daemon on login"
+                on={Boolean(serviceStatus?.installed)}
+                disabled={
+                  serviceLoading ||
+                  serviceBusy ||
+                  serviceStatus === null ||
+                  serviceStatus.platform === "browser"
+                }
+                onChange={(next) => void handleToggleStartOnLogin(next)}
               />
             </div>
           </div>

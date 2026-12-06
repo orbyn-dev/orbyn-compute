@@ -97,12 +97,19 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteQuery, setPaletteQuery] = useState("");
   const [paletteIndex, setPaletteIndex] = useState(0);
+  const [runJobSignal, setRunJobSignal] = useState(0);
 
   const sheetRef = useRef<HTMLElement>(null);
   const paletteInputRef = useRef<HTMLInputElement>(null);
   const refreshInFlightRef = useRef(false);
   const daemonSeqRef = useRef(0);
   const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    if (tab !== "jobs" && runJobSignal !== 0) {
+      setRunJobSignal(0);
+    }
+  }, [tab, runJobSignal]);
 
   useLayoutEffect(() => {
     const sheet = sheetRef.current;
@@ -317,6 +324,7 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
   const canControlNode = Boolean(
     daemon && daemon.running && daemon.role !== "client" && daemon.status !== "revoked",
   );
+  const loggedIn = Boolean(daemon?.auth.logged_in);
 
   const paletteCommands = useMemo<PaletteCommand[]>(() => {
     const cmds: PaletteCommand[] = [
@@ -372,6 +380,20 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
       },
     ];
 
+    if (loggedIn) {
+      cmds.push({
+        id: "act-run-job",
+        label: "Run new job…",
+        keywords: "submit execute command container launch encrypted job",
+        hint: "Action",
+        icon: "plus",
+        run: () => {
+          setTab("jobs");
+          setRunJobSignal((n) => n + 1);
+        },
+      });
+    }
+
     if (canControlNode) {
       cmds.push(
         {
@@ -408,7 +430,7 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
     }
 
     return cmds;
-  }, [bridgeApi, canControlNode, refreshDaemon, sidebarHidden, toggleSidebar]);
+  }, [bridgeApi, canControlNode, loggedIn, refreshDaemon, sidebarHidden, toggleSidebar]);
 
   const filteredPalette = useMemo(() => {
     const q = paletteQuery.trim().toLowerCase();
@@ -609,7 +631,13 @@ export function App({ bridgeApi = bridge }: { bridgeApi?: ComputeBridge }) {
         {tab === "machine" && (
           <MachineView daemon={daemon} onDaemonChange={applyDaemonChange} bridgeApi={bridgeApi} />
         )}
-        {tab === "jobs" && <JobsView daemon={daemon} bridgeApi={bridgeApi} />}
+        {tab === "jobs" && (
+          <JobsView
+            daemon={daemon}
+            bridgeApi={bridgeApi}
+            openRunModalSignal={runJobSignal}
+          />
+        )}
         {tab === "settings" && (
           <SettingsView
             daemon={daemon}

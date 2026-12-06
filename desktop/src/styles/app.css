@@ -391,7 +391,7 @@ button.search kbd {
 .cmdk-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 120;
+  z-index: 130;
   -webkit-app-region: no-drag;
   background: rgba(0, 0, 0, 0.32);
   display: flex;
@@ -1079,6 +1079,179 @@ select.field.priority-select {
   border-radius: var(--r-9);
   padding: 0 var(--sp-10);
   font-size: var(--fs-12);
+}
+
+/* Modals (Run Job) */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  -webkit-app-region: no-drag;
+  background: rgba(0, 0, 0, 0.36);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--sp-20);
+}
+
+.modal-card {
+  width: min(540px, calc(100vw - var(--sp-32)));
+  max-height: calc(100vh - var(--sp-40));
+  overflow-y: auto;
+  background: var(--main);
+  border: var(--bw) solid var(--line2);
+  border-radius: var(--r-12);
+  box-shadow: var(--sh-pop);
+  padding: var(--sp-16) var(--sp-20);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-14);
+}
+
+.modal-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--sp-12);
+}
+
+.modal-head h2 {
+  margin: 0;
+  font-size: var(--fs-16);
+  font-weight: var(--fw-medium);
+  color: var(--t1);
+}
+
+.modal-head p {
+  margin: var(--sp-2) 0 0;
+  font-size: var(--fs-12);
+}
+
+.modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-12);
+}
+
+.modal-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-6);
+  font-size: var(--fs-12);
+  color: var(--t2);
+  min-width: 0;
+}
+
+.modal-field .field {
+  width: 100%;
+}
+
+.modal-check {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-6);
+  font-size: var(--fs-11-5);
+  color: var(--t3);
+  cursor: pointer;
+}
+
+.modal-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-12);
+}
+
+.preset-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-6);
+}
+
+.preset-pill {
+  border: var(--bw) solid var(--line);
+  background: var(--raise);
+  color: var(--t2);
+  border-radius: var(--r-pill);
+  padding: var(--sp-4) var(--sp-9);
+  font-size: var(--fs-11-5);
+}
+
+.preset-pill:hover:not(:disabled) {
+  background: var(--sel);
+  color: var(--t1);
+}
+
+.preset-pill.on {
+  border-color: var(--line2);
+  background: var(--sel);
+  color: var(--t1);
+}
+
+.modal-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--sp-8);
+  padding-top: var(--sp-4);
+}
+
+/* Job Artifacts Browser */
+.artifact-acts {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-8);
+  flex-wrap: wrap;
+}
+
+.artifact-dest {
+  width: 220px;
+  height: var(--sp-30);
+  font-size: var(--fs-12);
+}
+
+.artifact-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.artifact-row {
+  width: 100%;
+  border: var(--bw) solid var(--line);
+  background: var(--main);
+  border-radius: var(--r-8);
+  padding: var(--sp-7) var(--sp-10);
+  display: flex;
+  align-items: center;
+  gap: var(--sp-8);
+  color: var(--t2);
+  text-align: left;
+  font-size: var(--fs-12);
+}
+
+.artifact-row:hover {
+  background: var(--raise);
+  color: var(--t1);
+}
+
+.artifact-row.on {
+  background: var(--sel);
+  border-color: var(--line2);
+  color: var(--t1);
+}
+
+.artifact-row .artifact-shard {
+  margin-left: auto;
+  font-size: var(--fs-11-5);
+  flex: none;
+}
+
+.artifact-preview {
+  max-height: 220px;
+  overflow: auto;
 }
 
 /* Terminal / Code block */

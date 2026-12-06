@@ -413,7 +413,10 @@ export function MachineView({
             <div className="tele-card">
               <div className="tele-head">
                 <span>CPU Usage</span>
-                <span className="mono">{daemon.capabilities.cpu_cores} cores</span>
+                <span className="mono">
+                  {daemon.capabilities.cpu_cores}{" "}
+                  {daemon.capabilities.cpu_cores === 1 ? "core" : "cores"}
+                </span>
               </div>
               <b className="tele-val">{cpuPct !== undefined ? `${cpuPct}%` : "—"}</b>
               <div
@@ -428,7 +431,7 @@ export function MachineView({
               </div>
               <span className="tele-sub">
                 Budget: {daemon.active_budget.free_cpu_cores}/{daemon.active_budget.max_cpu_cores}{" "}
-                free cores
+                free {daemon.active_budget.max_cpu_cores === 1 ? "core" : "cores"}
               </span>
             </div>
 
@@ -549,8 +552,8 @@ export function MachineView({
               </small>
             </div>
             <div className="ctrl mono t2">
-              {ceiling.max_cpu_cores} cores ({ceiling.max_cpu_percent}%) ·{" "}
-              {formatBytes(ceiling.max_memory_bytes)} RAM ·{" "}
+              {ceiling.max_cpu_cores} {ceiling.max_cpu_cores === 1 ? "core" : "cores"} (
+              {ceiling.max_cpu_percent}%) · {formatBytes(ceiling.max_memory_bytes)} RAM ·{" "}
               {sandboxLabel(ceiling.max_sandbox)} max
             </div>
           </div>
@@ -565,7 +568,10 @@ export function MachineView({
           <div className="srow">
             <div className="lab2">
               <b>CPU Cores</b>
-              <small>Up to {ceilingCpuMax} core(s) allowed by local ceiling.</small>
+              <small>
+                Up to {ceilingCpuMax} {ceilingCpuMax === 1 ? "core" : "cores"} allowed by local
+                ceiling.
+              </small>
             </div>
             <div className="ctrl" style={{ width: "260px" }}>
               <input
@@ -585,7 +591,7 @@ export function MachineView({
                   });
                 }}
               />
-              <span className="mono" style={{ minWidth: "56px", textAlign: "right" }}>
+              <span className="mono slider-val">
                 {Math.min(draft.max_cpu_cores, ceilingCpuMax)} / {ceilingCpuMax}
               </span>
             </div>
@@ -616,7 +622,7 @@ export function MachineView({
                   })
                 }
               />
-              <span className="mono" style={{ minWidth: "56px", textAlign: "right" }}>
+              <span className="mono slider-val">
                 {Math.min(draft.max_cpu_percent, ceilingCpuPctMax)}%
               </span>
             </div>
@@ -648,7 +654,7 @@ export function MachineView({
                   });
                 }}
               />
-              <span className="mono" style={{ minWidth: "74px", textAlign: "right" }}>
+              <span className="mono slider-val">
                 {draftMemGib} / {ceilingMemGib} GiB
               </span>
             </div>
@@ -680,7 +686,7 @@ export function MachineView({
                   });
                 }}
               />
-              <span className="mono" style={{ minWidth: "74px", textAlign: "right" }}>
+              <span className="mono slider-val">
                 {draftStorageGib} / {ceilingStorageGib} GiB
               </span>
             </div>

@@ -354,4 +354,29 @@ describe("MachineView role guards, ceiling clamping, and local IPC", () => {
     expect(screen.getByLabelText("Node name")).toHaveValue("unsaved-draft");
     expect(within(screen.getByLabelText("Live telemetry")).getByText("58%")).toBeInTheDocument();
   });
+
+  it("renders singular 1 core ceiling grammar and non-wrapping slider-val readouts", () => {
+    const singleCore = makeDaemonStatus({
+      ceiling: {
+        ...makeDaemonStatus().ceiling,
+        max_cpu_cores: 1,
+        max_storage_bytes: 20 * GIB,
+      },
+      active_budget: {
+        ...makeDaemonStatus().active_budget,
+        max_cpu_cores: 1,
+        free_cpu_cores: 1,
+        max_storage_bytes: 20 * GIB,
+      },
+    });
+    const { container } = render(
+      <MachineView daemon={singleCore} onDaemonChange={vi.fn()} bridgeApi={makeMockBridge(singleCore)} />,
+    );
+
+    expect(screen.getByText(/1 core \(60%\)/)).toBeInTheDocument();
+    expect(screen.getByText(/Up to 1 core allowed by local ceiling\./)).toBeInTheDocument();
+    const storageReadout = screen.getByText("20 / 20 GiB");
+    expect(storageReadout).toHaveClass("mono", "slider-val");
+    expect(container.querySelectorAll(".slider-val")).toHaveLength(4);
+  });
 });

@@ -7,6 +7,7 @@ import type {
   NodeControlAction,
   NodeListResponse,
   NodePolicyFile,
+  RegisteredNode,
 } from "./types";
 import type { DecryptedLogsPage, McpConfigSnippet, PruneCacheResult } from "./types";
 
@@ -39,7 +40,243 @@ export function isTauriRuntime(
   return "__TAURI_INTERNALS__" in target;
 }
 
+export function isDemoPreview(
+  target: { location?: { search?: string } } = typeof window === "undefined" ? {} : window,
+): boolean {
+  if (isTauriRuntime(target)) return false;
+  const search = target.location?.search ?? "";
+  return new URLSearchParams(search).get("demo") === "1";
+}
+
 const PREVIEW_GIB = 1024 ** 3;
+
+function buildDemoDaemonStatus(): DaemonStatusView {
+  return {
+    running: true,
+    node_name: "mac-local",
+    role: "both",
+    status: "ready",
+    sharing_enabled: true,
+    ceiling: {
+      schema_version: 1,
+      max_cpu_cores: 8,
+      max_cpu_percent: 80,
+      max_memory_bytes: 16 * PREVIEW_GIB,
+      gpu_enabled: true,
+      max_vram_bytes: 0,
+      max_storage_bytes: 40 * PREVIEW_GIB,
+      min_free_disk_bytes: 15 * PREVIEW_GIB,
+      max_job_scratch_bytes: 10 * PREVIEW_GIB,
+      allowed_politeness_modes: ["dedicated", "shared", "idle_only"],
+      max_sandbox: "container",
+      allow_bridge_network: false,
+      max_job_timeout_secs: 1800,
+    },
+    active_budget: {
+      sharing_enabled: true,
+      politeness_mode: "shared",
+      max_cpu_cores: 4,
+      max_cpu_percent: 60,
+      max_memory_bytes: 12 * PREVIEW_GIB,
+      gpu_enabled: true,
+      max_vram_bytes: 0,
+      max_storage_bytes: 20 * PREVIEW_GIB,
+      max_job_scratch_bytes: 10 * PREVIEW_GIB,
+      sandbox: "container",
+      allow_bridge_network: false,
+      max_job_timeout_secs: 1800,
+      free_cpu_cores: 3,
+      free_memory_bytes: 8 * PREVIEW_GIB,
+      free_vram_bytes: 0,
+      free_storage_bytes: 17 * PREVIEW_GIB,
+    },
+    capabilities: {
+      os: "macos",
+      arch: "aarch64",
+      runtimes: ["docker", "process"],
+      cpu_cores: 12,
+      total_memory_bytes: 24 * PREVIEW_GIB,
+      gpu_devices: ["Apple M6"],
+      total_vram_bytes: 0,
+      on_battery: false,
+      user_idle: false,
+      disk_pressure: false,
+      has_container_runtime: true,
+      warm_cas_digests: [],
+      cpu_usage_percent: 22,
+      memory_used_bytes: 16 * PREVIEW_GIB,
+      gpu_usage_percent: 14,
+      active_lease_count: 1,
+    },
+    cache: {
+      data_dir: "~/.local/share/orbyn-compute",
+      used_bytes: 3 * PREVIEW_GIB,
+      max_storage_bytes: 20 * PREVIEW_GIB,
+      host_free_bytes: 180 * PREVIEW_GIB,
+      min_free_disk_bytes: 15 * PREVIEW_GIB,
+      blob_count: 18,
+      disk_pressure: false,
+    },
+    auth: {
+      logged_in: true,
+      account_id: "dev@orbyn.local",
+      device_id: "0cbda9ba-0176-4a3f-9d12-111122223333",
+      device_name: "mac-local",
+      engine_url: "http://127.0.0.1:19090",
+      hub_url: "http://127.0.0.1:19090",
+    },
+    active_leases: [{ job_id: "job_demo_01", shard_id: "crate-core", lease_id: 4 }],
+  };
+}
+
+function buildDemoFleetNodes(local: DaemonStatusView): RegisteredNode[] {
+  return [
+    {
+      device_id: "0cbda9ba-0176-4a3f-9d12-111122223333",
+      name: local.node_name ?? "mac-local",
+      role: local.role,
+      status: local.status,
+      capabilities: { ...local.capabilities },
+      budget: { ...local.active_budget },
+    },
+    {
+      device_id: "550e8400-e29b-41d4-a716-446655440001",
+      name: "workstation-gpu",
+      role: "node",
+      status: "paused",
+      capabilities: {
+        os: "linux",
+        arch: "x86_64",
+        runtimes: ["docker", "nvidia-container-runtime"],
+        cpu_cores: 16,
+        total_memory_bytes: 64 * PREVIEW_GIB,
+        gpu_devices: ["NVIDIA RTX 4090"],
+        total_vram_bytes: 24 * PREVIEW_GIB,
+        on_battery: false,
+        user_idle: true,
+        disk_pressure: false,
+        has_container_runtime: true,
+        warm_cas_digests: [],
+        cpu_usage_percent: 64,
+        memory_used_bytes: 28 * PREVIEW_GIB,
+        gpu_usage_percent: 78,
+        vram_used_bytes: 10 * PREVIEW_GIB,
+        active_lease_count: 0,
+      },
+      budget: {
+        sharing_enabled: false,
+        politeness_mode: "dedicated",
+        max_cpu_cores: 12,
+        max_cpu_percent: 90,
+        max_memory_bytes: 48 * PREVIEW_GIB,
+        gpu_enabled: true,
+        max_vram_bytes: 20 * PREVIEW_GIB,
+        max_storage_bytes: 80 * PREVIEW_GIB,
+        max_job_scratch_bytes: 20 * PREVIEW_GIB,
+        sandbox: "container",
+        allow_bridge_network: false,
+        max_job_timeout_secs: 3600,
+        free_cpu_cores: 12,
+        free_memory_bytes: 48 * PREVIEW_GIB,
+        free_vram_bytes: 20 * PREVIEW_GIB,
+        free_storage_bytes: 80 * PREVIEW_GIB,
+      },
+    },
+  ];
+}
+
+export function previewBridge(): ComputeBridge {
+  let daemon = buildDemoDaemonStatus();
+  let nodes = buildDemoFleetNodes(daemon);
+
+  const toPolicy = (): NodePolicyFile => ({
+    schema_version: 1,
+    role: daemon.role,
+    ceiling: daemon.ceiling,
+    active_budget: daemon.active_budget,
+    sharing_enabled: daemon.sharing_enabled,
+    data_dir: daemon.cache.data_dir,
+    node_name: daemon.node_name,
+  });
+
+  const applyActionToStatus = (action: NodeControlAction) => {
+    if (action === "pause") return "paused" as const;
+    if (action === "drain") return "draining" as const;
+    return "ready" as const;
+  };
+
+  return {
+    showWindow: async () => undefined,
+    openLink: async () => undefined,
+    getDaemonStatus: async () => structuredClone(daemon),
+    setSharing: async (enabled) => {
+      daemon = {
+        ...daemon,
+        sharing_enabled: enabled,
+        status: enabled ? "ready" : "paused",
+        active_budget: { ...daemon.active_budget, sharing_enabled: enabled },
+      };
+      return toPolicy();
+    },
+    setNodeName: async (name) => {
+      daemon = { ...daemon, node_name: name };
+      nodes = nodes.map((n, i) => (i === 0 ? { ...n, name } : n));
+      return toPolicy();
+    },
+    updateBudget: async (budget) => {
+      daemon = { ...daemon, active_budget: { ...budget } };
+      nodes = nodes.map((n, i) => (i === 0 ? { ...n, budget: { ...budget } } : n));
+      return toPolicy();
+    },
+    controlLocalNode: async (action) => {
+      const nextStatus = applyActionToStatus(action);
+      daemon = {
+        ...daemon,
+        status: nextStatus,
+        sharing_enabled: nextStatus === "ready",
+      };
+      return toPolicy();
+    },
+    pruneCache: async () => {
+      const reclaimed = daemon.cache.used_bytes;
+      daemon = {
+        ...daemon,
+        cache: { ...daemon.cache, used_bytes: 0, blob_count: 0 },
+      };
+      return { reclaimed_bytes: reclaimed, cache: daemon.cache };
+    },
+    logout: async () => "Signed out of demo preview.",
+    listFleetNodes: async () => ({ nodes: structuredClone(nodes) }),
+    remoteControlNode: async (deviceId, action) => {
+      const nextStatus = applyActionToStatus(action);
+      nodes = nodes.map((n) => (n.device_id === deviceId ? { ...n, status: nextStatus } : n));
+    },
+    remoteUpdateBudget: async (deviceId, budget) => {
+      nodes = nodes.map((n) => (n.device_id === deviceId ? { ...n, budget: { ...budget } } : n));
+    },
+    listTrackedJobs: async () => [],
+    getJobStatus: async (jobId) => {
+      throw new Error(`Job ${jobId} not found in demo preview`);
+    },
+    getJobLogs: async (jobId) => ({
+      job_id: jobId,
+      entries: [],
+      next_cursor: null,
+      has_more: false,
+    }),
+    cancelJob: async () => undefined,
+    getMcpConfig: async () => standardMcpConfig(),
+    onPolicyUpdated: async () => () => undefined,
+  };
+}
+
+let cachedDemoBridge: ComputeBridge | null = null;
+function demoBridge(): ComputeBridge {
+  if (!cachedDemoBridge) {
+    cachedDemoBridge = previewBridge();
+  }
+  return cachedDemoBridge;
+}
 
 export function previewDaemonStatus(): DaemonStatusView {
   return {
@@ -141,24 +378,50 @@ export const bridge: ComputeBridge = {
     if (!isTauriRuntime()) return;
     await invoke<void>("show_window", { background });
   },
-  openLink: (url) => invoke<void>("open_link", { url }),
+  openLink: (url) =>
+    isDemoPreview() ? demoBridge().openLink(url) : invoke<void>("open_link", { url }),
   getDaemonStatus: async () =>
-    isTauriRuntime() ? invoke<DaemonStatusView>("get_daemon_status") : previewDaemonStatus(),
-  setSharing: (enabled) => invoke<NodePolicyFile>("set_sharing", { enabled }),
-  setNodeName: (name) => invoke<NodePolicyFile>("set_node_name", { name }),
-  updateBudget: (budget) => invoke<NodePolicyFile>("update_budget", { budget }),
-  controlLocalNode: (action) => invoke<NodePolicyFile>("control_local_node", { action }),
-  pruneCache: (targetFreeBytes) => invoke<PruneCacheResult>("prune_cache", { targetFreeBytes }),
-  logout: (forgetKeys) => invoke<string | null>("logout", { forgetKeys }),
-  listFleetNodes: () => invoke<NodeListResponse>("list_fleet_nodes"),
+    isTauriRuntime()
+      ? invoke<DaemonStatusView>("get_daemon_status")
+      : isDemoPreview()
+        ? demoBridge().getDaemonStatus()
+        : previewDaemonStatus(),
+  setSharing: (enabled) =>
+    isDemoPreview() ? demoBridge().setSharing(enabled) : invoke<NodePolicyFile>("set_sharing", { enabled }),
+  setNodeName: (name) =>
+    isDemoPreview() ? demoBridge().setNodeName(name) : invoke<NodePolicyFile>("set_node_name", { name }),
+  updateBudget: (budget) =>
+    isDemoPreview() ? demoBridge().updateBudget(budget) : invoke<NodePolicyFile>("update_budget", { budget }),
+  controlLocalNode: (action) =>
+    isDemoPreview()
+      ? demoBridge().controlLocalNode(action)
+      : invoke<NodePolicyFile>("control_local_node", { action }),
+  pruneCache: (targetFreeBytes) =>
+    isDemoPreview()
+      ? demoBridge().pruneCache(targetFreeBytes)
+      : invoke<PruneCacheResult>("prune_cache", { targetFreeBytes }),
+  logout: (forgetKeys) =>
+    isDemoPreview() ? demoBridge().logout(forgetKeys) : invoke<string | null>("logout", { forgetKeys }),
+  listFleetNodes: () =>
+    isDemoPreview() ? demoBridge().listFleetNodes() : invoke<NodeListResponse>("list_fleet_nodes"),
   remoteControlNode: (deviceId, action) =>
-    invoke<void>("remote_control_node", { deviceId, action }),
+    isDemoPreview()
+      ? demoBridge().remoteControlNode(deviceId, action)
+      : invoke<void>("remote_control_node", { deviceId, action }),
   remoteUpdateBudget: (deviceId, budget) =>
-    invoke<void>("remote_update_budget", { deviceId, budget }),
-  listTrackedJobs: () => invoke<JobStatusResponse[]>("list_tracked_jobs"),
-  getJobStatus: (jobId) => invoke<JobStatusResponse>("get_job_status", { jobId }),
-  getJobLogs: (jobId, after) => invoke<DecryptedLogsPage>("get_job_logs", { jobId, after }),
-  cancelJob: (jobId) => invoke<void>("cancel_job", { jobId }),
+    isDemoPreview()
+      ? demoBridge().remoteUpdateBudget(deviceId, budget)
+      : invoke<void>("remote_update_budget", { deviceId, budget }),
+  listTrackedJobs: () =>
+    isDemoPreview() ? demoBridge().listTrackedJobs() : invoke<JobStatusResponse[]>("list_tracked_jobs"),
+  getJobStatus: (jobId) =>
+    isDemoPreview() ? demoBridge().getJobStatus(jobId) : invoke<JobStatusResponse>("get_job_status", { jobId }),
+  getJobLogs: (jobId, after) =>
+    isDemoPreview()
+      ? demoBridge().getJobLogs(jobId, after)
+      : invoke<DecryptedLogsPage>("get_job_logs", { jobId, after }),
+  cancelJob: (jobId) =>
+    isDemoPreview() ? demoBridge().cancelJob(jobId) : invoke<void>("cancel_job", { jobId }),
   getMcpConfig: async () =>
     isTauriRuntime() ? invoke<McpConfigSnippet>("get_mcp_config") : standardMcpConfig(),
   onPolicyUpdated: async (cb) => {

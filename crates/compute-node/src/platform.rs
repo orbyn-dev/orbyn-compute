@@ -468,6 +468,7 @@ pub fn probe_capabilities(
         wol_mac_address: None,
         allow_shell: false,
         supported_manifest_versions: vec![MANIFEST_VERSION_V1, MANIFEST_VERSION_V2],
+        cache_tier_stats: None,
     }
 }
 

@@ -251,6 +251,34 @@ pub struct NodeCapabilities {
     /// Manifest format versions supported by this node (empty on legacy nodes -> `[1]`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub supported_manifest_versions: Vec<u32>,
+    /// Cumulative per-tier CAS hit/fetch/failure telemetry (counts & bytes only; omitted when unset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cache_tier_stats: Option<CacheTierStats>,
+}
+
+/// Cumulative per-tier CAS telemetry counters reported on node heartbeats (counts & bytes only;
+/// never plaintext paths or digests).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct CacheTierStats {
+    #[ts(type = "number")]
+    pub local_hits: u64,
+    #[ts(type = "number")]
+    pub lan_hits: u64,
+    #[ts(type = "number")]
+    pub hub_fetches: u64,
+    #[ts(type = "number")]
+    pub lan_failures: u64,
+    #[ts(type = "number")]
+    pub lan_circuit_opens: u64,
+    #[ts(type = "number")]
+    pub bytes_local: u64,
+    #[ts(type = "number")]
+    pub bytes_lan: u64,
+    #[ts(type = "number")]
+    pub bytes_hub: u64,
 }
 
 impl NodeCapabilities {

@@ -1,6 +1,7 @@
 export type { ActiveLeaseRef } from "../../../crates/compute-contracts/bindings/ActiveLeaseRef";
 export type { AuthStatusView } from "../../../crates/compute-contracts/bindings/AuthStatusView";
 export type { CacheStatusView } from "../../../crates/compute-contracts/bindings/CacheStatusView";
+export type { CacheTierStats } from "../../../crates/compute-contracts/bindings/CacheTierStats";
 export type { CreatePairingCodeResponse } from "../../../crates/compute-contracts/bindings/CreatePairingCodeResponse";
 export type { DaemonStatusView } from "../../../crates/compute-contracts/bindings/DaemonStatusView";
 export type { DeviceRole } from "../../../crates/compute-contracts/bindings/DeviceRole";

@@ -838,4 +838,36 @@ mod tests {
             tree
         );
     }
+
+    #[test]
+    fn cache_tier_stats_serde_compat_and_omits_none() {
+        let legacy: NodeCapabilities =
+            serde_json::from_str(r#"{"os":"linux","arch":"x86_64"}"#).expect("legacy caps");
+        assert_eq!(legacy.cache_tier_stats, None);
+
+        let val = serde_json::to_value(&legacy).expect("serialize caps");
+        assert!(
+            !val.as_object()
+                .expect("object")
+                .contains_key("cache_tier_stats"),
+            "cache_tier_stats: None must be omitted on wire"
+        );
+
+        let mut with_stats = legacy;
+        with_stats.cache_tier_stats = Some(CacheTierStats {
+            local_hits: 10,
+            lan_hits: 3,
+            hub_fetches: 2,
+            lan_failures: 1,
+            lan_circuit_opens: 0,
+            bytes_local: 1024,
+            bytes_lan: 512,
+            bytes_hub: 256,
+        });
+        let encoded = serde_json::to_string(&with_stats).expect("ser with stats");
+        assert_eq!(
+            serde_json::from_str::<NodeCapabilities>(&encoded).expect("de with stats"),
+            with_stats
+        );
+    }
 }

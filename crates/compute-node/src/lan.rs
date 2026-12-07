@@ -22,8 +22,8 @@ use compute_contracts::{
 };
 use compute_crypto::{
     CasIntegrityError, DeviceKeys, DevicePublic, JobKey, MAX_CHUNK_BYTES, ManifestInputFile,
-    SealedPayload, open_lan_cas_chunk, seal_lan_cas_chunk, sign_lan_request, verify_file_chunks,
-    verify_lan_request,
+    SealedPayload, TREE_DIGEST_DOMAIN, open_lan_cas_chunk, seal_lan_cas_chunk, sign_lan_request,
+    verify_file_chunks, verify_lan_request,
 };
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
@@ -39,7 +39,7 @@ use crate::runner::{LogChunk, RunJobRequest, RunOutcome, SandboxRunner};
 use crate::worker::{
     DecryptedLogEntry, EncryptedShardCommand, MaterializeStatsAccumulator, PeerKeyResolver,
     collect_workspace_files, emit_materialize_sync_stats, now_unix_secs,
-    prepare_and_upload_job_with_stats, shard_command_manifest_path, unwrap_envelope,
+    prepare_and_upload_job_v1_with_stats, shard_command_manifest_path, unwrap_envelope,
     validate_single_segment, write_verified_entry,
 };
 
@@ -1071,6 +1071,38 @@ impl LanPeerClient {
         expected_peer_device_id: &str,
         blake3_hex: &str,
     ) -> Result<LanChunkFetch, NodeError> {
+        self.fetch_cas_object_verified_with_stats(
+            lan_endpoint,
+            expected_peer_device_id,
+            blake3_hex,
+            None,
+        )
+        .await
+    }
+
+    /// Fetches a verified v2 [`TreeObject`] canonical encoding from a trusted LAN peer.
+    pub async fn fetch_cas_tree_verified_with_stats(
+        &self,
+        lan_endpoint: &str,
+        expected_peer_device_id: &str,
+        blake3_hex: &str,
+    ) -> Result<LanChunkFetch, NodeError> {
+        self.fetch_cas_object_verified_with_stats(
+            lan_endpoint,
+            expected_peer_device_id,
+            blake3_hex,
+            Some(TREE_DIGEST_DOMAIN),
+        )
+        .await
+    }
+
+    async fn fetch_cas_object_verified_with_stats(
+        &self,
+        lan_endpoint: &str,
+        expected_peer_device_id: &str,
+        blake3_hex: &str,
+        digest_domain: Option<&[u8]>,
+    ) -> Result<LanChunkFetch, NodeError> {
         if !is_valid_blake3_hex(blake3_hex) {
             return Err(NodeError::InvalidInput("invalid BLAKE3 hex digest".into()));
         }
@@ -1118,7 +1150,12 @@ impl LanPeerClient {
             &nonce,
             &body,
         )?;
-        let actual = blake3::hash(&plaintext).to_hex().to_string();
+        let mut hasher = blake3::Hasher::new();
+        if let Some(domain) = digest_domain {
+            hasher.update(domain);
+        }
+        hasher.update(&plaintext);
+        let actual = hasher.finalize().to_hex().to_string();
         if actual != blake3_hex {
             return Err(CasIntegrityError::DigestMismatch {
                 expected: blake3_hex.to_owned(),
@@ -1258,7 +1295,7 @@ pub async fn prepare_lan_job_request_with_stats(
         (peer_device_id.to_owned(), peer_public),
         (job.submitter_device_id.clone(), submitter_keys.public()),
     ];
-    let (submit, job_key, manifest, stats) = prepare_and_upload_job_with_stats(
+    let (submit, job_key, manifest, stats) = prepare_and_upload_job_v1_with_stats(
         job,
         submitter_keys,
         &recipients,

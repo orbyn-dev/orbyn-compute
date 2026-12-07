@@ -454,6 +454,7 @@ dependencies = [
  "sha2 0.11.3",
  "subtle",
  "thiserror",
+ "unicode-normalization",
  "x25519-dalek",
  "zeroize",
  "zstd",

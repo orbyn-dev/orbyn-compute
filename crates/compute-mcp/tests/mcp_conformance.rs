@@ -124,6 +124,7 @@ impl FakeBackend {
                 cpu_cores: 16,
                 total_memory_bytes: 32 * GIB,
                 has_container_runtime: true,
+                supported_manifest_versions: vec![1, 2],
                 ..NodeCapabilities::default()
             },
             budget: NodeBudget {
@@ -216,6 +217,7 @@ impl McpHubBackend for FakeBackend {
                 failure_policy: req.job.failure_policy,
                 manifest_digest: req.job.manifest_digest.clone(),
                 sealed_manifest: req.sealed_manifest.clone(),
+                manifest: req.manifest.clone(),
                 wrapped_keys: req.wrapped_keys.clone(),
                 shards: shards.clone(),
                 created_at: "2026-12-06T00:00:00Z".into(),
@@ -1282,6 +1284,7 @@ async fn mcp_action_cache_hashing_and_cached_artifacts_work() {
                     size_bytes: 1,
                 }),
                 sealed_manifest: String::new(),
+                manifest: None,
                 wrapped_keys: vec![],
                 shards: vec![ShardStatusView {
                     shard_id: "shard-0".into(),

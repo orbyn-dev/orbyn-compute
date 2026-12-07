@@ -21,7 +21,7 @@ Options:
   --node-cas-dir <PATH>  Explicit node CAS directory to clear before cold Run 1
   --start-node           Start an isolated temp `orbyn-compute node start` (temp config, data, IPC)
   --mode <run|test>      Submission mode: `run` (default, `-- true`) or `test` (`--no-cache`)
-  --timeout <SECS>       Max seconds to wait per job completion (default: 120)
+  --timeout <SECS>       Max seconds to wait per job completion (default: 300)
   --out-dir <DIR>        Directory to keep `--stats-json` files (default: temp dir)
   -h, --help             Show this help
 EOF
@@ -29,13 +29,14 @@ EOF
 
 REPO_PATH=""
 HUB_URL="http://127.0.0.1:19090"
+HUB_EXPLICIT=0
 CONFIG_DIR="${ORBYN_COMPUTE_CONFIG_DIR:-}"
 BIN="${ORBYN_COMPUTE_BIN:-}"
 NODE_LOG="${ORBYN_COMPUTE_NODE_LOG:-}"
 NODE_CAS_DIR=""
 START_NODE=0
 MODE="run"
-TIMEOUT_SECS=120
+TIMEOUT_SECS=300
 OUT_DIR=""
 
 POSITIONAL=()
@@ -47,6 +48,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     --hub)
       HUB_URL="${2:?missing value for --hub}"
+      HUB_EXPLICIT=1
       shift 2
       ;;
     --config-dir)
@@ -106,6 +108,7 @@ if [[ -z "$REPO_PATH" && ${#POSITIONAL[@]} -ge 1 ]]; then
 fi
 if [[ ${#POSITIONAL[@]} -ge 2 ]]; then
   HUB_URL="${POSITIONAL[1]}"
+  HUB_EXPLICIT=1
 fi
 
 if [[ -z "$REPO_PATH" ]]; then
@@ -216,6 +219,19 @@ if [[ "$START_NODE" -eq 1 ]]; then
   chmod 700 "$NODE_CFG_DIR" "$NODE_DATA_DIR"
 
   cp "$SOURCE_CONFIG_DIR/identity.json" "$NODE_CFG_DIR/identity.json"
+  if [[ "$HUB_EXPLICIT" -eq 1 ]]; then
+    python3 - "$NODE_CFG_DIR/identity.json" "$HUB_URL" <<'PY'
+import json
+import sys
+
+path, hub_url = sys.argv[1], sys.argv[2]
+with open(path, "r", encoding="utf-8") as fh:
+    doc = json.load(fh)
+doc["hub_url"] = hub_url
+with open(path, "w", encoding="utf-8") as fh:
+    json.dump(doc, fh, indent=2)
+PY
+  fi
   chmod 600 "$NODE_CFG_DIR/identity.json"
   if [[ -f "$SOURCE_CONFIG_DIR/known-peers.json" ]]; then
     cp "$SOURCE_CONFIG_DIR/known-peers.json" "$NODE_CFG_DIR/known-peers.json"
@@ -503,8 +519,8 @@ def fmt_bytes(n):
         return f"{n / 1024:.1f} KiB"
     return f"{n / (1024 * 1024):.2f} MiB"
 
-print("| Run | Files | Scanned | Manifest | Chunks (miss/tot) | Uploaded | Scan/Hash/Seal/Up (ms) | Submit Total (ms) | Node Shards | Node Chunks (loc/lan/hub) | Node Fetched (LAN/Hub) | Fetch/Dec/Write/Mat (ms) |")
-print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+print("| Run | Files | Scanned | Manifest | Req Size | Trees (up/tot) | Chunks (miss/tot) | Uploaded | Scan/Hash/Seal/Up (ms) | Submit Total (ms) | Node Shards | Node Trees (loc/lan/hub) | Node Chunks (loc/lan/hub) | Node Fetched (LAN/Hub) | Fetch/Dec/Write/Mat (ms) |")
+print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
 
 for key, label in runs:
     with open(os.path.join(out_dir, f"{key}.json"), "r", encoding="utf-8") as fh:
@@ -516,6 +532,8 @@ for key, label in runs:
     files_scanned = sub.get("files_scanned", 0)
     bytes_scanned = fmt_bytes(sub.get("bytes_scanned", 0))
     manifest_bytes = fmt_bytes(sub.get("manifest_bytes", 0))
+    request_bytes = fmt_bytes(sub.get("request_bytes", 0))
+    trees_pair = f"{sub.get('trees_uploaded', 0)}/{sub.get('trees_total', 0)}"
     chunks_pair = f"{sub.get('chunks_missing', 0)}/{sub.get('chunks_total', 0)}"
     bytes_uploaded = fmt_bytes(sub.get("bytes_uploaded", 0))
     sub_times = f"{sub.get('scan_ms', 0)}/{sub.get('hash_ms', 0)}/{sub.get('seal_ms', 0)}/{sub.get('upload_ms', 0)}"
@@ -523,6 +541,9 @@ for key, label in runs:
 
     if events:
         shards = str(len(events))
+        t_loc = sum(int(e.get("trees_local_hit", 0)) for e in events)
+        t_lan = sum(int(e.get("trees_lan_hit", 0)) for e in events)
+        t_hub = sum(int(e.get("trees_hub_fetched", 0)) for e in events)
         loc = sum(int(e.get("chunks_local_hit", 0)) for e in events)
         lan = sum(int(e.get("chunks_lan_hit", 0)) for e in events)
         hub = sum(int(e.get("chunks_hub_fetched", 0)) for e in events)
@@ -532,16 +553,18 @@ for key, label in runs:
         d_ms = sum(int(e.get("verify_decrypt_ms", 0)) for e in events)
         w_ms = sum(int(e.get("write_ms", 0)) for e in events)
         m_ms = sum(int(e.get("materialize_ms", 0)) for e in events)
+        node_trees = f"{t_loc}/{t_lan}/{t_hub}"
         node_chunks = f"{loc}/{lan}/{hub}"
         node_fetched = f"{fmt_bytes(b_lan)} / {fmt_bytes(b_hub)}"
         node_times = f"{f_ms}/{d_ms}/{w_ms}/{m_ms}"
     else:
         shards = "n/a"
+        node_trees = "n/a"
         node_chunks = "n/a"
         node_fetched = "n/a"
         node_times = "n/a"
 
     print(
-        f"| {label} | {files_scanned} | {bytes_scanned} | {manifest_bytes} | {chunks_pair} | {bytes_uploaded} | {sub_times} | {sub_total} | {shards} | {node_chunks} | {node_fetched} | {node_times} |"
+        f"| {label} | {files_scanned} | {bytes_scanned} | {manifest_bytes} | {request_bytes} | {trees_pair} | {chunks_pair} | {bytes_uploaded} | {sub_times} | {sub_total} | {shards} | {node_trees} | {node_chunks} | {node_fetched} | {node_times} |"
     )
 PY

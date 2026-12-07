@@ -415,6 +415,11 @@ async fn submit_job(
     if let Some(m) = &req.job.manifest_digest {
         touch_hashes.push(m.blake3_hex.clone());
     }
+    if let Some(mref) = &req.manifest
+        && !touch_hashes.contains(&mref.root_tree.blake3_hex)
+    {
+        touch_hashes.push(mref.root_tree.blake3_hex.clone());
+    }
     for shard in &req.job.shards {
         touch_hashes.extend(shard.constraints.cache_affinity_digests.iter().cloned());
     }

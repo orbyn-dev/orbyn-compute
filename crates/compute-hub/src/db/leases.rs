@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use compute_contracts::{
-    ActiveLeaseRef, CasDigest, JobSpec, LeaseGrant, RetryPolicy, ShardConstraints,
-    ShardFailureKind, ShardOutputRef, ShardSpec, ShardState, WrappedKeyEnvelope,
+    ActiveLeaseRef, CasDigest, JobSpec, LeaseGrant, MANIFEST_VERSION_V1, ManifestRef, RetryPolicy,
+    ShardConstraints, ShardFailureKind, ShardOutputRef, ShardSpec, ShardState, WrappedKeyEnvelope,
 };
 use compute_core::scheduler::node_can_ever_match;
 use sqlx::{PgPool, Postgres, Transaction};
@@ -24,6 +24,7 @@ pub struct ReadyShardCandidate {
     pub job: JobSpec,
     pub shard: ShardSpec,
     pub sealed_manifest: String,
+    pub manifest: Option<ManifestRef>,
     pub wrapped_keys: Vec<WrappedKeyEnvelope>,
     pub has_parents: bool,
 }
@@ -68,6 +69,7 @@ struct ReadyRow {
     failure_policy: String,
     queue_timeout_secs: i64,
     manifest_digest_json: Option<serde_json::Value>,
+    manifest_ref_json: Option<serde_json::Value>,
     sealed_manifest: String,
     wrapped_keys_json: serde_json::Value,
     wrapped_key_recipients: serde_json::Value,
@@ -82,6 +84,52 @@ struct ReadyRow {
     has_parents: bool,
 }
 
+fn parse_manifest_ref_and_version(
+    manifest_ref_json: Option<serde_json::Value>,
+) -> Result<(Option<ManifestRef>, u32), HubError> {
+    let manifest: Option<ManifestRef> =
+        manifest_ref_json
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| HubError::Internal(format!("invalid manifest_ref_json: {e}")))?;
+    let manifest_version = manifest
+        .as_ref()
+        .map(|m| m.version)
+        .unwrap_or(MANIFEST_VERSION_V1);
+    Ok((manifest, manifest_version))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn waiting_shard_matches_ready_node(
+    job_id: &str,
+    shard_id: &str,
+    account_id: &str,
+    recipients: Vec<String>,
+    constraints: ShardConstraints,
+    manifest_ref_json: Option<serde_json::Value>,
+    nodes: &[compute_contracts::RegisteredNode],
+) -> Result<bool, HubError> {
+    let (_manifest, manifest_version) = parse_manifest_ref_and_version(manifest_ref_json)?;
+    let job_stub = JobSpec {
+        job_id: job_id.to_owned(),
+        account_id: account_id.to_owned(),
+        manifest_version,
+        wrapped_key_recipients: recipients,
+        ..JobSpec::default()
+    };
+    let shard_stub = ShardSpec {
+        shard_id: shard_id.to_owned(),
+        constraints,
+        ..ShardSpec::default()
+    };
+    Ok(nodes.iter().any(|n| {
+        n.status == compute_contracts::NodeStatus::Ready
+            && n.budget.sharing_enabled
+            && !n.capabilities.disk_pressure
+            && node_can_ever_match(&job_stub, &shard_stub, n)
+    }))
+}
+
 /// Loads up to `limit` queued shards whose dependencies are satisfied and whose account queue
 /// is not paused, ordered by priority (`interactive > batch > background`), FIFO job `created_at`,
 /// and LPT (`estimated_ms DESC`).
@@ -92,8 +140,8 @@ pub async fn load_ready_candidates(
     let rows: Vec<ReadyRow> = sqlx::query_as(
         "SELECT j.id AS job_id, j.account_id, j.submitter_device_id, j.kind, j.priority,
                 j.retry_policy, j.failure_policy, j.queue_timeout_secs,
-                j.manifest_digest_json, j.sealed_manifest, j.wrapped_keys_json,
-                j.wrapped_key_recipients,
+                j.manifest_digest_json, j.manifest_ref_json, j.sealed_manifest,
+                j.wrapped_keys_json, j.wrapped_key_recipients,
                 s.shard_id, s.shard_index, s.shard_key_hash, s.constraints_json,
                 s.estimated_ms, s.max_attempts, s.use_action_cache, s.action_key_hash,
                 EXISTS(
@@ -125,6 +173,7 @@ pub async fn load_ready_candidates(
             .map(serde_json::from_value)
             .transpose()
             .map_err(|e| HubError::Internal(format!("invalid manifest_digest_json: {e}")))?;
+        let (manifest, manifest_version) = parse_manifest_ref_and_version(row.manifest_ref_json)?;
         let recipients: Vec<String> = serde_json::from_value(row.wrapped_key_recipients)
             .map_err(|e| HubError::Internal(format!("invalid wrapped_key_recipients: {e}")))?;
         let job = JobSpec {
@@ -137,6 +186,7 @@ pub async fn load_ready_candidates(
             failure_policy: parse_failure_policy(&row.failure_policy)?,
             queue_timeout_secs: u64::try_from(row.queue_timeout_secs).unwrap_or(0),
             manifest_digest,
+            manifest_version,
             wrapped_key_recipients: recipients,
             idempotency_key: None,
             shards: Vec::new(),
@@ -161,6 +211,7 @@ pub async fn load_ready_candidates(
             job,
             shard,
             sealed_manifest: row.sealed_manifest,
+            manifest,
             wrapped_keys,
             has_parents: row.has_parents,
         });
@@ -740,8 +791,17 @@ pub async fn activate_waiting_shards(
     pool: &PgPool,
     live_device_ids: &HashSet<String>,
 ) -> Result<u64, HubError> {
-    let rows: Vec<(String, String, String, serde_json::Value, serde_json::Value)> = sqlx::query_as(
-        "SELECT s.job_id, s.shard_id, j.account_id, j.wrapped_key_recipients, s.constraints_json
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(
+        String,
+        String,
+        String,
+        serde_json::Value,
+        serde_json::Value,
+        Option<serde_json::Value>,
+    )> = sqlx::query_as(
+        "SELECT s.job_id, s.shard_id, j.account_id, j.wrapped_key_recipients,
+                s.constraints_json, j.manifest_ref_json
          FROM shards s
          JOIN jobs j ON j.id = s.job_id
          WHERE s.state = 'waiting_for_node'",
@@ -758,7 +818,8 @@ pub async fn activate_waiting_shards(
     let mut activated = 0u64;
     let mut touched_jobs = HashSet::new();
 
-    for (job_id, shard_id, account_id, recipients_json, constraints_json) in rows {
+    for (job_id, shard_id, account_id, recipients_json, constraints_json, manifest_ref_json) in rows
+    {
         let nodes = match nodes_by_account.get(&account_id) {
             Some(list) => list,
             None => {
@@ -775,24 +836,15 @@ pub async fn activate_waiting_shards(
             .map_err(|e| HubError::Internal(format!("invalid recipients: {e}")))?;
         let constraints: ShardConstraints = serde_json::from_value(constraints_json)
             .map_err(|e| HubError::Internal(format!("invalid constraints: {e}")))?;
-        let job_stub = JobSpec {
-            job_id: job_id.clone(),
-            account_id: account_id.clone(),
-            wrapped_key_recipients: recipients,
-            ..JobSpec::default()
-        };
-        let shard_stub = ShardSpec {
-            shard_id: shard_id.clone(),
+        let ready_match = waiting_shard_matches_ready_node(
+            &job_id,
+            &shard_id,
+            &account_id,
+            recipients,
             constraints,
-            ..ShardSpec::default()
-        };
-
-        let ready_match = nodes.iter().any(|n| {
-            n.status == compute_contracts::NodeStatus::Ready
-                && n.budget.sharing_enabled
-                && !n.capabilities.disk_pressure
-                && node_can_ever_match(&job_stub, &shard_stub, n)
-        });
+            manifest_ref_json,
+            nodes,
+        )?;
 
         if ready_match {
             let res = sqlx::query(
@@ -1123,4 +1175,92 @@ pub async fn sweep_expired_action_cache(pool: &PgPool) -> Result<u64, HubError> 
         .execute(pool)
         .await?;
     Ok(res.rows_affected())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use compute_contracts::{
+        DeviceRole, MANIFEST_VERSION_V2, NodeBudget, NodeCapabilities, NodeStatus, PolitenessMode,
+        RegisteredNode, SandboxKind,
+    };
+
+    fn ready_node(device_id: &str, supported_manifest_versions: Vec<u32>) -> RegisteredNode {
+        RegisteredNode {
+            device_id: device_id.into(),
+            name: device_id.into(),
+            role: DeviceRole::Node,
+            status: NodeStatus::Ready,
+            capabilities: NodeCapabilities {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                cpu_cores: 8,
+                total_memory_bytes: 16 * 1024 * 1024 * 1024,
+                has_container_runtime: true,
+                disk_pressure: false,
+                supported_manifest_versions,
+                ..NodeCapabilities::default()
+            },
+            budget: NodeBudget {
+                sharing_enabled: true,
+                politeness_mode: PolitenessMode::Dedicated,
+                max_cpu_cores: 8,
+                max_cpu_percent: 100,
+                max_memory_bytes: 16 * 1024 * 1024 * 1024,
+                sandbox: SandboxKind::Container,
+                max_storage_bytes: 100 * 1024 * 1024 * 1024,
+                max_job_scratch_bytes: 20 * 1024 * 1024 * 1024,
+                max_job_timeout_secs: 600,
+                free_cpu_cores: 8,
+                free_memory_bytes: 16 * 1024 * 1024 * 1024,
+                free_storage_bytes: 100 * 1024 * 1024 * 1024,
+                ..NodeBudget::default()
+            },
+        }
+    }
+
+    #[test]
+    fn waiting_v2_shard_ignores_v1_only_node_and_activates_for_v2_node() {
+        let v2_ref = serde_json::to_value(ManifestRef {
+            version: MANIFEST_VERSION_V2,
+            root_tree: CasDigest {
+                blake3_hex: "a".repeat(64),
+                size_bytes: 128,
+            },
+        })
+        .expect("serialize ref");
+
+        let v1_only = ready_node("node-v1", vec![MANIFEST_VERSION_V1]);
+        let v1_empty = ready_node("node-legacy", Vec::new());
+        let v2_ready = ready_node("node-v2", vec![MANIFEST_VERSION_V1, MANIFEST_VERSION_V2]);
+        let recipients = vec!["node-v1".into(), "node-legacy".into(), "node-v2".into()];
+
+        assert!(
+            !waiting_shard_matches_ready_node(
+                "job-1",
+                "s1",
+                "acct-1",
+                recipients.clone(),
+                ShardConstraints::default(),
+                Some(v2_ref.clone()),
+                &[v1_only, v1_empty],
+            )
+            .expect("v1-only eval"),
+            "v2 waiting shard must not promote when only v1 nodes are Ready"
+        );
+
+        assert!(
+            waiting_shard_matches_ready_node(
+                "job-1",
+                "s1",
+                "acct-1",
+                recipients,
+                ShardConstraints::default(),
+                Some(v2_ref),
+                &[v2_ready],
+            )
+            .expect("v2 eval"),
+            "v2 waiting shard must promote when a v2-capable node is Ready"
+        );
+    }
 }

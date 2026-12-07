@@ -18,8 +18,8 @@ use compute_core::scheduler::{AdmissionError, admit_job, order_shards_lpt, selec
 use compute_crypto::{JobKey, ManifestInputFile, SealedPayload, validate_relative_path};
 use compute_node::client::FileJobKeyStore;
 use compute_node::worker::{
-    EncryptedShardCommand, download_and_verify_artifacts_with_keys,
-    prepare_and_upload_job_with_stats, unwrap_envelope,
+    EncryptedShardCommand, download_and_verify_artifacts_with_keys, is_no_capable_node_error,
+    prepare_and_submit_with_v1_fallback, unwrap_envelope,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -867,18 +867,21 @@ async fn submit_prepared_job(
     };
 
     let cas = backend.cas_transport()?;
-    let (submit_req, job_key, _manifest, mut submit_stats) = prepare_and_upload_job_with_stats(
+    let (resp, job_key, mut submit_stats) = prepare_and_submit_with_v1_fallback(
         &job,
         &keys,
         &recipients,
         &input_refs,
         &cmds,
         cas.as_ref(),
+        || backend.list_nodes(),
+        |req| async move { backend.submit_job(&req).await },
+        |err| matches!(err, McpError::Node(node_err) if is_no_capable_node_error(node_err)),
+        McpError::Node,
     )
     .await?;
 
     key_store.insert(&job.job_id, job_key).await;
-    let resp = backend.submit_job(&submit_req).await?;
     submit_stats.scan_ms = scan_ms;
     submit_stats.total_ms = u64::try_from(total_start.elapsed().as_millis()).unwrap_or(u64::MAX);
 

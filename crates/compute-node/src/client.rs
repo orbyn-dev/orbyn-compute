@@ -1665,17 +1665,40 @@ pub async fn redeem_pairing_code(
     Ok(serde_json::from_slice(&body)?)
 }
 
+const MAX_CAS_MISSING_BATCH: usize = 2000;
+
+impl HubHttpClient {
+    async fn send_missing_batched(
+        &self,
+        scope: Option<&str>,
+        digests: Vec<String>,
+    ) -> Result<Vec<String>, NodeError> {
+        if digests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let path = Self::cas_path("/v1/cas/missing", scope)?;
+        let mut all_missing = Vec::new();
+        for batch in digests.chunks(MAX_CAS_MISSING_BATCH) {
+            let resp: CasMissingResponse = self
+                .post_json(
+                    &path,
+                    &CasMissingRequest {
+                        digests: batch.to_vec(),
+                    },
+                )
+                .await?;
+            all_missing.extend(resp.missing);
+        }
+        Ok(all_missing)
+    }
+}
+
 impl CasTransport for HubHttpClient {
     fn missing_chunks<'a>(
         &'a self,
         digests: Vec<String>,
     ) -> BoxFuture<'a, Result<Vec<String>, NodeError>> {
-        Box::pin(async move {
-            let resp: CasMissingResponse = self
-                .post_json("/v1/cas/missing", &CasMissingRequest { digests })
-                .await?;
-            Ok(resp.missing)
-        })
+        Box::pin(async move { self.send_missing_batched(None, digests).await })
     }
 
     fn put_chunk<'a>(
@@ -1695,13 +1718,7 @@ impl CasTransport for HubHttpClient {
         scope: &'a str,
         digests: Vec<String>,
     ) -> BoxFuture<'a, Result<Vec<String>, NodeError>> {
-        Box::pin(async move {
-            let path = Self::cas_path("/v1/cas/missing", Some(scope))?;
-            let resp: CasMissingResponse = self
-                .post_json(&path, &CasMissingRequest { digests })
-                .await?;
-            Ok(resp.missing)
-        })
+        Box::pin(async move { self.send_missing_batched(Some(scope), digests).await })
     }
 
     fn put_chunk_scoped<'a>(
@@ -1834,24 +1851,33 @@ impl ScopedHubCasClient {
         scope: Option<&str>,
         digests: Vec<String>,
     ) -> Result<Vec<String>, NodeError> {
-        let path = HubHttpClient::cas_path("/v1/cas/missing", scope)?;
-        let auth = self.auth_header_value("POST", &path)?;
-        let payload = serde_json::to_vec(&CasMissingRequest { digests })?;
-        let resp = self
-            .client
-            .post(format!("{}{path}", self.base))
-            .header(reqwest::header::AUTHORIZATION, auth)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(payload)
-            .send()
-            .await
-            .map_err(|e| NodeError::Transport(e.to_string()))?;
-        let (status, body) = read_bounded_response(resp).await?;
-        if !(200..300).contains(&status) {
-            return Err(map_server_error(status, &body));
+        if digests.is_empty() {
+            return Ok(Vec::new());
         }
-        let parsed: CasMissingResponse = serde_json::from_slice(&body)?;
-        Ok(parsed.missing)
+        let path = HubHttpClient::cas_path("/v1/cas/missing", scope)?;
+        let mut all_missing = Vec::new();
+        for batch in digests.chunks(MAX_CAS_MISSING_BATCH) {
+            let auth = self.auth_header_value("POST", &path)?;
+            let payload = serde_json::to_vec(&CasMissingRequest {
+                digests: batch.to_vec(),
+            })?;
+            let resp = self
+                .client
+                .post(format!("{}{path}", self.base))
+                .header(reqwest::header::AUTHORIZATION, auth)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(payload)
+                .send()
+                .await
+                .map_err(|e| NodeError::Transport(e.to_string()))?;
+            let (status, body) = read_bounded_response(resp).await?;
+            if !(200..300).contains(&status) {
+                return Err(map_server_error(status, &body));
+            }
+            let parsed: CasMissingResponse = serde_json::from_slice(&body)?;
+            all_missing.extend(parsed.missing);
+        }
+        Ok(all_missing)
     }
 }
 

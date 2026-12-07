@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use compute_contracts::{NodeBudget, NodeCapabilities, TelemetrySample};
+use compute_contracts::{
+    MANIFEST_VERSION_V1, MANIFEST_VERSION_V2, NodeBudget, NodeCapabilities, TelemetrySample,
+};
 use sysinfo::{Disks, System};
 
 use crate::error::NodeError;
@@ -465,6 +467,7 @@ pub fn probe_capabilities(
         in_quiet_hours: false,
         wol_mac_address: None,
         allow_shell: false,
+        supported_manifest_versions: vec![MANIFEST_VERSION_V1, MANIFEST_VERSION_V2],
     }
 }
 

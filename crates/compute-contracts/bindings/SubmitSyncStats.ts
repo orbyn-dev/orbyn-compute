@@ -21,6 +21,18 @@ chunks_missing: number,
  */
 chunks_skipped: number, 
 /**
- * Total sealed chunk ciphertext bytes uploaded to CAS.
+ * Total sealed chunk + tree ciphertext bytes uploaded to CAS.
  */
-bytes_uploaded: number, scan_ms: number, hash_ms: number, seal_ms: number, upload_ms: number, total_ms: number, };
+bytes_uploaded: number, 
+/**
+ * Total unique [`TreeObject`] nodes built for the v2 manifest (`0` for v1).
+ */
+trees_total: number, 
+/**
+ * Unique [`TreeObject`] nodes reported missing by CAS and uploaded (`0` for v1).
+ */
+trees_uploaded: number, 
+/**
+ * Serialized `POST /v1/jobs` JSON request size in bytes.
+ */
+request_bytes: number, scan_ms: number, hash_ms: number, seal_ms: number, upload_ms: number, total_ms: number, };

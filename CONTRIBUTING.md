@@ -1,5 +1,11 @@
 # Contributing
 
+## Product docs and designs
+
+- Product-line setup, shared local staging (`orbyn-engine` + `compute-hub`), and cross-app architecture live in [orbyn-doc](https://github.com/orbyn-dev/orbyn-doc).
+- Repo-specific architecture rules live in [docs/architecture.md](docs/architecture.md). Update it in the same commit as any behavioral contract change.
+- Desktop and Web UI tokens, components, and icons track [orbyn-designs](https://github.com/orbyn-dev/orbyn-designs) and [docs/design-handoff.md](docs/design-handoff.md).
+
 ## Titles
 
 Pull request and issue titles use the Conventional Commits form `type(scope): summary`.
@@ -18,6 +24,14 @@ Pull request and issue titles use the Conventional Commits form `type(scope): su
 ## Platforms
 
 - Windows, macOS and Linux are all supported. Never add a Unix-only path, shell or signal without its Windows branch.
+
+## Verification
+
+Before opening a pull request, run the checks covering what you changed:
+
+- Rust workspace: `cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`
+- Desktop Tauri crate: `(cd desktop/src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test)`
+- Desktop & Web UI: `npm --prefix desktop test && npm --prefix desktop run build:web`
 
 ## Pull requests
 

@@ -140,13 +140,14 @@ Verified against `crates/compute-hub/src/config.rs` and Compose manifests:
 
 After startup, verify from the host loopback (`127.0.0.1:19090`):
 
-1. **Liveness & DB readiness:**
+1. **Liveness (`/health`) & DB readiness (`/ready`):**
+
+   - `/health` always returns `200 OK` with liveness and build metadata JSON (`{"database":"ok","status":"ok","version":"0.1.0"}` or `"unavailable"`).
+   - `/ready` returns `200 OK` only when Postgres is reachable (and `503 Service Unavailable` otherwise); `compose.staging.yaml` uses `/ready` for the `compute-hub` Docker healthcheck.
 
    ```sh
    curl -fsS http://127.0.0.1:19090/health
-   # Expected: {"database":"ok","status":"ok","version":"0.1.0"}
    curl -fsS -o /dev/null -w "%{http_code}\n" http://127.0.0.1:19090/ready
-   # Expected: 200
    ```
 
 2. **Web Dashboard & security headers:**
@@ -177,5 +178,5 @@ After startup, verify from the host loopback (`127.0.0.1:19090`):
 - **Desktop App (`Orbyn Compute.app`):** Embeds the local `compute-node` daemon in-process (`File::try_lock()` single-instance lock, menu-bar tray residency, live `identity.json` reload) — no separate `orbyn-compute node start` terminal is needed. Note that Tauri release builds require `--features custom-protocol` (`cargo build --release --manifest-path desktop/src-tauri/Cargo.toml --features custom-protocol`) after `npm --prefix desktop run build` so `desktop/dist` is embedded.
 - **Sign in or pair:**
   - Interactive workstation / desktop: Sign in or Create Account via **Orbyn Engine** OPAQUE (`Settings → Account` in the Desktop app, or `orbyn-compute signup` / `verify-email` / `login`) pointing Hub URL to `https://compute.orbyn.dev` (or staging URL).
-  - Headless node / remote server: Generate a 60-second single-use Crockford Base32 pairing code on a signed-in device (`Settings → Account` or `orbyn-compute pair`), then redeem it on the headless machine.
+  - Headless node / remote server: Generate a 60-second single-use Crockford Base32 pairing code on a signed-in device (`Settings → Account` in the Desktop app, or `POST /v1/pairing/codes`), then **redeem** it on the headless machine with `orbyn-compute pair --code <XXXX-XXXX> --hub <URL>`.
 - **AI agents (MCP):** Configure `Claude Desktop`, `Cursor`, `Windsurf`, or `Antigravity` in one click from Desktop `Settings → MCP & Agents` (`compute_node::mcp_setup`), or print JSON with `orbyn-compute mcp print-config`.

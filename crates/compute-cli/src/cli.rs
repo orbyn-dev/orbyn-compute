@@ -678,6 +678,9 @@ pub struct RunArgs {
     /// Optional directory to extract verified output artifacts from an offline `--lan-peer` run.
     #[arg(long, value_name = "DIR")]
     pub lan_output: Option<PathBuf>,
+    /// Sparse checkout path prefixes (repeatable); materializes only matching files and subtrees.
+    #[arg(long = "sparse", value_name = "PATH")]
+    pub sparse: Vec<String>,
     #[arg(last = true, required_unless_present = "preset")]
     pub command: Vec<String>,
 }
@@ -751,18 +754,12 @@ pub struct TestArgs {
     /// Write full submit-side sync telemetry JSON to this file path.
     #[arg(long, value_name = "PATH")]
     pub stats_json: Option<PathBuf>,
-    /// Plan and run only targets affected by git changes relative to `--base-ref`.
-    #[arg(long)]
-    pub affected: bool,
-    /// Base git ref for `--affected` diff discovery (default `origin/main`).
-    #[arg(long, default_value = "origin/main")]
-    pub base_ref: String,
-    /// Comma-separated Cargo feature flags passed to `--affected` Cargo targets.
-    #[arg(long, value_delimiter = ',')]
-    pub features: Vec<String>,
     /// Also run `cargo clippy --all-targets -- -D warnings` on affected Cargo crates.
     #[arg(long)]
     pub include_clippy: bool,
+    /// Sparse checkout path prefixes (repeatable); materializes only matching files and subtrees.
+    #[arg(long = "sparse", value_name = "PATH")]
+    pub sparse: Vec<String>,
 }
 
 #[derive(Args, Debug)]
@@ -1798,6 +1795,54 @@ mod tests {
                 assert!(b.dry_run);
                 assert_eq!(b.command, vec!["cargo", "test"]);
             }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_sparse_flags_on_run_and_test() {
+        let run_cli = Cli::try_parse_from([
+            "orbyn-compute",
+            "run",
+            "--sync",
+            ".",
+            "--sparse",
+            "Cargo.toml",
+            "--sparse",
+            "crates/compute-core",
+            "--",
+            "cargo",
+            "test",
+        ])
+        .expect("parse run --sparse");
+        match run_cli.command {
+            Commands::Run(r) => {
+                assert_eq!(r.sparse, vec!["Cargo.toml", "crates/compute-core"]);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let test_cli = Cli::try_parse_from([
+            "orbyn-compute",
+            "test",
+            ".",
+            "--sparse",
+            "Cargo.toml",
+            "--sparse",
+            "crates/compute-core/",
+        ])
+        .expect("parse test --sparse");
+        match test_cli.command {
+            Commands::Test(t) => {
+                assert_eq!(t.sparse, vec!["Cargo.toml", "crates/compute-core/"]);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let test_default =
+            Cli::try_parse_from(["orbyn-compute", "test", "."]).expect("parse default test");
+        match test_default.command {
+            Commands::Test(t) => assert!(t.sparse.is_empty()),
             other => panic!("unexpected: {other:?}"),
         }
     }

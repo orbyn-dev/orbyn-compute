@@ -5,5 +5,6 @@ pub mod bisect;
 pub mod dag;
 pub mod policy;
 pub mod scheduler;
+pub mod sparse;
 pub mod state;
 pub mod workflows;

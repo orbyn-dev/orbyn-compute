@@ -20,6 +20,7 @@ use compute_contracts::{
 };
 use compute_core::dag::DagPlan;
 use compute_core::policy::{build_wol_magic_packet, is_within_quiet_hours};
+use compute_core::sparse::{is_path_prefix, normalize_sparse_paths, sparse_path_matches};
 use compute_crypto::{
     AccountObjectKey, CONTEXT_WRAP_V1, CasIntegrityError, DeviceKeys, DevicePublic, JobKey,
     MAX_CHUNK_BYTES, MAX_TREE_DEPTH, MAX_TREE_VISITS, ManifestInputFile, ObjectKind, RootCap,
@@ -27,8 +28,9 @@ use compute_crypto::{
     build_tree_hierarchy_with_workspace_root, build_v3_tree_hierarchy_with_workspace_root,
     chunk_aad, compress_chunk, compute_action_key_hash, decode_and_verify_tree_object,
     decode_and_verify_v3_tree, decode_hex32, decompress_chunk, encode_hex32, flatten_tree_objects,
-    flatten_v3_tree_objects, open_object, open_root_cap, seal_root_cap, sign_connect_proof,
-    unwrap_job_key, validate_tree_entry_name, verify_file_chunks, verify_merkle_manifest,
+    flatten_tree_objects_filtered, flatten_v3_tree_objects, flatten_v3_tree_objects_filtered,
+    open_object, open_root_cap, seal_root_cap, sign_connect_proof, unwrap_job_key,
+    validate_tree_entry_name, verify_file_chunks, verify_merkle_manifest,
     verify_scoped_worker_cert, wrap_job_key,
 };
 use futures_util::{Sink, SinkExt, Stream, StreamExt, TryStreamExt};
@@ -2898,7 +2900,7 @@ impl WorkerRuntime {
                         }
                         .into());
                     }
-                    self.resolve_and_stage_v3_manifest(
+                    self.resolve_and_stage_v3_manifest_sparse(
                         &job.account_id,
                         &job.job_id,
                         &shard.shard_id,
@@ -2906,11 +2908,13 @@ impl WorkerRuntime {
                         mref,
                         &workspace_dir,
                         policy.ceiling.max_storage_bytes,
+                        &shard.constraints.sparse_paths,
                         &mut pinned_hashes,
                         &mut mat_acc,
                     )
                     .await?
                 } else {
+                    let cmd_path = shard_command_manifest_path(&shard.shard_id);
                     let manifest = if let Some(mref) = manifest_ref {
                         if mref.version != MANIFEST_VERSION_V2 {
                             return Err(NodeError::InvalidInput(format!(
@@ -2927,12 +2931,14 @@ impl WorkerRuntime {
                             }
                             .into());
                         }
-                        self.resolve_v2_tree_manifest(
+                        self.resolve_v2_tree_manifest_sparse(
                             &job.account_id,
                             &job.job_id,
                             &job_key,
                             &mref.root_tree,
                             policy.ceiling.max_storage_bytes,
+                            Some(&cmd_path),
+                            &shard.constraints.sparse_paths,
                             &mut pinned_hashes,
                             &mut mat_acc,
                         )
@@ -2969,7 +2975,7 @@ impl WorkerRuntime {
                     };
 
                     // 3. Stage workspace + parent DAG outputs in isolated directory and pin CAS chunks.
-                    self.stage_manifest(
+                    self.stage_manifest_sparse(
                         &job.account_id,
                         &job.job_id,
                         &shard.shard_id,
@@ -2977,6 +2983,7 @@ impl WorkerRuntime {
                         &manifest,
                         &workspace_dir,
                         policy.ceiling.max_storage_bytes,
+                        &shard.constraints.sparse_paths,
                         &mut pinned_hashes,
                         &mut mat_acc,
                     )
@@ -3255,6 +3262,7 @@ impl WorkerRuntime {
     /// Walks a v2 `TreeObject` hierarchy level-by-level (BFS), fetching uncached trees per level
     /// with bounded concurrency (`cas_fetch_concurrency()`). `MaterializeSyncStats::fetch_ms`
     /// accumulates the wall-clock duration of each concurrent remote-fetch batch.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     async fn resolve_v2_tree_manifest(
         &self,
@@ -3266,9 +3274,46 @@ impl WorkerRuntime {
         pinned_hashes: &mut Vec<String>,
         stats: &mut MaterializeStatsAccumulator,
     ) -> Result<MerkleManifest, NodeError> {
+        self.resolve_v2_tree_manifest_sparse(
+            account_id,
+            job_id,
+            job_key,
+            root_tree,
+            max_storage_bytes,
+            None,
+            &[],
+            pinned_hashes,
+            stats,
+        )
+        .await
+    }
+
+    /// Sparse-aware variant of [`WorkerRuntime::resolve_v2_tree_manifest`], pruning any subdirectory
+    /// subtrees not matching `sparse_paths` (while always keeping `command_spec_path` if present).
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_v2_tree_manifest_sparse(
+        &self,
+        account_id: &str,
+        job_id: &str,
+        job_key: &JobKey,
+        root_tree: &CasDigest,
+        max_storage_bytes: u64,
+        command_spec_path: Option<&str>,
+        sparse_paths: &[String],
+        pinned_hashes: &mut Vec<String>,
+        stats: &mut MaterializeStatsAccumulator,
+    ) -> Result<MerkleManifest, NodeError> {
+        let normalized_sparse = normalize_sparse_paths(sparse_paths)
+            .map_err(|e| NodeError::InvalidInput(e.to_string()))?;
+        let should_visit_dir = |dir_rel: &str| -> bool {
+            sparse_path_matches(dir_rel, true, &normalized_sparse)
+                || command_spec_path.is_some_and(|cmd| is_path_prefix(dir_rel, cmd))
+        };
+
         let concurrency = cas_fetch_concurrency();
         let mut tree_cache: HashMap<String, (TreeObject, u64)> = HashMap::new();
-        let mut current_level: Vec<CasDigest> = vec![root_tree.clone()];
+        let mut current_level: Vec<(CasDigest, Vec<String>)> =
+            vec![(root_tree.clone(), vec![String::new()])];
         let mut depth: usize = 0;
         let mut nodes_visited: usize = 0;
 
@@ -3281,29 +3326,54 @@ impl WorkerRuntime {
                 .into());
             }
 
-            let mut next_level: Vec<CasDigest> = Vec::new();
-            let mut next_level_seen: HashMap<String, u64> = HashMap::new();
-            let mut to_fetch_remote: Vec<CasDigest> = Vec::new();
+            let mut next_level: Vec<(CasDigest, Vec<String>)> = Vec::new();
+            let mut next_level_idx: HashMap<String, usize> = HashMap::new();
+            let mut to_fetch_remote: Vec<(CasDigest, Vec<String>)> = Vec::new();
             let mut level_seen: HashMap<String, u64> = HashMap::new();
 
-            let mut enqueue_child = |child_digest: CasDigest| -> Result<(), NodeError> {
-                if let Some(&seen_size) = next_level_seen.get(&child_digest.blake3_hex) {
-                    if child_digest.size_bytes != seen_size {
-                        return Err(CasIntegrityError::TotalBytesMismatch {
-                            expected: seen_size,
-                            actual: child_digest.size_bytes,
+            let mut enqueue_children =
+                |tree: &TreeObject, prefixes: &[String]| -> Result<(), NodeError> {
+                    for entry in &tree.entries {
+                        validate_tree_entry_name(&entry.name)?;
+                        if entry.kind == TreeEntryKind::Dir {
+                            let child_digest = entry
+                                .tree
+                                .clone()
+                                .ok_or(CasIntegrityError::InvalidManifestEncoding)?;
+                            for pfx in prefixes {
+                                let child_rel = if pfx.is_empty() {
+                                    entry.name.clone()
+                                } else {
+                                    format!("{pfx}/{}", entry.name)
+                                };
+                                if !should_visit_dir(&child_rel) {
+                                    continue;
+                                }
+                                if let Some(&idx) = next_level_idx.get(&child_digest.blake3_hex) {
+                                    let seen_size = next_level[idx].0.size_bytes;
+                                    if child_digest.size_bytes != seen_size {
+                                        return Err(CasIntegrityError::TotalBytesMismatch {
+                                            expected: seen_size,
+                                            actual: child_digest.size_bytes,
+                                        }
+                                        .into());
+                                    }
+                                    if !next_level[idx].1.contains(&child_rel) {
+                                        next_level[idx].1.push(child_rel);
+                                    }
+                                } else {
+                                    let idx = next_level.len();
+                                    next_level_idx.insert(child_digest.blake3_hex.clone(), idx);
+                                    next_level.push((child_digest.clone(), vec![child_rel]));
+                                }
+                            }
                         }
-                        .into());
                     }
-                    return Ok(());
-                }
-                next_level_seen.insert(child_digest.blake3_hex.clone(), child_digest.size_bytes);
-                next_level.push(child_digest);
-                Ok(())
-            };
+                    Ok(())
+                };
 
-            for digest in current_level {
-                if let Some((_, cached_len)) = tree_cache.get(&digest.blake3_hex) {
+            for (digest, prefixes) in current_level {
+                if let Some((cached_tree, cached_len)) = tree_cache.get(&digest.blake3_hex) {
                     if digest.size_bytes != *cached_len {
                         return Err(CasIntegrityError::TotalBytesMismatch {
                             expected: *cached_len,
@@ -3311,6 +3381,7 @@ impl WorkerRuntime {
                         }
                         .into());
                     }
+                    enqueue_children(cached_tree, &prefixes)?;
                     continue;
                 }
                 if let Some(&seen_size) = level_seen.get(&digest.blake3_hex) {
@@ -3351,27 +3422,26 @@ impl WorkerRuntime {
                             return Err(err.into());
                         }
                     };
-                    for entry in &tree.entries {
-                        validate_tree_entry_name(&entry.name)?;
-                        if entry.kind == TreeEntryKind::Dir {
-                            let child_digest = entry
-                                .tree
-                                .clone()
-                                .ok_or(CasIntegrityError::InvalidManifestEncoding)?;
-                            enqueue_child(child_digest)?;
-                        }
-                    }
+                    enqueue_children(&tree, &prefixes)?;
                     tree_cache.insert(digest.blake3_hex, (tree, raw.len() as u64));
                 } else {
-                    to_fetch_remote.push(digest);
+                    to_fetch_remote.push((digest, prefixes));
                 }
             }
 
             if !to_fetch_remote.is_empty() {
+                let mut prefixes_by_hash: HashMap<String, Vec<String>> =
+                    HashMap::with_capacity(to_fetch_remote.len());
+                let mut digests_to_fetch = Vec::with_capacity(to_fetch_remote.len());
+                for (digest, prefixes) in to_fetch_remote {
+                    prefixes_by_hash.insert(digest.blake3_hex.clone(), prefixes);
+                    digests_to_fetch.push(digest);
+                }
+
                 // Wall-clock span of this level's concurrent remote-fetch batch (recorded once
                 // below rather than summing overlapping per-tree fetch durations).
                 let fetch_batch_start = Instant::now();
-                let mut stream = futures_util::stream::iter(to_fetch_remote)
+                let mut stream = futures_util::stream::iter(digests_to_fetch)
                     .map(|digest| {
                         Ok::<_, NodeError>(
                             self.fetch_remote_tree_object(account_id, job_id, job_key, digest),
@@ -3406,16 +3476,10 @@ impl WorkerRuntime {
                         )?;
                         stats.record_write(write_start.elapsed());
                     }
-                    for entry in &fetched.tree.entries {
-                        validate_tree_entry_name(&entry.name)?;
-                        if entry.kind == TreeEntryKind::Dir {
-                            let child_digest = entry
-                                .tree
-                                .clone()
-                                .ok_or(CasIntegrityError::InvalidManifestEncoding)?;
-                            enqueue_child(child_digest)?;
-                        }
-                    }
+                    let prefixes = prefixes_by_hash
+                        .remove(&fetched.digest.blake3_hex)
+                        .unwrap_or_default();
+                    enqueue_children(&fetched.tree, &prefixes)?;
                     tree_cache.insert(
                         fetched.digest.blake3_hex,
                         (fetched.tree, fetched.encoded.len() as u64),
@@ -3430,7 +3494,11 @@ impl WorkerRuntime {
 
         let tree_map: HashMap<String, TreeObject> =
             tree_cache.into_iter().map(|(k, (t, _))| (k, t)).collect();
-        let manifest = flatten_tree_objects(root_tree, &tree_map)?;
+        let manifest = if normalized_sparse.is_empty() {
+            flatten_tree_objects(root_tree, &tree_map)?
+        } else {
+            flatten_tree_objects_filtered(root_tree, &tree_map, should_visit_dir)?
+        };
         verify_merkle_manifest(&manifest)?;
         self.warm_ring.record(tree_map.into_keys());
         Ok(manifest)
@@ -3549,6 +3617,7 @@ impl WorkerRuntime {
         })
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     async fn resolve_and_stage_v3_manifest(
         &self,
@@ -3562,6 +3631,38 @@ impl WorkerRuntime {
         pinned_hashes: &mut Vec<String>,
         stats: &mut MaterializeStatsAccumulator,
     ) -> Result<EncryptedShardCommand, NodeError> {
+        self.resolve_and_stage_v3_manifest_sparse(
+            account_id,
+            job_id,
+            shard_id,
+            job_key,
+            manifest_ref,
+            workspace_dir,
+            max_storage_bytes,
+            &[],
+            pinned_hashes,
+            stats,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_and_stage_v3_manifest_sparse(
+        &self,
+        account_id: &str,
+        job_id: &str,
+        shard_id: &str,
+        job_key: &JobKey,
+        manifest_ref: &ManifestRef,
+        workspace_dir: &Path,
+        max_storage_bytes: u64,
+        sparse_paths: &[String],
+        pinned_hashes: &mut Vec<String>,
+        stats: &mut MaterializeStatsAccumulator,
+    ) -> Result<EncryptedShardCommand, NodeError> {
+        let normalized_sparse = normalize_sparse_paths(sparse_paths)
+            .map_err(|e| NodeError::InvalidInput(e.to_string()))?;
+
         let cap_b64 = manifest_ref
             .sealed_root_cap
             .as_deref()
@@ -3588,6 +3689,7 @@ impl WorkerRuntime {
             oid: [u8; 32],
             dek: [u8; 32],
             pt_digest: [u8; 32],
+            prefixes: Vec<String>,
         }
 
         let concurrency = cas_fetch_concurrency();
@@ -3596,6 +3698,7 @@ impl WorkerRuntime {
             oid: root_cap.root_object_id,
             dek: root_cap.root_dek,
             pt_digest: root_cap.root_pt_digest,
+            prefixes: vec![String::new()],
         }];
         let mut depth: usize = 0;
         let mut nodes_visited: usize = 0;
@@ -3611,39 +3714,80 @@ impl WorkerRuntime {
             }
 
             let mut next_level: Vec<PendingV3Tree> = Vec::new();
-            let mut next_level_seen: HashMap<[u8; 32], [u8; 32]> = HashMap::new();
+            let mut next_level_idx: HashMap<[u8; 32], usize> = HashMap::new();
             let mut level_seen: HashMap<[u8; 32], [u8; 32]> = HashMap::new();
             let mut to_fetch_remote: Vec<PendingV3Tree> = Vec::new();
 
-            let mut enqueue_children = |tree: &TreeObjectV3| -> Result<(), NodeError> {
-                for entry in &tree.entries {
-                    if matches!(
-                        entry.kind,
-                        TreeV3EntryKind::Dir | TreeV3EntryKind::InlineShard
-                    ) {
-                        if let Some(&seen_pt) = next_level_seen.get(&entry.object_id) {
-                            if seen_pt != entry.pt_digest {
+            let mut enqueue_children =
+                |tree: &TreeObjectV3, prefixes: &[String]| -> Result<(), NodeError> {
+                    let mut push_target = |oid: [u8; 32],
+                                           dek: [u8; 32],
+                                           pt_digest: [u8; 32],
+                                           child_prefix: String|
+                     -> Result<(), NodeError> {
+                        if let Some(&idx) = next_level_idx.get(&oid) {
+                            let seen_pt = next_level[idx].pt_digest;
+                            if seen_pt != pt_digest {
                                 return Err(CasIntegrityError::DigestMismatch {
                                     expected: encode_hex32(&seen_pt),
-                                    actual: encode_hex32(&entry.pt_digest),
+                                    actual: encode_hex32(&pt_digest),
                                 }
                                 .into());
                             }
-                            continue;
+                            if !next_level[idx].prefixes.contains(&child_prefix) {
+                                next_level[idx].prefixes.push(child_prefix);
+                            }
+                        } else {
+                            let idx = next_level.len();
+                            next_level_idx.insert(oid, idx);
+                            next_level.push(PendingV3Tree {
+                                oid,
+                                dek,
+                                pt_digest,
+                                prefixes: vec![child_prefix],
+                            });
                         }
-                        next_level_seen.insert(entry.object_id, entry.pt_digest);
-                        next_level.push(PendingV3Tree {
-                            oid: entry.object_id,
-                            dek: entry.dek,
-                            pt_digest: entry.pt_digest,
-                        });
+                        Ok(())
+                    };
+
+                    for entry in &tree.entries {
+                        match entry.kind {
+                            TreeV3EntryKind::InlineShard => {
+                                // InlineShards split the SAME directory; always descend into them.
+                                for pfx in prefixes {
+                                    push_target(
+                                        entry.object_id,
+                                        entry.dek,
+                                        entry.pt_digest,
+                                        pfx.clone(),
+                                    )?;
+                                }
+                            }
+                            TreeV3EntryKind::Dir => {
+                                for pfx in prefixes {
+                                    let child_rel = if pfx.is_empty() {
+                                        entry.name.clone()
+                                    } else {
+                                        format!("{pfx}/{}", entry.name)
+                                    };
+                                    if sparse_path_matches(&child_rel, true, &normalized_sparse) {
+                                        push_target(
+                                            entry.object_id,
+                                            entry.dek,
+                                            entry.pt_digest,
+                                            child_rel,
+                                        )?;
+                                    }
+                                }
+                            }
+                            TreeV3EntryKind::File => {}
+                        }
                     }
-                }
-                Ok(())
-            };
+                    Ok(())
+                };
 
             for item in current_level {
-                if let Some((_, cached_pt)) = tree_cache.get(&item.oid) {
+                if let Some((cached_tree, cached_pt)) = tree_cache.get(&item.oid) {
                     if *cached_pt != item.pt_digest {
                         return Err(CasIntegrityError::DigestMismatch {
                             expected: encode_hex32(cached_pt),
@@ -3651,6 +3795,7 @@ impl WorkerRuntime {
                         }
                         .into());
                     }
+                    enqueue_children(cached_tree, &item.prefixes)?;
                     continue;
                 }
                 if let Some(&seen_pt) = level_seen.get(&item.oid) {
@@ -3695,7 +3840,7 @@ impl WorkerRuntime {
                         }
                     };
                     walked_tree_object_ids.push(encode_hex32(&item.oid));
-                    enqueue_children(&tree)?;
+                    enqueue_children(&tree, &item.prefixes)?;
                     tree_cache.insert(item.oid, (tree, item.pt_digest));
                 } else {
                     to_fetch_remote.push(item);
@@ -3703,6 +3848,12 @@ impl WorkerRuntime {
             }
 
             if !to_fetch_remote.is_empty() {
+                let mut prefixes_by_oid: HashMap<[u8; 32], Vec<String>> =
+                    HashMap::with_capacity(to_fetch_remote.len());
+                for item in &to_fetch_remote {
+                    prefixes_by_oid.insert(item.oid, item.prefixes.clone());
+                }
+
                 let fetch_batch_start = Instant::now();
                 let mut stream = futures_util::stream::iter(to_fetch_remote)
                     .map(|item| {
@@ -3741,7 +3892,8 @@ impl WorkerRuntime {
                         stats.record_write(write_start.elapsed());
                     }
                     walked_tree_object_ids.push(encode_hex32(&fetched.oid));
-                    enqueue_children(&fetched.tree)?;
+                    let prefixes = prefixes_by_oid.remove(&fetched.oid).unwrap_or_default();
+                    enqueue_children(&fetched.tree, &prefixes)?;
                     tree_cache.insert(fetched.oid, (fetched.tree, fetched.pt_digest));
                 }
                 stats.record_fetch_dur(fetch_batch_start.elapsed());
@@ -3756,12 +3908,21 @@ impl WorkerRuntime {
 
         let tree_map: HashMap<[u8; 32], TreeObjectV3> =
             tree_cache.into_iter().map(|(k, (t, _))| (k, t)).collect();
-        let (flattened, merkle) = flatten_v3_tree_objects(&root_cap, &tree_map)?;
+        let (flattened, merkle) = if normalized_sparse.is_empty() {
+            flatten_v3_tree_objects(&root_cap, &tree_map)?
+        } else {
+            flatten_v3_tree_objects_filtered(&root_cap, &tree_map, |dir_rel| {
+                sparse_path_matches(dir_rel, true, &normalized_sparse)
+            })?
+        };
         verify_merkle_manifest(&merkle)?;
 
         let mut missing_chunks: Vec<V3ChunkRef> = Vec::new();
         let mut missing_seen: HashSet<[u8; 32]> = HashSet::new();
-        for file in &flattened {
+        for (file, merkle_entry) in flattened.iter().zip(merkle.entries.iter()) {
+            if !sparse_path_matches(&merkle_entry.path, false, &normalized_sparse) {
+                continue;
+            }
             for chunk in &file.chunks {
                 let pt_hex = encode_hex32(&chunk.pt_digest);
                 self.cache.pin(&pt_hex)?;
@@ -3812,6 +3973,9 @@ impl WorkerRuntime {
 
         let mut prefetched_pts = missing_seen;
         for (file, merkle_entry) in flattened.iter().zip(merkle.entries.iter()) {
+            if !sparse_path_matches(&merkle_entry.path, false, &normalized_sparse) {
+                continue;
+            }
             let mut chunk_bufs: Vec<Vec<u8>> = Vec::with_capacity(file.chunks.len());
             for chunk in &file.chunks {
                 if let Some(pt) = oversized_chunks.remove(&chunk.pt_digest) {
@@ -3869,15 +4033,52 @@ impl WorkerRuntime {
         command_spec_path: Option<&str>,
         stats: &mut MaterializeStatsAccumulator,
     ) -> Result<Option<EncryptedShardCommand>, NodeError> {
+        self.materialize_manifest_entries_sparse(
+            account_id,
+            scope_job_id,
+            scope_key,
+            manifest,
+            target_dir,
+            max_storage_bytes,
+            pinned_hashes,
+            command_spec_path,
+            &[],
+            stats,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn materialize_manifest_entries_sparse(
+        &self,
+        account_id: &str,
+        scope_job_id: &str,
+        scope_key: &JobKey,
+        manifest: &MerkleManifest,
+        target_dir: &Path,
+        max_storage_bytes: u64,
+        pinned_hashes: &mut Vec<String>,
+        command_spec_path: Option<&str>,
+        sparse_paths: &[String],
+        stats: &mut MaterializeStatsAccumulator,
+    ) -> Result<Option<EncryptedShardCommand>, NodeError> {
+        let normalized_sparse = normalize_sparse_paths(sparse_paths)
+            .map_err(|e| NodeError::InvalidInput(e.to_string()))?;
         let is_skipped_sibling_cmd = |path: &str| {
             command_spec_path
                 .is_some_and(|cmd_path| path != cmd_path && path.starts_with(".orbyn/shards/"))
+        };
+        let should_materialize = |path: &str| {
+            if is_skipped_sibling_cmd(path) {
+                return false;
+            }
+            command_spec_path == Some(path) || sparse_path_matches(path, false, &normalized_sparse)
         };
 
         let mut missing_chunks: Vec<String> = Vec::new();
         let mut missing_seen: HashSet<String> = HashSet::new();
         for entry in &manifest.entries {
-            if is_skipped_sibling_cmd(&entry.path) {
+            if !should_materialize(&entry.path) {
                 continue;
             }
             for chunk_digest in &entry.chunks {
@@ -3939,7 +4140,7 @@ impl WorkerRuntime {
         let mut command_spec: Option<EncryptedShardCommand> = None;
 
         for entry in &manifest.entries {
-            if is_skipped_sibling_cmd(&entry.path) {
+            if !should_materialize(&entry.path) {
                 continue;
             }
             let mut chunk_bufs: Vec<Vec<u8>> = Vec::with_capacity(entry.chunks.len());
@@ -3975,6 +4176,7 @@ impl WorkerRuntime {
         Ok(command_spec)
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     async fn stage_manifest(
         &self,
@@ -3988,9 +4190,38 @@ impl WorkerRuntime {
         pinned_hashes: &mut Vec<String>,
         stats: &mut MaterializeStatsAccumulator,
     ) -> Result<EncryptedShardCommand, NodeError> {
+        self.stage_manifest_sparse(
+            account_id,
+            job_id,
+            shard_id,
+            job_key,
+            manifest,
+            workspace_dir,
+            max_storage_bytes,
+            &[],
+            pinned_hashes,
+            stats,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn stage_manifest_sparse(
+        &self,
+        account_id: &str,
+        job_id: &str,
+        shard_id: &str,
+        job_key: &JobKey,
+        manifest: &MerkleManifest,
+        workspace_dir: &Path,
+        max_storage_bytes: u64,
+        sparse_paths: &[String],
+        pinned_hashes: &mut Vec<String>,
+        stats: &mut MaterializeStatsAccumulator,
+    ) -> Result<EncryptedShardCommand, NodeError> {
         let cmd_path = shard_command_manifest_path(shard_id);
         let command_spec = self
-            .materialize_manifest_entries(
+            .materialize_manifest_entries_sparse(
                 account_id,
                 job_id,
                 job_key,
@@ -3999,6 +4230,7 @@ impl WorkerRuntime {
                 max_storage_bytes,
                 pinned_hashes,
                 Some(&cmd_path),
+                sparse_paths,
                 stats,
             )
             .await?;
@@ -9535,6 +9767,426 @@ mod tests {
             ),
             "expected DigestMismatch, got {err:?}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v2_sparse_checkout_prunes_unrequested_subtrees_and_blobs() {
+        let dir = std::env::temp_dir().join(format!("orbyn-v2-sparse-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let cas = Arc::new(MemoryCas::default());
+        let sub_keys = DeviceKeys::generate().expect("sub keys");
+        let worker_keys = DeviceKeys::generate().expect("worker keys");
+        let recipients = vec![("node-1".to_string(), worker_keys.public())];
+
+        let mut file_storage: Vec<(String, Vec<u8>)> = Vec::new();
+        for d in 0..10usize {
+            for f in 0..10usize {
+                let mut payload = vec![b'a' + u8::try_from(d).expect("u8"); 1024];
+                payload[0] = u8::try_from(f).expect("u8");
+                file_storage.push((format!("pkg-{d:02}/file-{f:02}.txt"), payload));
+            }
+        }
+        let inputs: Vec<ManifestInputFile<'_>> = file_storage
+            .iter()
+            .map(|(p, data)| ManifestInputFile {
+                path: p,
+                executable: false,
+                data,
+            })
+            .collect();
+
+        let sparse_shard = ShardSpec {
+            shard_id: "s-sparse".into(),
+            shard_index: 0,
+            constraints: ShardConstraints {
+                sparse_paths: vec!["pkg-03".into()],
+                ..ShardConstraints::default()
+            },
+            ..ShardSpec::default()
+        };
+        let full_shard = ShardSpec {
+            shard_id: "s-full".into(),
+            shard_index: 1,
+            ..ShardSpec::default()
+        };
+        let job = JobSpec {
+            job_id: "job-v2-sparse".into(),
+            account_id: "acct-sparse".into(),
+            submitter_device_id: "sub-1".into(),
+            shards: vec![sparse_shard, full_shard],
+            ..JobSpec::default()
+        };
+        let cmds = HashMap::from([
+            (
+                "s-sparse".to_string(),
+                EncryptedShardCommand {
+                    image: Some("alpine:3.20".into()),
+                    command: vec!["echo".into(), "sparse-v2".into()],
+                    env: Vec::new(),
+                },
+            ),
+            (
+                "s-full".to_string(),
+                EncryptedShardCommand {
+                    image: Some("alpine:3.20".into()),
+                    command: vec!["echo".into(), "full-v2".into()],
+                    env: Vec::new(),
+                },
+            ),
+        ]);
+
+        let (req, job_key, _sub_stats) = prepare_and_upload_job_with_stats(
+            &job,
+            &sub_keys,
+            &recipients,
+            &inputs,
+            &cmds,
+            cas.as_ref(),
+        )
+        .await
+        .expect("upload v2");
+        let mref = req.manifest.as_ref().expect("v2 manifest");
+        let cmd_path = shard_command_manifest_path("s-sparse");
+
+        // 1. Sparse shard resolves ONLY root + pkg-03 + .orbyn/.orbyn/shards (0 trees from the other 9 pkgs)
+        //    and fetches ONLY 10 pkg-03 blobs + its own shard command (<= 10% of workspace blobs).
+        let w_sparse = dir.join("worker-sparse");
+        let cache_sparse = CasStore::open(w_sparse.join("cas")).expect("cas sparse");
+        let mut pol_s = crate::policy::default_policy(w_sparse.to_string_lossy().into_owned());
+        pol_s.role = DeviceRole::Node;
+        pol_s.sharing_enabled = true;
+        pol_s.ceiling.max_storage_bytes = 100 * 1024 * 1024;
+        let policy_s =
+            PolicyManager::from_policy(w_sparse.join("policy.toml"), pol_s).expect("policy");
+        let rt_sparse = WorkerRuntime::new(
+            test_identity(&worker_keys, "https://compute.orbyn.dev"),
+            policy_s,
+            cache_sparse,
+            cas.clone(),
+            Arc::new(StaticPeerResolver::from_public_keys([(
+                "sub-1".to_string(),
+                sub_keys.public(),
+            )])),
+            Arc::new(FakeRunner::new(FakeRunPlan::default())),
+            WorkerConfig::default(),
+            w_sparse.join("work"),
+        );
+
+        let mut pins_s = Vec::new();
+        let mut acc_s = MaterializeStatsAccumulator::new();
+        let manifest_s = rt_sparse
+            .resolve_v2_tree_manifest_sparse(
+                &req.job.account_id,
+                &req.job.job_id,
+                &job_key,
+                &mref.root_tree,
+                100 * 1024 * 1024,
+                Some(&cmd_path),
+                &req.job.shards[0].constraints.sparse_paths,
+                &mut pins_s,
+                &mut acc_s,
+            )
+            .await
+            .expect("sparse resolve v2");
+        let ws_sparse = dir.join("ws-sparse");
+        std::fs::create_dir_all(&ws_sparse).expect("mkdir ws sparse");
+        let cmd_s = rt_sparse
+            .stage_manifest_sparse(
+                &req.job.account_id,
+                &req.job.job_id,
+                "s-sparse",
+                &job_key,
+                &manifest_s,
+                &ws_sparse,
+                100 * 1024 * 1024,
+                &req.job.shards[0].constraints.sparse_paths,
+                &mut pins_s,
+                &mut acc_s,
+            )
+            .await
+            .expect("sparse stage v2");
+        assert_eq!(cmd_s.command, vec!["echo", "sparse-v2"]);
+        let mat_s = acc_s.finish();
+        // Trees: root + pkg-03 + .orbyn + .orbyn/shards = 4 (0 from the other 9 pkg dirs).
+        assert_eq!(mat_s.trees_hub_fetched, 4);
+        // Chunks: 10 files in pkg-03 + 1 own shard command = 11 (<= 10% of 100 workspace files).
+        assert_eq!(mat_s.chunks_hub_fetched, 11);
+
+        for f in 0..10usize {
+            assert!(ws_sparse.join(format!("pkg-03/file-{f:02}.txt")).exists());
+        }
+        for d in 0..10usize {
+            if d != 3 {
+                assert!(
+                    !ws_sparse.join(format!("pkg-{d:02}")).exists(),
+                    "unrequested directory pkg-{d:02} must not be materialized"
+                );
+            }
+        }
+        assert!(!ws_sparse.join(".orbyn").exists());
+
+        // 2. Empty sparse_paths on fresh worker fetches and materializes 100% identically to before.
+        let w_full = dir.join("worker-full");
+        let cache_full = CasStore::open(w_full.join("cas")).expect("cas full");
+        let mut pol_f = crate::policy::default_policy(w_full.to_string_lossy().into_owned());
+        pol_f.role = DeviceRole::Node;
+        pol_f.sharing_enabled = true;
+        pol_f.ceiling.max_storage_bytes = 100 * 1024 * 1024;
+        let policy_f =
+            PolicyManager::from_policy(w_full.join("policy.toml"), pol_f).expect("policy");
+        let rt_full = WorkerRuntime::new(
+            test_identity(&worker_keys, "https://compute.orbyn.dev"),
+            policy_f,
+            cache_full,
+            cas,
+            Arc::new(StaticPeerResolver::from_public_keys([(
+                "sub-1".to_string(),
+                sub_keys.public(),
+            )])),
+            Arc::new(FakeRunner::new(FakeRunPlan::default())),
+            WorkerConfig::default(),
+            w_full.join("work"),
+        );
+
+        let mut pins_f = Vec::new();
+        let mut acc_f = MaterializeStatsAccumulator::new();
+        let manifest_f = rt_full
+            .resolve_v2_tree_manifest_sparse(
+                &req.job.account_id,
+                &req.job.job_id,
+                &job_key,
+                &mref.root_tree,
+                100 * 1024 * 1024,
+                Some(&shard_command_manifest_path("s-full")),
+                &[],
+                &mut pins_f,
+                &mut acc_f,
+            )
+            .await
+            .expect("full resolve v2");
+        let ws_full = dir.join("ws-full");
+        std::fs::create_dir_all(&ws_full).expect("mkdir ws full");
+        let _ = rt_full
+            .stage_manifest_sparse(
+                &req.job.account_id,
+                &req.job.job_id,
+                "s-full",
+                &job_key,
+                &manifest_f,
+                &ws_full,
+                100 * 1024 * 1024,
+                &[],
+                &mut pins_f,
+                &mut acc_f,
+            )
+            .await
+            .expect("full stage v2");
+        let mat_f = acc_f.finish();
+        assert_eq!(mat_f.trees_hub_fetched, 13);
+        assert_eq!(mat_f.chunks_hub_fetched, 101);
+        assert!(mat_s.bytes_fetched_hub * 5 < mat_f.bytes_fetched_hub);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v3_sparse_checkout_with_inline_shards_prunes_unrequested_subtrees_and_blobs() {
+        use compute_crypto::build_v3_tree_hierarchy_with_workspace_root_and_fanout;
+
+        let dir = std::env::temp_dir().join(format!("orbyn-v3-sparse-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let cas = Arc::new(MemoryCas::default());
+        let sub_keys = DeviceKeys::generate().expect("sub keys");
+        let worker_keys = DeviceKeys::generate().expect("worker keys");
+        let aok = AccountObjectKey::generate().expect("aok");
+        let subkeys = aok.derive_subkeys("acct-v3-sp").expect("subkeys");
+
+        let mut file_storage: Vec<(String, Vec<u8>)> = Vec::new();
+        for d in 0..10usize {
+            for f in 0..10usize {
+                let mut payload = vec![b'k' + u8::try_from(d).expect("u8"); 1024];
+                payload[0] = u8::try_from(f).expect("u8");
+                file_storage.push((format!("pkg-{d:02}/file-{f:02}.txt"), payload));
+            }
+        }
+        let inputs: Vec<ManifestInputFile<'_>> = file_storage
+            .iter()
+            .map(|(p, data)| ManifestInputFile {
+                path: p,
+                executable: false,
+                data,
+            })
+            .collect();
+
+        // Force fanout = 4 so root (with 10 pkg-* directories) splits across InlineShard trees!
+        let (built, _) = build_v3_tree_hierarchy_with_workspace_root_and_fanout(
+            "acct-v3-sp",
+            &subkeys,
+            &inputs,
+            &[],
+            false,
+            MAX_CHUNK_BYTES,
+            4,
+        )
+        .expect("build split v3 tree");
+        for chunk in &built.chunks {
+            cas.put_object(&encode_hex32(&chunk.object_id), chunk.payload.to_bytes())
+                .await
+                .expect("put v3 chunk");
+        }
+        for tree in &built.trees {
+            cas.put_object(&encode_hex32(&tree.object_id), tree.payload.to_bytes())
+                .await
+                .expect("put v3 tree");
+        }
+
+        let job_key = JobKey::generate().expect("job key");
+        let cmd = EncryptedShardCommand {
+            image: Some("alpine:3.20".into()),
+            command: vec!["echo".into(), "sparse-v3".into()],
+            env: Vec::new(),
+        };
+        let compressed_cmd =
+            compress_chunk(&serde_json::to_vec(&cmd).expect("json")).expect("zstd");
+        let sealed_cmd = job_key
+            .seal(
+                CONTEXT_V3_SHARD_CMD_V1,
+                &chunk_aad("acct-v3-sp", "job-v3-sp", "s0"),
+                &compressed_cmd,
+            )
+            .expect("seal cmd");
+        cas.put_chunk_scoped(
+            "job-v3-sp",
+            &v3_shard_command_cas_key(&job_key, "s0"),
+            sealed_cmd.to_bytes(),
+        )
+        .await
+        .expect("put cmd");
+
+        let sealed_cap =
+            seal_root_cap(&job_key, "acct-v3-sp", "job-v3-sp", &built.root_cap).expect("seal cap");
+        let mref = ManifestRef {
+            version: MANIFEST_VERSION_V3,
+            root_tree: CasDigest {
+                blake3_hex: encode_hex32(&built.root_cap.root_object_id),
+                size_bytes: built.root_sealed_bytes as u64,
+            },
+            sealed_root_cap: Some(B64.encode(sealed_cap.to_bytes())),
+        };
+
+        // 1. Sparse shard requesting `["pkg-03"]` descends InlineShards + pkg-03 + pkg-03's InlineShards,
+        //    fetching 0 trees and 0 blobs from the other 9 directories.
+        let w_sparse = dir.join("worker-sparse");
+        let cache_sparse = CasStore::open(w_sparse.join("cas")).expect("cas sparse");
+        let mut pol_s = crate::policy::default_policy(w_sparse.to_string_lossy().into_owned());
+        pol_s.role = DeviceRole::Node;
+        pol_s.sharing_enabled = true;
+        pol_s.ceiling.max_storage_bytes = 100 * 1024 * 1024;
+        let policy_s =
+            PolicyManager::from_policy(w_sparse.join("policy.toml"), pol_s).expect("policy");
+        let rt_sparse = WorkerRuntime::new(
+            test_identity(&worker_keys, "https://compute.orbyn.dev"),
+            policy_s,
+            cache_sparse,
+            cas.clone(),
+            Arc::new(StaticPeerResolver::from_public_keys([(
+                "sub-1".to_string(),
+                sub_keys.public(),
+            )])),
+            Arc::new(FakeRunner::new(FakeRunPlan::default())),
+            WorkerConfig::default(),
+            w_sparse.join("work"),
+        );
+
+        let ws_sparse = dir.join("ws-sparse");
+        std::fs::create_dir_all(&ws_sparse).expect("mkdir ws sparse");
+        let mut pins_s = Vec::new();
+        let mut acc_s = MaterializeStatsAccumulator::new();
+        let cmd_s = rt_sparse
+            .resolve_and_stage_v3_manifest_sparse(
+                "acct-v3-sp",
+                "job-v3-sp",
+                "s0",
+                &job_key,
+                &mref,
+                &ws_sparse,
+                100 * 1024 * 1024,
+                &["pkg-03".to_string()],
+                &mut pins_s,
+                &mut acc_s,
+            )
+            .await
+            .expect("v3 sparse stage");
+        assert_eq!(cmd_s.command, vec!["echo", "sparse-v3"]);
+        let mat_s = acc_s.finish();
+
+        // 2. Full checkout on a fresh worker fetches all trees and all 100 chunks.
+        let w_full = dir.join("worker-full");
+        let cache_full = CasStore::open(w_full.join("cas")).expect("cas full");
+        let mut pol_f = crate::policy::default_policy(w_full.to_string_lossy().into_owned());
+        pol_f.role = DeviceRole::Node;
+        pol_f.sharing_enabled = true;
+        pol_f.ceiling.max_storage_bytes = 100 * 1024 * 1024;
+        let policy_f =
+            PolicyManager::from_policy(w_full.join("policy.toml"), pol_f).expect("policy");
+        let rt_full = WorkerRuntime::new(
+            test_identity(&worker_keys, "https://compute.orbyn.dev"),
+            policy_f,
+            cache_full,
+            cas,
+            Arc::new(StaticPeerResolver::from_public_keys([(
+                "sub-1".to_string(),
+                sub_keys.public(),
+            )])),
+            Arc::new(FakeRunner::new(FakeRunPlan::default())),
+            WorkerConfig::default(),
+            w_full.join("work"),
+        );
+        let ws_full = dir.join("ws-full");
+        std::fs::create_dir_all(&ws_full).expect("mkdir ws full");
+        let mut pins_f = Vec::new();
+        let mut acc_f = MaterializeStatsAccumulator::new();
+        let _ = rt_full
+            .resolve_and_stage_v3_manifest_sparse(
+                "acct-v3-sp",
+                "job-v3-sp",
+                "s0",
+                &job_key,
+                &mref,
+                &ws_full,
+                100 * 1024 * 1024,
+                &[],
+                &mut pins_f,
+                &mut acc_f,
+            )
+            .await
+            .expect("v3 full stage");
+        let mat_f = acc_f.finish();
+
+        // Sparse fetches 10 chunks (10% of 100 workspace files) and 8 trees (root + 3 InlineShards +
+        // pkg-03 + 3 InlineShards) vs 44 full trees, skipping all 9 other dirs' subtrees and blobs.
+        assert_eq!(mat_s.trees_hub_fetched, 8);
+        assert_eq!(mat_f.trees_hub_fetched, 44);
+        assert_eq!(mat_s.chunks_hub_fetched, 10);
+        assert_eq!(mat_f.chunks_hub_fetched, 100);
+        assert!(mat_s.bytes_fetched_hub * 5 < mat_f.bytes_fetched_hub);
+
+        for f in 0..10usize {
+            assert!(ws_sparse.join(format!("pkg-03/file-{f:02}.txt")).exists());
+            for d in 0..10usize {
+                assert!(ws_full.join(format!("pkg-{d:02}/file-{f:02}.txt")).exists());
+            }
+        }
+        for d in 0..10usize {
+            if d != 3 {
+                assert!(
+                    !ws_sparse.join(format!("pkg-{d:02}")).exists(),
+                    "unrequested directory pkg-{d:02} must not be materialized"
+                );
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

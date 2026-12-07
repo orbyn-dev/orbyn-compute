@@ -13,6 +13,7 @@ use compute_contracts::{
     LocalIpcResponse, RetryPolicy, SandboxKind, ShardConstraints, ShardEdge, ShardSpec,
     SubmitJobResponse, SubmitSyncStats, SyncStats,
 };
+use compute_core::sparse::normalize_sparse_paths;
 use compute_core::workflows::{
     CargoDiscovery, ShardedTestPlan, TestDiscoveryInput, TestFramework, TestTarget,
     package_json_uses_vitest, parse_cargo_toml_summary, plan_sharded_test_run,
@@ -482,6 +483,15 @@ pub async fn submit_encrypted_shards_with_aok_and_stats(
         })
         .collect();
 
+    let mut shards = params.shards;
+    for shard in &mut shards {
+        if !shard.constraints.sparse_paths.is_empty() {
+            shard.constraints.sparse_paths =
+                normalize_sparse_paths(&shard.constraints.sparse_paths)
+                    .map_err(|e| NodeError::InvalidInput(e.to_string()))?;
+        }
+    }
+
     let job_id = format!("job_{}", Uuid::now_v7());
     let job = JobSpec {
         job_id,
@@ -493,7 +503,7 @@ pub async fn submit_encrypted_shards_with_aok_and_stats(
         failure_policy: params.failure_policy,
         queue_timeout_secs: params.queue_timeout_secs,
         idempotency_key: params.idempotency_key,
-        shards: params.shards,
+        shards,
         edges: params.edges,
         ..JobSpec::default()
     };

@@ -20,6 +20,7 @@ use compute_contracts::{
 };
 use compute_core::dag::DagPlan;
 use compute_core::policy::{normalize_mac_address, validate_quiet_hours};
+use compute_core::sparse::normalize_sparse_paths;
 use compute_core::workflows::{find_workload_preset, workload_presets};
 use compute_crypto::{DeviceKeys, DevicePublic, ManifestInputFile, sign_scoped_worker_cert};
 use compute_node::aok::{AokStore, rotate_aok};
@@ -777,6 +778,9 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
             let placement = args.placement();
             let mut constraints = constraints_from_placement(&placement);
+            if !args.sparse.is_empty() {
+                constraints.sparse_paths = normalize_sparse_paths(&args.sparse)?;
+            }
             if let Some(p) = preset {
                 if p.requires_gpu {
                     constraints.gpu_required = true;
@@ -1005,6 +1009,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 return Ok(ExitCode::SUCCESS);
             }
 
+            let sparse_paths = normalize_sparse_paths(&args.sparse)?;
             let mut shards = Vec::with_capacity(plan.shards.len());
             let mut cmds = HashMap::with_capacity(plan.shards.len());
             for s in plan.shards {
@@ -1014,7 +1019,10 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     estimated_ms: s.estimated_ms,
                     max_attempts: 2,
                     use_action_cache: s.use_action_cache,
-                    constraints: ShardConstraints::default(),
+                    constraints: ShardConstraints {
+                        sparse_paths: sparse_paths.clone(),
+                        ..ShardConstraints::default()
+                    },
                     ..ShardSpec::default()
                 });
                 cmds.insert(

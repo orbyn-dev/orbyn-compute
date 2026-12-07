@@ -4,4 +4,4 @@ import type { SandboxKind } from "./SandboxKind";
 /**
  * Placement and runtime constraints for a shard.
  */
-export type ShardConstraints = { os?: string, arch?: string, required_runtimes: Array<string>, gpu_required: boolean, min_vram_bytes: number, min_ram_bytes: number, min_cpu_cores: number, min_storage_bytes: number, sandbox: SandboxKind, network_bridge: boolean, pinned_node_id?: string, timeout_secs?: number, retry_on_exit_codes: Array<number>, cache_affinity_digests: Array<string>, };
+export type ShardConstraints = { os?: string, arch?: string, required_runtimes: Array<string>, gpu_required: boolean, min_vram_bytes: number, min_ram_bytes: number, min_cpu_cores: number, min_storage_bytes: number, sandbox: SandboxKind, network_bridge: boolean, pinned_node_id?: string, timeout_secs?: number, retry_on_exit_codes: Array<number>, cache_affinity_digests: Array<string>, sparse_paths?: Array<string>, };

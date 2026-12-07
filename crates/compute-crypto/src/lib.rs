@@ -25,9 +25,9 @@ pub use cas::{
     MAX_TREE_VISITS, ManifestInputFile, PlainChunk, TREE_DIGEST_DOMAIN, build_merkle_manifest,
     build_tree_hierarchy, build_tree_hierarchy_with_workspace_root, chunk_bytes, compress_chunk,
     compute_tree_digest, compute_tree_digest_from_encoded, decode_and_verify_tree_object,
-    decompress_chunk, encode_tree_object, flatten_tree_objects, validate_relative_path,
-    validate_tree_entry_name, verify_chunk_bytes, verify_file_chunks, verify_merkle_manifest,
-    verify_tree_object,
+    decompress_chunk, encode_tree_object, flatten_tree_objects, flatten_tree_objects_filtered,
+    validate_relative_path, validate_tree_entry_name, verify_chunk_bytes, verify_file_chunks,
+    verify_merkle_manifest, verify_tree_object,
 };
 pub use objects::{
     AccountObjectKey, AccountObjectSubkeys, BuiltV3TreeManifest, COMPUTE_OBJECTS_ZONE,
@@ -36,8 +36,9 @@ pub use objects::{
     TreeObjectV3, TreeV3Entry, TreeV3EntryKind, V3_TREE_SPLIT_FANOUT, V3ChunkRef,
     ZONE_KEY_LABEL_V1, ZONE_ROTATION_CONTEXT_V1, build_v3_tree_hierarchy_with_workspace_root,
     build_v3_tree_hierarchy_with_workspace_root_and_fanout, decode_and_verify_v3_tree,
-    decode_hex32, encode_hex32, encode_v3_tree, flatten_v3_tree_objects, object_aad, open_object,
-    open_root_cap, open_zone_key_envelope, parse_uuid_bytes, seal_root_cap, seal_zone_key_envelope,
+    decode_hex32, encode_hex32, encode_v3_tree, flatten_v3_tree_objects,
+    flatten_v3_tree_objects_filtered, object_aad, open_object, open_root_cap,
+    open_zone_key_envelope, parse_uuid_bytes, seal_root_cap, seal_zone_key_envelope,
     sign_submitter_claim, sign_zone_key_rotation, verify_submitter_claim, verify_v3_tree_object,
     verify_zone_key_rotation,
 };

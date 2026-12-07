@@ -572,19 +572,38 @@ pub fn flatten_tree_objects(
     root_digest: &CasDigest,
     trees: &HashMap<String, TreeObject>,
 ) -> Result<MerkleManifest, CasIntegrityError> {
-    struct FlattenState<'a> {
+    flatten_tree_objects_filtered(root_digest, trees, |_| true)
+}
+
+/// Flattens an in-memory map of verified [`TreeObject`]s rooted at `root_digest`, descending only
+/// into subdirectories where `should_descend_dir(dir_rel)` returns `true` (used by sparse checkouts).
+///
+/// Pruned subdirectories contribute their parent-declared `entry.size` to parent directory
+/// totals without requiring their child [`TreeObject`]s to be present in `trees`, while visited
+/// subdirectories remain fully verified against `expected_size`, [`MAX_TREE_DEPTH`],
+/// [`MAX_TREE_ENTRIES`], and [`MAX_TREE_VISITS`].
+pub fn flatten_tree_objects_filtered<F>(
+    root_digest: &CasDigest,
+    trees: &HashMap<String, TreeObject>,
+    should_descend_dir: F,
+) -> Result<MerkleManifest, CasIntegrityError>
+where
+    F: Fn(&str) -> bool,
+{
+    struct FlattenState<'a, F> {
         trees: &'a HashMap<String, TreeObject>,
+        should_descend_dir: F,
         verified_sizes: HashMap<&'a str, u64>,
         visits: usize,
         entries: Vec<MerkleEntry>,
     }
 
-    fn walk(
+    fn walk<F: Fn(&str) -> bool>(
         prefix: &str,
         digest: &CasDigest,
         expected_size: Option<u64>,
         depth: usize,
-        state: &mut FlattenState<'_>,
+        state: &mut FlattenState<'_, F>,
     ) -> Result<u64, CasIntegrityError> {
         state.visits = state.visits.saturating_add(1);
         if state.visits > MAX_TREE_VISITS {
@@ -648,11 +667,15 @@ pub fn flatten_tree_objects(
                     });
                 }
                 TreeEntryKind::Dir => {
-                    let child_digest = entry
-                        .tree
-                        .as_ref()
-                        .ok_or(CasIntegrityError::InvalidManifestEncoding)?;
-                    let child_total = walk(&rel, child_digest, Some(entry.size), depth + 1, state)?;
+                    let child_total = if (state.should_descend_dir)(&rel) {
+                        let child_digest = entry
+                            .tree
+                            .as_ref()
+                            .ok_or(CasIntegrityError::InvalidManifestEncoding)?;
+                        walk(&rel, child_digest, Some(entry.size), depth + 1, state)?
+                    } else {
+                        entry.size
+                    };
                     dir_total = dir_total
                         .checked_add(child_total)
                         .ok_or(CasIntegrityError::IntegerOverflow)?;
@@ -672,13 +695,20 @@ pub fn flatten_tree_objects(
 
     let mut state = FlattenState {
         trees,
+        should_descend_dir,
         verified_sizes: HashMap::with_capacity(trees.len()),
         visits: 0,
         entries: Vec::new(),
     };
-    let total_bytes = walk("", root_digest, None, 0, &mut state)?;
+    let _ = walk("", root_digest, None, 0, &mut state)?;
     let mut entries = state.entries;
     entries.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut total_bytes: u64 = 0;
+    for entry in &entries {
+        total_bytes = total_bytes
+            .checked_add(entry.size_bytes)
+            .ok_or(CasIntegrityError::IntegerOverflow)?;
+    }
     let root_blake3_hex = compute_merkle_root(&entries);
     Ok(MerkleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION,

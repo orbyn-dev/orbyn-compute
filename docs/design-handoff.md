@@ -119,8 +119,11 @@ Built from the same Vite bundle (`npm --prefix desktop run build:web` -> `deskto
 - **Radii & Motion:** `--r-2`..`--r-16`, `--r-pill: 999px`, `--m-fast: 150ms`, `--m-base: 200ms`, `--m-out: cubic-bezier(0.2, 0.8, 0.2, 1)`; honors `@media (prefers-reduced-motion: reduce)`.
 - **Responsive breakpoints (`desktop/src/styles/app.css`):**
   - `@container (max-width: 719px)` -> `FleetView` table collapses cleanly into stacked 2-col cards.
+  - `@container (max-width: 640px)` -> `.shards-table` switches to stacked shard cards with mobile labels.
   - `@media (max-width: 960px)` -> `.grid4` switches 4-up to 2-up; `.grid2` switches to 1-up.
-  - `@media (max-width: 720px)` -> `.split` switches side-by-side panes to top nav + scrollable body; `.settings-row` wraps cleanly.
+  - `@media (max-width: 860px)` -> `.split.jobs-split` switches side-by-side panes to top job selector + full-width job log detail.
+  - `@media (max-width: 767px)` -> mobile overlay `.side` drawer (`side-narrow`), `44px` minimum mobile tap targets, wrapped `.split.settings-split` / `.settings-nav-tabs` category pills, and wrapped `.settings-row`.
+  - `@media (max-width: 640px)` -> `.srow:not(.srow-toggle)` stacks label above control; `.form-row`, `.modal-box`, `.kv`, `.card-h`, and `.ask` switch to single-column/wrapped layouts.
   - `@media (max-width: 500px)` -> `.grid4` switches to 1-up.
 
 ---

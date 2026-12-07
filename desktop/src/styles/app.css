@@ -545,12 +545,12 @@ button.search kbd {
   padding-left: var(--sp-176);
 }
 
-.app.side-hidden .sheet > .split > .l,
-.app.side-narrow .sheet > .split > .l {
+.app.side-hidden .sheet > .split.settings-split > .l,
+.app.side-narrow .sheet > .split.settings-split > .l {
   padding-top: 56px;
 }
 
-:root[data-titlebar="overlay"] .app.side-hidden:not(.side-narrow) .sheet > .split > .l {
+:root[data-titlebar="overlay"] .app.side-hidden:not(.side-narrow) .sheet > .split.settings-split > .l {
   padding-top: var(--sp-56);
 }
 
@@ -2113,16 +2113,16 @@ select.field.priority-select {
 
   .settings-nav-tabs {
     flex-direction: row;
-    flex-wrap: nowrap;
-    overflow-x: auto;
+    flex-wrap: wrap;
+    overflow-x: visible;
     gap: var(--sp-6);
     padding-bottom: var(--sp-2);
     max-width: 100%;
   }
 
-  .settings-nav-tabs .nav {
+  .split.settings-split > .l.settings-nav .settings-nav-tabs .nav {
     width: auto;
-    flex: none;
+    flex: 0 0 auto;
     white-space: nowrap;
     min-height: 44px;
     height: auto;
@@ -2198,6 +2198,11 @@ select.field.priority-select {
   .kv {
     flex-wrap: wrap;
     gap: var(--sp-4) var(--sp-12);
+  }
+
+  .card-h,
+  .ask {
+    flex-wrap: wrap;
   }
 }
 

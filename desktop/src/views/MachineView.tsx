@@ -961,7 +961,7 @@ export function MachineView({
             </div>
           </div>
 
-          <div style={{ display: "flex", gap: "8px", alignItems: "center", paddingTop: "8px" }}>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "center", paddingTop: "8px" }}>
             <button
               type="button"
               className="btn"

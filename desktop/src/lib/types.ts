@@ -23,6 +23,7 @@ export type { RegisteredNode } from "../../../crates/compute-contracts/bindings/
 export type { SandboxKind } from "../../../crates/compute-contracts/bindings/SandboxKind";
 export type { ShardState } from "../../../crates/compute-contracts/bindings/ShardState";
 export type { ShardStatusView } from "../../../crates/compute-contracts/bindings/ShardStatusView";
+export type { SnapshotLineage } from "../../../crates/compute-contracts/bindings/SnapshotLineage";
 export type { TelemetrySample } from "../../../crates/compute-contracts/bindings/TelemetrySample";
 export type { UpdateJobPriorityRequest } from "../../../crates/compute-contracts/bindings/UpdateJobPriorityRequest";
 export type { WakeNodeResponse } from "../../../crates/compute-contracts/bindings/WakeNodeResponse";

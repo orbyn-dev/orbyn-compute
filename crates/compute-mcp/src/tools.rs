@@ -941,6 +941,7 @@ async fn submit_prepared_job(
             shard_id: None,
             submit: Some(submit_stats),
             materialize: None,
+            snapshot: None,
         }),
     };
     tasks.upsert(handle.clone()).await;

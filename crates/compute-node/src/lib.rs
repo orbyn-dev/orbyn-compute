@@ -19,6 +19,7 @@ pub mod politeness;
 pub mod runner;
 pub mod service;
 pub mod shell;
+pub mod snapshots;
 pub mod worker;
 
 pub use error::NodeError;

@@ -48,6 +48,7 @@ use compute_node::policy::{PolicyManager, validate_node_name};
 use compute_node::runner::validate_container_image;
 use compute_node::service::{install_service, service_status, uninstall_service};
 use compute_node::shell::{RemoteShellEvent, open_remote_shell};
+use compute_node::snapshots::SnapshotStore;
 use compute_node::worker::{
     EncryptedShardCommand, EnginePeerResolver, StaticPeerResolver, decrypt_all_job_logs,
     download_and_verify_artifacts_with_keys,
@@ -57,8 +58,9 @@ use uuid::Uuid;
 
 use cli::{
     Cli, Commands, DagSpecFile, DeviceAction, FanoutSpecFile, HubSubcommand, KeysSubcommand,
-    LimitsSubcommand, McpAction, NodeSubcommand, QueueSubcommand, ShareToggle, SpecShardInput,
-    SubmitPlacementArgs, WorkerSubcommand, parse_byte_size, parse_edge_arg, parse_shard_arg,
+    LimitsSubcommand, McpAction, NodeSubcommand, QueueSubcommand, ShareToggle, SnapshotsSubcommand,
+    SpecShardInput, SubmitPlacementArgs, WorkerSubcommand, parse_byte_size, parse_edge_arg,
+    parse_shard_arg,
 };
 
 #[tokio::main]
@@ -1901,6 +1903,45 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 return Ok(ExitCode::FAILURE);
             }
         }
+        Commands::Snapshots(args) => match args.action {
+            SnapshotsSubcommand::List { dir, limit } => {
+                let store = SnapshotStore::for_config_dir(&config_dir);
+                let snapshots = store.list_snapshots(dir.as_deref(), limit)?;
+                let human = if snapshots.is_empty() {
+                    "no snapshots recorded".to_owned()
+                } else {
+                    let mut lines = Vec::with_capacity(snapshots.len() + 1);
+                    lines.push(format!(
+                        "{:<18} {:<18} {:<10} {:>8} {:>10} {:>10} {:>12}",
+                        "SNAPSHOT_ID", "PARENT", "COMMIT", "CHANGED", "TX", "SAVED", "CREATED"
+                    ));
+                    for s in &snapshots {
+                        let parent = s.parent_snapshot_id.as_deref().unwrap_or("-");
+                        let commit: String = s
+                            .git_commit_sha
+                            .as_deref()
+                            .map(|sha| sha.chars().take(8).collect())
+                            .unwrap_or_else(|| "-".to_owned());
+                        lines.push(format!(
+                            "{:<18} {:<18} {:<10} {:>8} {:>10} {:>10} {:>12}",
+                            s.snapshot_id,
+                            parent,
+                            commit,
+                            s.changed_files,
+                            format_bytes_human(s.bytes_transferred),
+                            format_bytes_human(s.bytes_saved),
+                            s.created_at_unix,
+                        ));
+                    }
+                    lines.join("\n")
+                };
+                print_output(
+                    json_mode,
+                    &serde_json::json!({ "snapshots": snapshots }),
+                    &human,
+                );
+            }
+        },
         Commands::Mcp(args) => match args.action {
             Some(McpAction::PrintConfig) => {
                 println!("{}", compute_mcp::MCP_CLIENT_CONFIG_JSON);
@@ -2009,7 +2050,15 @@ fn report_submit_sync_stats(
     stats_json: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(submit) = &stats.submit {
-        eprintln!("{}", format_submit_sync_summary(submit));
+        let mut line = format_submit_sync_summary(submit);
+        if let Some(snap) = &stats.snapshot {
+            line.push_str(&format!(
+                " | snapshot={} saved={}",
+                snap.snapshot_id,
+                format_bytes_human(snap.bytes_saved),
+            ));
+        }
+        eprintln!("{line}");
     }
     if let Some(path) = stats_json {
         if let Some(parent) = path.parent()
@@ -2299,6 +2348,7 @@ async fn run_offline_lan_job(
         shard_id: None,
         submit: Some(submit_stats),
         materialize: None,
+        snapshot: None,
     };
     report_submit_sync_stats(&sync_stats, stats_json)?;
 
@@ -2760,6 +2810,7 @@ mod tests {
                 total_ms: 10,
             }),
             materialize: None,
+            snapshot: None,
         };
         report_submit_sync_stats(&stats, Some(&out_path)).expect("write stats json");
         let raw = std::fs::read_to_string(&out_path).expect("read stats json");

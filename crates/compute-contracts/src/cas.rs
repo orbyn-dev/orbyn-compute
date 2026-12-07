@@ -239,6 +239,29 @@ pub struct MaterializeSyncStats {
     pub materialize_ms: u64,
 }
 
+/// Client-side workspace snapshot lineage summary attached to [`SyncStats`] (counts, IDs, and
+/// bytes only — never carries plaintext file paths).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct SnapshotLineage {
+    pub snapshot_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub parent_snapshot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub git_commit_sha: Option<String>,
+    #[ts(type = "number")]
+    pub changed_files: u64,
+    #[ts(type = "number")]
+    pub bytes_transferred: u64,
+    #[ts(type = "number")]
+    pub bytes_saved: u64,
+    #[ts(type = "number")]
+    pub created_at_unix: i64,
+}
+
 /// Phase-0 source-plane sync and materialization telemetry (counts, bytes, and durations only;
 /// never carries plaintext paths or file names).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -257,4 +280,7 @@ pub struct SyncStats {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub materialize: Option<MaterializeSyncStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub snapshot: Option<SnapshotLineage>,
 }

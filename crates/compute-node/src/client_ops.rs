@@ -532,11 +532,32 @@ pub async fn submit_encrypted_shards_with_aok_and_stats(
     })
     .await?;
 
+    let snapshot = if let Some(sync_dir) = params.sync_dir {
+        let store = crate::snapshots::SnapshotStore::for_config_dir(config_dir);
+        let ws_dir = sync_dir.to_path_buf();
+        let bytes_scanned = submit_stats.bytes_scanned;
+        let bytes_uploaded = submit_stats.bytes_uploaded;
+        match run_blocking_io("record workspace snapshot", move || {
+            store.record_workspace_snapshot(&ws_dir, &synced, bytes_scanned, bytes_uploaded)
+        })
+        .await
+        {
+            Ok(lineage) => Some(lineage),
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to persist client-side workspace snapshot");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let stats = SyncStats {
         job_id: Some(resp.job_id.clone()),
         shard_id: None,
         submit: Some(submit_stats),
         materialize: None,
+        snapshot,
     };
     Ok((resp, job_key, stats))
 }
@@ -1356,7 +1377,8 @@ pub async fn logout_device(
             FileKeyStore::new(keystore_path).clear()?;
             FilePendingSignupStore::new(pending_path).clear()?;
             crate::approval::clear_approval_state(&approval_dir)?;
-            AokStore::for_config_dir(&approval_dir).delete()
+            AokStore::for_config_dir(&approval_dir).delete()?;
+            crate::snapshots::SnapshotStore::for_config_dir(&approval_dir).delete()
         })
         .await?;
     }

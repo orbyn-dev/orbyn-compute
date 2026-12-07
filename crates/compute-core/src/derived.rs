@@ -193,9 +193,10 @@ impl ShardDurationHistory {
         let dur = duration_ms.max(1);
         match self.entries.get_mut(shard_key) {
             Some((ema, count)) => {
-                // Integer EMA: 0.3 * dur + 0.7 * prev_ema
-                let updated = (dur.saturating_mul(3) + (*ema).saturating_mul(7)) / 10;
-                *ema = updated.max(1);
+                // Integer EMA in u128 to prevent overflow on large durations:
+                // 0.3 * dur + 0.7 * prev_ema, clamped to 1..=u64::MAX.
+                let updated = (u128::from(dur) * 3 + u128::from(*ema) * 7) / 10;
+                *ema = u64::try_from(updated).unwrap_or(u64::MAX).max(1);
                 *count = count.saturating_add(1);
             }
             None => {
@@ -438,6 +439,23 @@ mod tests {
         assert!(
             (19_800..=20_000).contains(&est),
             "expected EMA near 20_000, got {est}"
+        );
+
+        // Edge cases: 0ms clamps to >= 1ms; u64::MAX never overflows or panics.
+        hist.record_observation("zero-shard", 0);
+        assert_eq!(hist.estimate_ms("zero-shard", 99), 1);
+        hist.record_observation("zero-shard", 0);
+        assert_eq!(hist.estimate_ms("zero-shard", 99), 1);
+
+        hist.record_observation("max-shard", u64::MAX);
+        assert_eq!(hist.estimate_ms("max-shard", 99), u64::MAX);
+        hist.record_observation("max-shard", u64::MAX);
+        assert_eq!(hist.estimate_ms("max-shard", 99), u64::MAX);
+        hist.record_observation("max-shard", 0);
+        let after_drop = hist.estimate_ms("max-shard", 99);
+        assert!(
+            after_drop < u64::MAX && after_drop > (u64::MAX / 2),
+            "expected ~0.7 * u64::MAX without overflow, got {after_drop}"
         );
 
         // Exceeding MAX_SHARD_DURATION_ENTRIES evicts oldest keys.

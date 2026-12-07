@@ -1906,13 +1906,17 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
         Commands::Snapshots(args) => match args.action {
             SnapshotsSubcommand::List { dir, limit } => {
                 let store = SnapshotStore::for_config_dir(&config_dir);
-                let snapshots = store.list_snapshots(dir.as_deref(), limit)?;
+                let snapshots = tokio::task::spawn_blocking(move || {
+                    store.list_snapshots(dir.as_deref(), limit)
+                })
+                .await
+                .map_err(|e| format!("snapshot store task failed: {e}"))??;
                 let human = if snapshots.is_empty() {
                     "no snapshots recorded".to_owned()
                 } else {
                     let mut lines = Vec::with_capacity(snapshots.len() + 1);
                     lines.push(format!(
-                        "{:<18} {:<18} {:<10} {:>8} {:>10} {:>10} {:>12}",
+                        "{:<42} {:<42} {:<10} {:>8} {:>10} {:>10} {:>12}",
                         "SNAPSHOT_ID", "PARENT", "COMMIT", "CHANGED", "TX", "SAVED", "CREATED"
                     ));
                     for s in &snapshots {
@@ -1923,7 +1927,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                             .map(|sha| sha.chars().take(8).collect())
                             .unwrap_or_else(|| "-".to_owned());
                         lines.push(format!(
-                            "{:<18} {:<18} {:<10} {:>8} {:>10} {:>10} {:>12}",
+                            "{:<42} {:<42} {:<10} {:>8} {:>10} {:>10} {:>12}",
                             s.snapshot_id,
                             parent,
                             commit,

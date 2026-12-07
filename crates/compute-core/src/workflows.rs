@@ -102,7 +102,8 @@ pub enum WorkflowPlanError {
     UnsafeTarget(String),
 }
 
-fn validate_container_image_name(image: &str) -> Result<(), WorkflowPlanError> {
+/// Validates a container image name (1..=256 printable non-whitespace chars, no leading `-`).
+pub fn validate_container_image_name(image: &str) -> Result<(), WorkflowPlanError> {
     if image.is_empty()
         || image.len() > 256
         || image.starts_with('-')

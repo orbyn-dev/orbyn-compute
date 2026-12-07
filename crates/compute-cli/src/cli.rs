@@ -93,6 +93,8 @@ pub enum Commands {
     Keys(KeysArgs),
     /// Run the local MCP server (stdio by default, or loopback --http) or print client config.
     Mcp(McpArgs),
+    /// Run a parallel fleet git bisect across a commit range without mutating the working tree.
+    Bisect(BisectArgs),
 }
 
 #[derive(Args, Debug)]
@@ -749,6 +751,55 @@ pub struct TestArgs {
     /// Write full submit-side sync telemetry JSON to this file path.
     #[arg(long, value_name = "PATH")]
     pub stats_json: Option<PathBuf>,
+    /// Plan and run only targets affected by git changes relative to `--base-ref`.
+    #[arg(long)]
+    pub affected: bool,
+    /// Base git ref for `--affected` diff discovery (default `origin/main`).
+    #[arg(long, default_value = "origin/main")]
+    pub base_ref: String,
+    /// Comma-separated Cargo feature flags passed to `--affected` Cargo targets.
+    #[arg(long, value_delimiter = ',')]
+    pub features: Vec<String>,
+    /// Also run `cargo clippy --all-targets -- -D warnings` on affected Cargo crates.
+    #[arg(long)]
+    pub include_clippy: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct BisectArgs {
+    /// Known-good commit/ref (strictly before the regression).
+    #[arg(long)]
+    pub good: String,
+    /// Known-bad commit/ref containing the regression.
+    #[arg(long)]
+    pub bad: String,
+    /// Git repository directory to bisect (defaults to `.`).
+    #[arg(long, default_value = ".")]
+    pub dir: PathBuf,
+    /// Follow only the first parent of merge commits (`git rev-list --first-parent`).
+    #[arg(long)]
+    pub first_parent: bool,
+    /// Maximum parallel probe commits evaluated per bisect round (`1..=16`).
+    #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u16).range(1..=16))]
+    pub max_parallel: u16,
+    /// Number of retries for a failing (`bad`) commit to filter transient flakes (`0..=5`).
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(0..=5))]
+    pub retries: u32,
+    /// Per-probe execution timeout in seconds.
+    #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(10..=86_400))]
+    pub timeout_secs: u64,
+    /// Exit code(s) treated as `skip` (default `125`).
+    #[arg(long = "skip-exit-code", default_values_t = vec![125i32])]
+    pub skip_exit_codes: Vec<i32>,
+    /// Optional container image for probe jobs.
+    #[arg(long)]
+    pub image: Option<String>,
+    /// Print commit range and planned first-round probes without submitting jobs.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Probe command executed at each commit (`-- <CMD>...`).
+    #[arg(last = true, required = true)]
+    pub command: Vec<String>,
 }
 
 #[derive(Args, Debug)]
@@ -1682,6 +1733,70 @@ mod tests {
         match watch_cli.command {
             Commands::Watch(w) => {
                 assert_eq!(w.stats_json, Some(PathBuf::from("/tmp/watch-stats.json")));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_phase5_affected_test_and_bisect_flags() {
+        let aff = Cli::try_parse_from([
+            "orbyn-compute",
+            "test",
+            ".",
+            "--affected",
+            "--base-ref",
+            "main",
+            "--features",
+            "full,extra",
+            "--include-clippy",
+            "--dry-run",
+        ])
+        .expect("parse test --affected");
+        match aff.command {
+            Commands::Test(t) => {
+                assert!(t.affected);
+                assert_eq!(t.base_ref, "main");
+                assert_eq!(t.features, vec!["full", "extra"]);
+                assert!(t.include_clippy);
+                assert!(t.dry_run);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let bis = Cli::try_parse_from([
+            "orbyn-compute",
+            "bisect",
+            "--good",
+            "v1.0.0",
+            "--bad",
+            "HEAD",
+            "--first-parent",
+            "--max-parallel",
+            "8",
+            "--retries",
+            "2",
+            "--timeout-secs",
+            "300",
+            "--skip-exit-code",
+            "125",
+            "--dry-run",
+            "--",
+            "cargo",
+            "test",
+        ])
+        .expect("parse bisect");
+        match bis.command {
+            Commands::Bisect(b) => {
+                assert_eq!(b.good, "v1.0.0");
+                assert_eq!(b.bad, "HEAD");
+                assert!(b.first_parent);
+                assert_eq!(b.max_parallel, 8);
+                assert_eq!(b.retries, 2);
+                assert_eq!(b.timeout_secs, 300);
+                assert_eq!(b.skip_exit_codes, vec![125]);
+                assert!(b.dry_run);
+                assert_eq!(b.command, vec!["cargo", "test"]);
             }
             other => panic!("unexpected: {other:?}"),
         }

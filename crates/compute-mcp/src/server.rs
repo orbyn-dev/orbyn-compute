@@ -13,9 +13,10 @@ use crate::error::McpError;
 use crate::protocol::{JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, MCP_PROTOCOL_VERSION};
 use crate::tools::{
     DEFAULT_POLL_INTERVAL_MS, DEFAULT_TASK_TTL_MS, JobKeyStore, TaskRegistry,
-    handle_compute_artifacts, handle_compute_cancel, handle_compute_dag, handle_compute_fanout,
-    handle_compute_logs, handle_compute_nodes, handle_compute_plan, handle_compute_run,
-    handle_compute_status, is_terminal_job_state, map_job_state_to_task_status, tool_definitions,
+    handle_compute_affected_tests, handle_compute_artifacts, handle_compute_bisect,
+    handle_compute_cancel, handle_compute_dag, handle_compute_fanout, handle_compute_logs,
+    handle_compute_nodes, handle_compute_plan, handle_compute_run, handle_compute_status,
+    is_terminal_job_state, map_job_state_to_task_status, tool_definitions,
 };
 
 /// Stateful MCP JSON-RPC server over a [`McpHubBackend`].
@@ -200,6 +201,33 @@ impl McpServer {
             "compute_cancel" => sync_tool_result(
                 handle_compute_cancel(self.backend.as_ref(), &self.tasks, args).await?,
             ),
+            "compute_affected_tests" => sync_tool_result(
+                handle_compute_affected_tests(
+                    self.backend.as_ref(),
+                    &self.key_store,
+                    &self.tasks,
+                    args,
+                )
+                .await?,
+            ),
+            "compute_bisect" => {
+                let res = handle_compute_bisect(
+                    self.backend.as_ref(),
+                    &self.key_store,
+                    &self.tasks,
+                    args,
+                    |round, tested| {
+                        self.emit_progress(
+                            progress_token.clone(),
+                            u64::from(round),
+                            None,
+                            format!("bisect round {round} completed ({tested} commits tested)"),
+                        );
+                    },
+                )
+                .await?;
+                sync_tool_result(res)
+            }
             other => Err(McpError::InvalidParams(format!("unknown tool `{other}`"))),
         }
     }

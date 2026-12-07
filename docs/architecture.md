@@ -242,13 +242,13 @@ Every device after the first signs in `pending` (`orbyn-core/src/accounts/login.
 - `orbyn-compute node init --role node|both --mode dedicated|shared|idle-only --cpu <N|%> --ram <size> --storage <size> --min-free-disk <size> --sandbox container|process`
 - `orbyn-compute node limits show | set ...` (`--ceiling` required locally to raise hard caps; `--allow-shell true` enables opt-in E2E remote shell)
 - `orbyn-compute share on|off`, `node start|pause|drain|rename <name>|quiet-hours|wol|wake <id>`, `service install|uninstall|status|logs`, `cache status|prune`, `keys rotate`
-- `orbyn-compute nodes`, `presets`, `test [dir]` (auto-shards `cargo`, `pytest`, `vitest`), `watch [dir]`, `run [--preset <id>] [--os ...] [--gpu] [--vram-gib <N>] [--node ...] [--sync .] [--priority ...] -- <cmd...>`, `fanout ...`, `dag ...`, `jobs`, `status <id>`, `logs <id> [-f]`, `artifacts <id> -o <dir>`, `cancel <id>`, `shell <device-id>`, `queue status|pause|resume|priority <id> <priority>`
+- `orbyn-compute nodes`, `presets`, `test [dir] [--affected --base-ref <REF> --features <CSV> --include-clippy --dry-run]` (auto-shards `cargo`, `pytest`, `vitest`, or plans mixed-toolchain affected targets), `bisect --good <REV> --bad <REV> [--first-parent] [--max-parallel <N>] [--retries <N>] [--skip-exit-code <CODE>] -- <cmd...>` (parallel N-ary bisect via bounded pure-Rust `git archive` extraction; advisory-only revert command), `watch [dir]`, `run [--preset <id>] [--os ...] [--gpu] [--vram-gib <N>] [--node ...] [--sync .] [--priority ...] -- <cmd...>`, `fanout ...`, `dag ...`, `jobs`, `status <id>`, `logs <id> [-f]`, `artifacts <id> -o <dir>`, `cancel <id>`, `shell <device-id>`, `queue status|pause|resume|priority <id> <priority>`
 - `orbyn-compute mcp [--stdio | --http 127.0.0.1:<port>]`, `mcp print-config` (one-click setup for `Claude Desktop`, `Cursor`, `Windsurf`, and `Antigravity` lives in Desktop `Settings → MCP & Agents` via `compute_node::mcp_setup`)
 - `orbyn-compute hub migrate|serve`
 
 **MCP server (`compute-mcp`):**
 - Synchronous inspection tools: `compute_nodes` (fleet capacities, limits, health), `compute_plan` (dry-run placement & shard preview without executing).
-- Asynchronous tools implementing **MCP Tasks (`io.modelcontextprotocol/tasks`)** + `notifications/progress` + explicit fallback handle tools: `compute_run`, `compute_fanout`, `compute_dag`, `compute_status`, `compute_logs` (bounded byte/line window <= 64 KiB per call so logs cannot flood agent context), `compute_artifacts`, `compute_cancel` (`tasks/cancel`).
+- Asynchronous tools implementing **MCP Tasks (`io.modelcontextprotocol/tasks`)** + `notifications/progress` + explicit fallback handle tools: `compute_run`, `compute_fanout`, `compute_dag`, `compute_affected_tests`, `compute_bisect` (advisory-only `suggested_revert_cmd`; never runs `git revert` or pushes), `compute_status`, `compute_logs` (bounded byte/line window <= 64 KiB per call so logs cannot flood agent context), `compute_artifacts`, `compute_cancel` (`tasks/cancel`).
 
 ### Representative end-to-end call and result
 

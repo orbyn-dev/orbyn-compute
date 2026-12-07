@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::SyncStats;
+use crate::{NodeStatus, SyncStats};
 
 /// Status of an `io.modelcontextprotocol/tasks` task handle.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
@@ -181,4 +181,89 @@ pub struct BisectResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub suggested_revert_cmd: Option<String>,
+}
+
+/// Read-only fleet, queue, and CAS cache-tier telemetry summary returned by
+/// `compute_telemetry_summary`.
+///
+/// Strictly bounded to counts, hit rates, byte totals, queue timings, and opaque identifiers;
+/// never carries plaintext paths, commands, logs, or secrets.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct TelemetrySummary {
+    pub generated_at: String,
+    #[ts(type = "number")]
+    pub window_secs: u64,
+    #[ts(type = "number")]
+    pub queue_depth: u64,
+    #[ts(type = "number")]
+    pub oldest_queued_secs: u64,
+    #[ts(type = "number")]
+    pub queue_wait_p95_ms: u64,
+    #[ts(type = "number")]
+    pub active_leases: u64,
+    #[serde(default)]
+    pub nodes: Vec<TelemetryNodeSummary>,
+    pub cache_tiers: TelemetryCacheTiers,
+    #[serde(default)]
+    pub recent_failures: Vec<TelemetryFailureItem>,
+}
+
+/// Per-node utilization and CAS cache hit-rate summary inside [`TelemetrySummary`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct TelemetryNodeSummary {
+    pub node_id: String,
+    pub display_name: String,
+    pub status: NodeStatus,
+    pub cpu_pct: f64,
+    pub ram_pct: f64,
+    pub disk_free_gb: f64,
+    pub disk_free_pct: f64,
+    pub cache_hit_rate_local: f64,
+    pub cache_hit_rate_lan: f64,
+    pub cache_hit_rate_hub: f64,
+}
+
+/// Aggregate CAS cache-tier hit/fetch/error counts and served bytes across the fleet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct TelemetryCacheTiers {
+    #[ts(type = "number")]
+    pub local_hits: u64,
+    #[ts(type = "number")]
+    pub lan_hits: u64,
+    #[ts(type = "number")]
+    pub hub_fetches: u64,
+    /// Aggregate local+LAN cache misses requiring a Hub CAS fetch (`hub_fetches`).
+    #[ts(type = "number")]
+    pub misses: u64,
+    /// Aggregate LAN peer fetch errors across the fleet (`lan_failures`).
+    #[ts(type = "number")]
+    pub errors: u64,
+    #[ts(type = "number")]
+    pub lan_circuit_open_count: u64,
+    #[ts(type = "number")]
+    pub bytes_local: u64,
+    #[ts(type = "number")]
+    pub bytes_lan: u64,
+    #[ts(type = "number")]
+    pub bytes_hub: u64,
+}
+
+/// Recent failed or timed-out job summary item inside [`TelemetrySummary`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct TelemetryFailureItem {
+    pub job_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub node_id: Option<String>,
+    pub category: String,
+    #[ts(type = "number")]
+    pub age_secs: u64,
 }

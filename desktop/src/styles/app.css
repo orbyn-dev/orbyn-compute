@@ -869,6 +869,12 @@ input[type="range"].range {
   gap: var(--sp-12);
 }
 
+.grid3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--sp-12);
+}
+
 .grid2 {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1923,7 +1929,88 @@ select.field.priority-select {
 }
 
 .sparkline-amber {
-  color: var(--amber, #d97706);
+  color: var(--amber);
+}
+
+.source-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-6);
+}
+
+.bisect-rail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-8);
+}
+
+.bisect-step {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-10);
+  padding: var(--sp-8) var(--sp-10);
+  border-radius: var(--r-8);
+  border: var(--bw) solid var(--line);
+  background: var(--main);
+  min-width: 0;
+}
+
+.bisect-step.bad {
+  border-color: var(--red);
+  background: var(--red-bg);
+}
+
+.bisect-step-main {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-8);
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.bisect-step-meta {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-6);
+  flex: none;
+}
+
+.bisect-dot {
+  width: var(--sp-8);
+  height: var(--sp-8);
+  border-radius: var(--r-pill);
+  flex: none;
+  background: var(--t3);
+}
+
+.bisect-dot.good {
+  background: var(--green);
+}
+
+.bisect-dot.bad,
+.bisect-dot.error {
+  background: var(--red);
+}
+
+.bisect-dot.skip {
+  background: var(--amber);
+}
+
+.bisect-revert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-10);
+  padding-top: var(--sp-8);
+  border-top: var(--bw) solid var(--line);
+  min-width: 0;
+}
+
+.bisect-revert code {
+  min-width: 0;
+  flex: 1 1 auto;
+  color: var(--t2);
 }
 
 .sparkline-empty {
@@ -2067,6 +2154,7 @@ select.field.priority-select {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
+  .grid3,
   .grid2 {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -2224,7 +2312,9 @@ select.field.priority-select {
   }
 
   .card-h,
-  .ask {
+  .ask,
+  .bisect-step,
+  .bisect-revert {
     flex-wrap: wrap;
   }
 }

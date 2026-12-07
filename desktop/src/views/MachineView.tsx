@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Icon } from "../components/Icon";
 import { Sparkline } from "../components/Sparkline";
 import { Toggle } from "../components/Toggle";
-import { bridge, type ComputeBridge } from "../lib/bridge";
+import { bridge, getRuntimeMode, type ComputeBridge } from "../lib/bridge";
 import {
   formatBytes,
   formatDurationSecs,
@@ -13,6 +13,8 @@ import {
   statusLabel,
 } from "../lib/format";
 import type {
+  CacheLayerTelemetrySample,
+  CacheTierStats,
   DaemonStatusView,
   NodeBudget,
   NodeControlAction,
@@ -90,6 +92,40 @@ function clampDraftToCeiling(budget: NodeBudget, daemon: DaemonStatusView): Node
 
 const clampPercent = (val: number | undefined): number | undefined =>
   val === undefined || !Number.isFinite(val) ? undefined : Math.min(100, Math.max(0, Math.round(val)));
+
+export function computeCacheTierPcts(stats: CacheTierStats): {
+  localPct: number;
+  lanPct: number;
+  hubPct: number;
+} | null {
+  const total = stats.local_hits + stats.lan_hits + stats.hub_fetches;
+  if (total <= 0) return null;
+  const localPct = Math.min(100, Math.max(0, Math.round((stats.local_hits / total) * 100)));
+  const lanPct = Math.min(
+    100 - localPct,
+    Math.max(0, Math.round((stats.lan_hits / total) * 100)),
+  );
+  const hubPct = 100 - localPct - lanPct;
+  return { localPct, lanPct, hubPct };
+}
+
+function seedDemoCacheSamples(pcts: {
+  localPct: number;
+  lanPct: number;
+  hubPct: number;
+}): CacheLayerTelemetrySample[] {
+  const step = (dl: number, dla: number): CacheLayerTelemetrySample => {
+    const local_pct = Math.min(100, Math.max(0, pcts.localPct + dl));
+    const lan_pct = Math.min(100 - local_pct, Math.max(0, pcts.lanPct + dla));
+    return { local_pct, lan_pct, hub_pct: 100 - local_pct - lan_pct };
+  };
+  return [
+    step(-6, 3),
+    step(-4, 2),
+    step(-2, 1),
+    { local_pct: pcts.localPct, lan_pct: pcts.lanPct, hub_pct: pcts.hubPct },
+  ];
+}
 
 function validateWolMacInput(raw: string): string | null {
   const trimmed = raw.trim();
@@ -207,6 +243,39 @@ export function MachineView({
       setWolMac(daemon.capabilities.wol_mac_address ?? "");
     }
   }, [daemon, daemonQuietKey, scheduleDirty]);
+
+  const cacheStats = daemon?.capabilities.cache_tier_stats;
+  const cacheStatsKey = cacheStats
+    ? `${cacheStats.local_hits}:${cacheStats.lan_hits}:${cacheStats.hub_fetches}:${cacheStats.lan_failures}:${cacheStats.lan_circuit_opens}:${cacheStats.bytes_local}:${cacheStats.bytes_lan}:${cacheStats.bytes_hub}`
+    : "";
+  const [cacheHistory, setCacheHistory] = useState<CacheLayerTelemetrySample[]>(() => {
+    if (!cacheStats) return [];
+    const pcts = computeCacheTierPcts(cacheStats);
+    if (!pcts) return [];
+    if (bridgeApi === bridge && getRuntimeMode() === "demo") {
+      return seedDemoCacheSamples(pcts);
+    }
+    return [{ local_pct: pcts.localPct, lan_pct: pcts.lanPct, hub_pct: pcts.hubPct }];
+  });
+  const prevCacheKeyRef = useRef<string>(cacheStatsKey);
+
+  useEffect(() => {
+    if (!cacheStats || cacheStatsKey === prevCacheKeyRef.current) {
+      return;
+    }
+    prevCacheKeyRef.current = cacheStatsKey;
+    const pcts = computeCacheTierPcts(cacheStats);
+    if (!pcts) return;
+    setCacheHistory((prev) => {
+      if (prev.length === 0 && bridgeApi === bridge && getRuntimeMode() === "demo") {
+        return seedDemoCacheSamples(pcts);
+      }
+      return [
+        ...prev,
+        { local_pct: pcts.localPct, lan_pct: pcts.lanPct, hub_pct: pcts.hubPct },
+      ].slice(-20);
+    });
+  }, [bridgeApi, cacheStats, cacheStatsKey]);
 
   if (!daemon || !draft) {
     return (
@@ -437,6 +506,19 @@ export function MachineView({
   const vramTotal = daemon.capabilities.total_vram_bytes;
   const leaseCount = daemon.capabilities.active_lease_count ?? daemon.active_leases.length;
   const isAppleUnifiedGpu = gpuDevices.length > 0 && vramTotal === 0 && daemon.capabilities.os === "macos";
+
+  const tierLocalHits = cacheStats?.local_hits ?? 0;
+  const tierLanHits = cacheStats?.lan_hits ?? 0;
+  const tierHubFetches = cacheStats?.hub_fetches ?? 0;
+  const tierTotalReads = tierLocalHits + tierLanHits + tierHubFetches;
+  const tierPcts = cacheStats ? computeCacheTierPcts(cacheStats) : null;
+  const tierLocalPct = tierPcts?.localPct;
+  const tierLanPct = tierPcts?.lanPct;
+  const tierHubPct = tierPcts?.hubPct;
+  const tierCircuitOpens = cacheStats?.lan_circuit_opens ?? 0;
+  const tierLocalSeries = cacheHistory.map((s) => s.local_pct);
+  const tierLanSeries = cacheHistory.map((s) => s.lan_pct);
+  const tierHubSeries = cacheHistory.map((s) => s.hub_pct);
 
   return (
     <>
@@ -677,6 +759,62 @@ export function MachineView({
                 {daemon.active_leases.length > 0
                   ? daemon.active_leases.map((lease) => lease.shard_id).join(", ")
                   : "Idle · no shards running"}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div className="blk" id="compute-telemetry-cache-layers">
+          <div className="bh">
+            <b>Cache Layers</b>
+            <span className="mono">{tierTotalReads > 0 ? `${tierTotalReads} reads` : "Idle"}</span>
+          </div>
+          <div className="grid3" aria-label="Cache layers">
+            <div className="tele-card">
+              <div className="tele-head">
+                <span>This Machine CAS</span>
+                <span className="mono">{tierLocalHits} hits</span>
+              </div>
+              <b className="tele-val">{tierLocalPct !== undefined ? `${tierLocalPct}%` : "—"}</b>
+              <Sparkline
+                values={tierLocalSeries}
+                max={100}
+                label="This Machine CAS hit rate trend"
+                tone="accent"
+              />
+              <span className="tele-sub mono">
+                {formatBytes(cacheStats?.bytes_local ?? 0)} served
+              </span>
+            </div>
+
+            <div className="tele-card">
+              <div className="tele-head">
+                <span>LAN Peer Cache</span>
+                <span className={`mono${tierCircuitOpens > 0 ? " pillx amber" : ""}`}>
+                  {tierCircuitOpens > 0 ? `${tierCircuitOpens} circuit open` : `${tierLanHits} hits`}
+                </span>
+              </div>
+              <b className="tele-val">{tierLanPct !== undefined ? `${tierLanPct}%` : "—"}</b>
+              <Sparkline
+                values={tierLanSeries}
+                max={100}
+                label="LAN Peer Cache hit rate trend"
+                tone={tierCircuitOpens > 0 ? "amber" : "default"}
+              />
+              <span className="tele-sub mono">
+                {formatBytes(cacheStats?.bytes_lan ?? 0)} served
+              </span>
+            </div>
+
+            <div className="tele-card">
+              <div className="tele-head">
+                <span>Hub Cache</span>
+                <span className="mono">{tierHubFetches} fetches</span>
+              </div>
+              <b className="tele-val">{tierHubPct !== undefined ? `${tierHubPct}%` : "—"}</b>
+              <Sparkline values={tierHubSeries} max={100} label="Hub Cache fetch share trend" />
+              <span className="tele-sub mono">
+                {formatBytes(cacheStats?.bytes_hub ?? 0)} transferred
               </span>
             </div>
           </div>

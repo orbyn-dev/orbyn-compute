@@ -1,7 +1,10 @@
 import { vi } from "vitest";
 import type { ComputeBridge } from "../lib/bridge";
 import type {
+  CacheTierStats,
   DaemonStatusView,
+  JobBisectTimelineView,
+  JobSourceSnapshotView,
   JobStatusResponse,
   McpClientStatus,
   NodePolicyFile,
@@ -11,6 +14,70 @@ import type {
 } from "../lib/types";
 
 export const GIB = 1024 ** 3;
+export const MIB = 1024 ** 2;
+
+export const DEMO_CACHE_TIER_STATS: CacheTierStats = {
+  local_hits: 418,
+  lan_hits: 94,
+  hub_fetches: 22,
+  lan_failures: 1,
+  lan_circuit_opens: 0,
+  bytes_local: Math.round(1.42 * GIB),
+  bytes_lan: 312 * MIB,
+  bytes_hub: Math.round(18.4 * MIB),
+};
+
+export const DEMO_SOURCE_SNAPSHOT: JobSourceSnapshotView = {
+  from_snapshot_id: "snap_8a4f2c",
+  to_snapshot_id: "snap_9d1e04",
+  changed_files: 14,
+  bytes_transferred: Math.round(18.4 * MIB),
+  bytes_saved: Math.round(1.42 * GIB),
+  local_bytes: Math.round(1.14 * GIB),
+  lan_bytes: 286 * MIB,
+  hub_bytes: Math.round(18.4 * MIB),
+};
+
+export const DEMO_BISECT_TIMELINE: JobBisectTimelineView = {
+  bisect_id: "bisect_demo_01",
+  good_rev: "8a4f2c1",
+  bad_rev: "e41b09d",
+  rounds: 2,
+  commits_total: 8,
+  first_bad_sha: "d91e04f3a812c4b009e12f4a8d3c112233445566",
+  first_bad_subject: "cas: tighten sparse prefix normalization",
+  suggested_revert_cmd: "git revert --no-edit d91e04f3a812c4b009e12f4a8d3c112233445566",
+  commits: [
+    {
+      sha: "8a4f2c1",
+      subject: "scheduler: preserve lpt queue order",
+      outcome: "good",
+      machine_name: "mac-local",
+      job_id: "job_probe_01",
+    },
+    {
+      sha: "b72c910",
+      subject: "crypto: reuse aok subkey cache",
+      outcome: "good",
+      machine_name: "workstation-gpu",
+      job_id: "job_probe_02",
+    },
+    {
+      sha: "d91e04f3a812c4b009e12f4a8d3c112233445566",
+      subject: "cas: tighten sparse prefix normalization",
+      outcome: "bad",
+      machine_name: "mac-local",
+      job_id: "job_probe_03",
+    },
+    {
+      sha: "e41b09d",
+      subject: "cli: add bisect dry-run plan output",
+      outcome: "bad",
+      machine_name: "workstation-gpu",
+      job_id: "job_probe_04",
+    },
+  ],
+};
 
 export function makeDaemonStatus(overrides: Partial<DaemonStatusView> = {}): DaemonStatusView {
   const base: DaemonStatusView = {
@@ -73,6 +140,7 @@ export function makeDaemonStatus(overrides: Partial<DaemonStatusView> = {}): Dae
       active_lease_count: 0,
       in_quiet_hours: false,
       allow_shell: false,
+      cache_tier_stats: DEMO_CACHE_TIER_STATS,
     },
     cache: {
       data_dir: "/tmp/orbyn-compute",
@@ -434,5 +502,9 @@ export function makeMockBridge(
     onShellOutput: vi.fn(async () => () => undefined),
     onShellClosed: vi.fn(async () => () => undefined),
     onPolicyUpdated: vi.fn(async () => () => undefined),
+    getJobTelemetryPreview: vi.fn(async () => ({
+      snapshot: DEMO_SOURCE_SNAPSHOT,
+      bisect: DEMO_BISECT_TIMELINE,
+    })),
   };
 }

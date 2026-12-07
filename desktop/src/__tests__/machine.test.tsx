@@ -1,7 +1,8 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
-import { MachineView } from "../views/MachineView";
+import { bridge } from "../lib/bridge";
+import { MachineView, computeCacheTierPcts } from "../views/MachineView";
 import { GIB, makeDaemonStatus, makeMockBridge } from "./fixtures";
 
 describe("MachineView role guards, ceiling clamping, and local IPC", () => {
@@ -390,5 +391,101 @@ describe("MachineView role guards, ceiling clamping, and local IPC", () => {
     fireEvent.change(leasesSlider, { target: { value: "3" } });
     await userEvent.click(screen.getByRole("button", { name: "Apply Budget" }));
     expect(vi.mocked(bridgeApi.updateBudget).mock.calls[0]![0].max_concurrent_leases).toBe(3);
+  });
+
+  it("renders Cache Layers telemetry cards, rolling sparklines, and LAN circuit-open status", async () => {
+    const first = makeDaemonStatus({
+      capabilities: {
+        ...makeDaemonStatus().capabilities,
+        cache_tier_stats: {
+          local_hits: 80,
+          lan_hits: 15,
+          hub_fetches: 5,
+          lan_failures: 0,
+          lan_circuit_opens: 0,
+          bytes_local: 512 * 1024 * 1024,
+          bytes_lan: 64 * 1024 * 1024,
+          bytes_hub: 16 * 1024 * 1024,
+        },
+      },
+    });
+    const bridgeApi = makeMockBridge(first);
+    const { container, rerender } = render(
+      <MachineView daemon={first} onDaemonChange={vi.fn()} bridgeApi={bridgeApi} />,
+    );
+
+    const layersBlock = container.querySelector("#compute-telemetry-cache-layers") as HTMLElement;
+    expect(layersBlock).toBeInTheDocument();
+    expect(within(layersBlock).getByText("This Machine CAS")).toBeInTheDocument();
+    expect(within(layersBlock).getByText("LAN Peer Cache")).toBeInTheDocument();
+    expect(within(layersBlock).getByText("Hub Cache")).toBeInTheDocument();
+    expect(within(layersBlock).getByText("80%")).toBeInTheDocument();
+    expect(within(layersBlock).getByText("15%")).toBeInTheDocument();
+    expect(within(layersBlock).getByText("5%")).toBeInTheDocument();
+    expect(within(layersBlock).getByText("512 MiB served")).toBeInTheDocument();
+
+    // Second sample triggers rolling Sparkline SVG rendering + circuit-open pill.
+    const second = makeDaemonStatus({
+      capabilities: {
+        ...makeDaemonStatus().capabilities,
+        cache_tier_stats: {
+          local_hits: 82,
+          lan_hits: 15,
+          hub_fetches: 13,
+          lan_failures: 2,
+          lan_circuit_opens: 1,
+          bytes_local: 600 * 1024 * 1024,
+          bytes_lan: 64 * 1024 * 1024,
+          bytes_hub: 32 * 1024 * 1024,
+        },
+      },
+    });
+    rerender(<MachineView daemon={second} onDaemonChange={vi.fn()} bridgeApi={bridgeApi} />);
+
+    expect(within(layersBlock).getByText("1 circuit open")).toBeInTheDocument();
+    expect(
+      within(layersBlock).getByRole("img", { name: "This Machine CAS hit rate trend" }).tagName.toLowerCase(),
+    ).toBe("svg");
+  });
+
+  it("seeds Cache Layers sparklines on daemon null -> populated in ?demo=1 and keeps pcts summing to 100", async () => {
+    const pcts = computeCacheTierPcts({
+      local_hits: 1,
+      lan_hits: 2,
+      hub_fetches: 0,
+      lan_failures: 0,
+      lan_circuit_opens: 0,
+      bytes_local: 100,
+      bytes_lan: 200,
+      bytes_hub: 0,
+    });
+    expect(pcts).toEqual({ localPct: 33, lanPct: 67, hubPct: 0 });
+    expect(pcts!.localPct + pcts!.lanPct + pcts!.hubPct).toBe(100);
+
+    const prevHref = window.location.href;
+    window.history.replaceState({}, "", "/?demo=1");
+    try {
+      const { container, rerender } = render(
+        <MachineView daemon={null} onDaemonChange={vi.fn()} bridgeApi={bridge} />,
+      );
+      expect(screen.getByText("Loading machine policy…")).toBeInTheDocument();
+
+      const populated = await bridge.getDaemonStatus();
+      rerender(<MachineView daemon={populated} onDaemonChange={vi.fn()} bridgeApi={bridge} />);
+
+      const layersBlock = container.querySelector("#compute-telemetry-cache-layers") as HTMLElement;
+      expect(layersBlock).toBeInTheDocument();
+      expect(
+        within(layersBlock).getByRole("img", { name: "This Machine CAS hit rate trend" }).tagName.toLowerCase(),
+      ).toBe("svg");
+      expect(
+        within(layersBlock).getByRole("img", { name: "LAN Peer Cache hit rate trend" }).tagName.toLowerCase(),
+      ).toBe("svg");
+      expect(
+        within(layersBlock).getByRole("img", { name: "Hub Cache fetch share trend" }).tagName.toLowerCase(),
+      ).toBe("svg");
+    } finally {
+      window.history.replaceState({}, "", prevHref);
+    }
   });
 });

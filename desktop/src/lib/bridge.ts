@@ -14,6 +14,7 @@ import type {
   JobArtifactEntry,
   JobPriority,
   JobStatusResponse,
+  JobTelemetryPreview,
   McpClientStatus,
   McpConfigSnippet,
   NodeBudget,
@@ -96,6 +97,7 @@ export interface ComputeBridge {
   onShellClosed: (cb: (payload: ShellClosedEvent) => void) => Promise<() => void>;
   onPolicyUpdated: (cb: (policy: NodePolicyFile) => void) => Promise<() => void>;
   connectWebHub?: (request: ConnectWebHubRequest) => Promise<DaemonStatusView>;
+  getJobTelemetryPreview?: (jobId: string) => Promise<JobTelemetryPreview | null>;
 }
 
 export function isTauriRuntime(
@@ -197,6 +199,16 @@ function buildDemoDaemonStatus(): DaemonStatusView {
       active_lease_count: 1,
       in_quiet_hours: false,
       allow_shell: true,
+      cache_tier_stats: {
+        local_hits: 418,
+        lan_hits: 94,
+        hub_fetches: 22,
+        lan_failures: 1,
+        lan_circuit_opens: 0,
+        bytes_local: Math.round(1.42 * PREVIEW_GIB),
+        bytes_lan: 312 * 1024 * 1024,
+        bytes_hub: Math.round(18.4 * 1024 * 1024),
+      },
     },
     cache: {
       data_dir: "~/.local/share/orbyn-compute",
@@ -1048,6 +1060,66 @@ export function previewBridge(): ComputeBridge {
       };
     },
     onPolicyUpdated: async () => () => undefined,
+    getJobTelemetryPreview: async (jobId) => {
+      const mib = 1024 * 1024;
+      const baseSnapshot = {
+        from_snapshot_id: "snap_8a4f2c",
+        to_snapshot_id: "snap_9d1e04",
+        changed_files: 14,
+        bytes_transferred: Math.round(18.4 * mib),
+        bytes_saved: Math.round(1.42 * PREVIEW_GIB),
+        local_bytes: Math.round(1.14 * PREVIEW_GIB),
+        lan_bytes: 286 * mib,
+        hub_bytes: Math.round(18.4 * mib),
+      };
+      if (jobId === "job_demo_00" || jobId === "job_demo_01") {
+        return {
+          snapshot: baseSnapshot,
+          bisect: {
+            bisect_id: "bisect_demo_01",
+            good_rev: "8a4f2c1",
+            bad_rev: "e41b09d",
+            rounds: 2,
+            commits_total: 8,
+            first_bad_sha: "d91e04f3a812c4b009e12f4a8d3c112233445566",
+            first_bad_subject: "cas: tighten sparse prefix normalization",
+            suggested_revert_cmd:
+              "git revert --no-edit d91e04f3a812c4b009e12f4a8d3c112233445566",
+            commits: [
+              {
+                sha: "8a4f2c1",
+                subject: "scheduler: preserve lpt queue order",
+                outcome: "good",
+                machine_name: "mac-local",
+                job_id: "job_probe_01",
+              },
+              {
+                sha: "b72c910",
+                subject: "crypto: reuse aok subkey cache",
+                outcome: "good",
+                machine_name: "workstation-gpu",
+                job_id: "job_probe_02",
+              },
+              {
+                sha: "d91e04f3a812c4b009e12f4a8d3c112233445566",
+                subject: "cas: tighten sparse prefix normalization",
+                outcome: "bad",
+                machine_name: "mac-local",
+                job_id: "job_probe_03",
+              },
+              {
+                sha: "e41b09d",
+                subject: "cli: add bisect dry-run plan output",
+                outcome: "bad",
+                machine_name: "workstation-gpu",
+                job_id: "job_probe_04",
+              },
+            ],
+          },
+        };
+      }
+      return { snapshot: baseSnapshot, bisect: null };
+    },
   };
 }
 
@@ -1463,4 +1535,6 @@ export const bridge: ComputeBridge = {
           cb(event.payload);
         })
       : activeNonTauriBridge().onPolicyUpdated(cb),
+  getJobTelemetryPreview: async (jobId) =>
+    isTauriRuntime() ? null : (activeNonTauriBridge().getJobTelemetryPreview?.(jobId) ?? null),
 };

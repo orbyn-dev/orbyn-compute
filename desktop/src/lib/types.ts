@@ -1,5 +1,9 @@
 export type { ActiveLeaseRef } from "../../../crates/compute-contracts/bindings/ActiveLeaseRef";
 export type { AuthStatusView } from "../../../crates/compute-contracts/bindings/AuthStatusView";
+export type { BisectCommitOutcome } from "../../../crates/compute-contracts/bindings/BisectCommitOutcome";
+export type { BisectFirstBad } from "../../../crates/compute-contracts/bindings/BisectFirstBad";
+export type { BisectResult } from "../../../crates/compute-contracts/bindings/BisectResult";
+export type { BisectTestedCommit } from "../../../crates/compute-contracts/bindings/BisectTestedCommit";
 export type { CacheStatusView } from "../../../crates/compute-contracts/bindings/CacheStatusView";
 export type { CacheTierStats } from "../../../crates/compute-contracts/bindings/CacheTierStats";
 export type { CreatePairingCodeResponse } from "../../../crates/compute-contracts/bindings/CreatePairingCodeResponse";
@@ -24,7 +28,11 @@ export type { SandboxKind } from "../../../crates/compute-contracts/bindings/San
 export type { ShardState } from "../../../crates/compute-contracts/bindings/ShardState";
 export type { ShardStatusView } from "../../../crates/compute-contracts/bindings/ShardStatusView";
 export type { SnapshotLineage } from "../../../crates/compute-contracts/bindings/SnapshotLineage";
+export type { TelemetryCacheTiers } from "../../../crates/compute-contracts/bindings/TelemetryCacheTiers";
+export type { TelemetryFailureItem } from "../../../crates/compute-contracts/bindings/TelemetryFailureItem";
+export type { TelemetryNodeSummary } from "../../../crates/compute-contracts/bindings/TelemetryNodeSummary";
 export type { TelemetrySample } from "../../../crates/compute-contracts/bindings/TelemetrySample";
+export type { TelemetrySummary } from "../../../crates/compute-contracts/bindings/TelemetrySummary";
 export type { UpdateJobPriorityRequest } from "../../../crates/compute-contracts/bindings/UpdateJobPriorityRequest";
 export type { WakeNodeResponse } from "../../../crates/compute-contracts/bindings/WakeNodeResponse";
 
@@ -189,4 +197,46 @@ export interface ApproverView {
   sas: string | null;
   fingerprint: string | null;
   expires_at: string | null;
+}
+
+export interface CacheLayerTelemetrySample {
+  local_pct: number;
+  lan_pct: number;
+  hub_pct: number;
+}
+
+export interface JobSourceSnapshotView {
+  from_snapshot_id?: string | null;
+  to_snapshot_id: string;
+  changed_files: number;
+  bytes_transferred: number;
+  bytes_saved: number;
+  local_bytes?: number;
+  lan_bytes?: number;
+  hub_bytes?: number;
+}
+
+export interface BisectTimelineCommit {
+  sha: string;
+  subject?: string | null;
+  outcome: "good" | "bad" | "skip" | "error";
+  machine_name?: string | null;
+  job_id?: string | null;
+}
+
+export interface JobBisectTimelineView {
+  bisect_id: string;
+  good_rev: string;
+  bad_rev: string;
+  rounds: number;
+  commits_total: number;
+  first_bad_sha?: string | null;
+  first_bad_subject?: string | null;
+  suggested_revert_cmd?: string | null;
+  commits: BisectTimelineCommit[];
+}
+
+export interface JobTelemetryPreview {
+  snapshot?: JobSourceSnapshotView | null;
+  bisect?: JobBisectTimelineView | null;
 }

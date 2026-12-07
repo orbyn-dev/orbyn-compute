@@ -2668,4 +2668,155 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
       });
     }
   });
+
+  it("renders Source Snapshot lineage, Bisect Timeline rail, and copies advisory revert command without executing git", async () => {
+    const daemon = makeDaemonStatus();
+    const bridgeApi = makeMockBridge(daemon);
+    const writeText = vi.fn(async () => undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    const sampleJob = {
+      job_id: "job_bisect_demo",
+      submitter_device_id: "dev_local_01",
+      state: "failed" as const,
+      kind: "fanout" as const,
+      priority: "interactive" as const,
+      retry_policy: "idempotent" as const,
+      failure_policy: "fail_fast" as const,
+      sealed_manifest: "",
+      wrapped_keys: [],
+      shards: [
+        {
+          shard_id: "probe-0",
+          shard_index: 0,
+          state: "failed" as const,
+          attempt: 1,
+          max_attempts: 2,
+          assigned_device_id: "dev_local_01",
+          exit_code: 1,
+        },
+      ],
+      created_at: "2026-12-06T06:00:00.000Z",
+    };
+    vi.mocked(bridgeApi.listTrackedJobs).mockResolvedValue([sampleJob]);
+    vi.mocked(bridgeApi.getJobStatus).mockResolvedValue(sampleJob);
+
+    const { container } = render(<JobsView daemon={daemon} bridgeApi={bridgeApi} />);
+
+    const snapCard = await screen.findByText("Source Snapshot");
+    expect(snapCard).toBeInTheDocument();
+    const snapBlock = container.querySelector("#compute-job-snapshot-lineage") as HTMLElement;
+    expect(within(snapBlock).getByText("snap_8a4f2c → snap_9d1e04")).toBeInTheDocument();
+    expect(within(snapBlock).getByText("14 changed files")).toBeInTheDocument();
+    expect(within(snapBlock).getByText(/18 MiB transferred · 1\.4 GiB saved/)).toBeInTheDocument();
+    expect(within(snapBlock).getByText(/This machine/)).toBeInTheDocument();
+    expect(within(snapBlock).getByText(/LAN peer/)).toBeInTheDocument();
+    expect(within(snapBlock).getByText(/Hub/)).toBeInTheDocument();
+
+    const bisectBlock = container.querySelector("#compute-bisect-timeline") as HTMLElement;
+    expect(bisectBlock).toBeInTheDocument();
+    expect(within(bisectBlock).getByText("First bad")).toBeInTheDocument();
+    expect(within(bisectBlock).getByText("cas: tighten sparse prefix normalization")).toBeInTheDocument();
+
+    const revertBtn = within(bisectBlock).getByRole("button", {
+      name: /Suggest revert in Orbyn Engineering/i,
+    });
+    await userEvent.click(revertBtn);
+    expect(writeText).toHaveBeenCalledWith(
+      "git revert --no-edit d91e04f3a812c4b009e12f4a8d3c112233445566",
+    );
+    expect(
+      await within(bisectBlock).findByText(/Copied advisory command — never auto-runs git revert/i),
+    ).toBeInTheDocument();
+  });
+
+  it("bridges getJobTelemetryPreview only in ?demo=1 and omits First bad/revert on inconclusive or invalid-sha bisects", async () => {
+    const prevHref = window.location.href;
+    try {
+      window.history.replaceState({}, "", "/?demo=1");
+      const demoPreview = await bridge.getJobTelemetryPreview?.("job_demo_00");
+      expect(demoPreview?.snapshot?.to_snapshot_id).toBe("snap_9d1e04");
+      expect(demoPreview?.bisect?.first_bad_sha).toBeTruthy();
+
+      window.history.replaceState({}, "", "/");
+      const webPreview = await bridge.getJobTelemetryPreview?.("job_demo_00");
+      expect(webPreview).toBeNull();
+    } finally {
+      window.history.replaceState({}, "", prevHref);
+    }
+
+    const daemon = makeDaemonStatus();
+    const bridgeApi = makeMockBridge(daemon);
+    const sampleJob = {
+      job_id: "job_bisect_inconclusive",
+      submitter_device_id: "dev_local_01",
+      state: "completed" as const,
+      kind: "fanout" as const,
+      priority: "batch" as const,
+      retry_policy: "idempotent" as const,
+      failure_policy: "fail_fast" as const,
+      sealed_manifest: "",
+      wrapped_keys: [],
+      shards: [],
+      created_at: "2026-12-06T06:00:00.000Z",
+    };
+    vi.mocked(bridgeApi.listTrackedJobs).mockResolvedValue([sampleJob]);
+    vi.mocked(bridgeApi.getJobStatus).mockResolvedValue(sampleJob);
+    vi.mocked(bridgeApi.getJobTelemetryPreview!).mockResolvedValue({
+      snapshot: null,
+      bisect: {
+        bisect_id: "bisect_inc",
+        good_rev: "1111111",
+        bad_rev: "2222222",
+        rounds: 1,
+        commits_total: 2,
+        first_bad_sha: null,
+        first_bad_subject: null,
+        suggested_revert_cmd: null,
+        commits: [
+          { sha: "1111111", outcome: "bad", subject: "ambiguous 1" },
+          { sha: "2222222", outcome: "bad", subject: "ambiguous 2" },
+        ],
+      },
+    });
+
+    const { container, rerender } = render(
+      <JobsView daemon={daemon} bridgeApi={bridgeApi} />,
+    );
+    const bisectBlock = await waitFor(() => {
+      const el = container.querySelector("#compute-bisect-timeline") as HTMLElement | null;
+      expect(el).toBeInTheDocument();
+      return el!;
+    });
+    expect(within(bisectBlock).queryByText("First bad")).not.toBeInTheDocument();
+    expect(
+      within(bisectBlock).queryByRole("button", { name: /Suggest revert/i }),
+    ).not.toBeInTheDocument();
+
+    // Non-hex first_bad_sha without suggested_revert_cmd must never construct a fallback git revert cmd.
+    rerender(
+      <JobsView
+        daemon={daemon}
+        bridgeApi={bridgeApi}
+        bisectTimeline={{
+          bisect_id: "bisect_bad_sha",
+          good_rev: "1111111",
+          bad_rev: "2222222",
+          rounds: 1,
+          commits_total: 1,
+          first_bad_sha: "not-a-hex;rm -rf /",
+          suggested_revert_cmd: null,
+          commits: [{ sha: "1111111", outcome: "good", subject: "safe" }],
+        }}
+      />,
+    );
+    expect(
+      within(container.querySelector("#compute-bisect-timeline") as HTMLElement).queryByRole(
+        "button",
+        { name: /Suggest revert/i },
+      ),
+    ).not.toBeInTheDocument();
+  });
 });

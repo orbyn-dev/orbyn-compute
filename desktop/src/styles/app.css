@@ -1558,9 +1558,11 @@ select.field.priority-select {
 }
 
 .pair-code-value {
+  font-family: var(--mono);
   font-size: var(--fs-16);
   font-weight: var(--fw-medium);
-  letter-spacing: 0.08em;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.12em;
   color: var(--t1);
   background: var(--main);
   border: var(--bw) solid var(--line);
@@ -1570,6 +1572,27 @@ select.field.priority-select {
 
 .pair-code-head .ghost {
   margin-left: auto;
+}
+
+.approval-card .pair-code-head .ghost {
+  margin-left: 0;
+}
+
+.approval-row {
+  height: auto;
+  min-height: var(--sp-44);
+  padding-block: var(--sp-8);
+  flex-wrap: wrap;
+  gap: var(--sp-8);
+}
+
+.approval-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-8);
+  min-width: 0;
+  max-width: 100%;
 }
 
 .mcp-client-head {

@@ -26,7 +26,8 @@ Status: Units 1–15 implemented on `main` (unreleased; pre-v1).
 
 ### CLI quick workflow
 
-- **Account & pairing:** `orbyn-compute signup`, `verify-email`, `login`, `pair --code <XXXX-XXXX> --hub <URL>`, `devices [approve|remove]`, `logout [--forget]`
+- **Account & pairing:** `orbyn-compute signup`, `verify-email`, `login`, `pair --code <XXXX-XXXX> --hub <URL>`, `devices [list|status|approve|deny]`, `logout [--forget]`
+- **Device approval:** a second device signs in pending. On it run `orbyn-compute devices status --wait`; on a trusted device run `orbyn-compute devices approve <ID>`. Both show the same 6-digit code; confirm on the trusted device, then on the new one. Desktop: Settings → Account.
 - **Local node & policy:** `orbyn-compute node init`, `node limits show|set [--ceiling] [--allow-shell true]`, `share on|off`, `node start|pause|drain|rename|quiet-hours|wol|wake`
 - **Workloads, testing & shell:** `orbyn-compute presets`, `test [dir]` (auto-shards `cargo`, `pytest`, `vitest`), `watch [dir]`, `run [--preset <id>] [--gpu] [--vram-gib <N>]`, `fanout`, `dag`, `jobs`, `status`, `logs [-f]`, `artifacts`, `cancel`, `queue status|pause|resume|priority`, `shell <device-id>` (opt-in E2E encrypted remote shell)
 - **AI agents (MCP):** `orbyn-compute mcp [--stdio | --http 127.0.0.1:<port>]`, `mcp print-config` (one-click MCP client registration for `Claude Desktop`, `Cursor`, `Windsurf`, and `Antigravity` lives in Desktop `Settings → MCP & Agents` via `compute_node::mcp_setup`)

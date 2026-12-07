@@ -18,6 +18,9 @@ use compute_contracts::{
     QueueStatusResponse, QuietHoursPolicy, SandboxKind, WakeNodeResponse,
 };
 use compute_crypto::JobKey;
+use compute_node::approval::{
+    self, AccountDevicesView, ApproverSession, ApproverView, DeviceStatusView,
+};
 use compute_node::cache::CasStore;
 use compute_node::client::{FileKeyStore, HubHttpClient, KeyStore, StoredDeviceIdentity};
 use compute_node::client_ops::{
@@ -51,6 +54,7 @@ use compute_node::service::{
 use compute_node::shell::{RemoteShellEvent, RemoteShellSession, open_remote_shell};
 use compute_node::worker::{DecryptedLogEntry, decrypt_log_page};
 use serde::{Deserialize, Serialize};
+use tauri::State;
 #[cfg(target_os = "macos")]
 use tauri::TitleBarStyle;
 use tauri::image::Image;
@@ -1082,8 +1086,14 @@ async fn prune_cache(target_free_bytes: Option<u64>) -> Result<PruneCacheResult,
 }
 
 #[tauri::command]
-async fn logout(app: AppHandle, forget_keys: bool) -> Result<Option<String>, String> {
-    let result = logout_device(&default_config_dir(), &default_ipc_endpoint(), forget_keys)
+async fn logout(
+    app: AppHandle,
+    sessions: State<'_, ApproverSessions>,
+    forget_keys: bool,
+) -> Result<Option<String>, String> {
+    let cfg = default_config_dir();
+    sessions.clear_with_cancel(&cfg).await;
+    let result = logout_device(&cfg, &default_ipc_endpoint(), forget_keys)
         .await
         .map_err(|e| e.to_string());
     if result.is_ok() || forget_keys {
@@ -1139,9 +1149,15 @@ async fn sign_up_account(
 }
 
 #[tauri::command]
-async fn verify_account_email(app: AppHandle, code: String) -> Result<AuthSummary, String> {
+async fn verify_account_email(
+    app: AppHandle,
+    sessions: State<'_, ApproverSessions>,
+    code: String,
+) -> Result<AuthSummary, String> {
+    let cfg = default_config_dir();
+    sessions.clear_with_cancel(&cfg).await;
     let code = zeroize::Zeroizing::new(code);
-    let summary = verify_account_email_with_dir(&default_config_dir(), code).await?;
+    let summary = verify_account_email_with_dir(&cfg, code).await?;
     notify_embedded_daemon_identity_changed(&app).await;
     Ok(summary)
 }
@@ -1156,14 +1172,17 @@ async fn resend_verification_email() -> Result<(), String> {
 #[tauri::command]
 async fn sign_in_account(
     app: AppHandle,
+    sessions: State<'_, ApproverSessions>,
     email: String,
     password: String,
     engine_url: String,
     hub_url: String,
     device_name: Option<String>,
 ) -> Result<AuthSummary, String> {
+    let cfg = default_config_dir();
+    sessions.clear_with_cancel(&cfg).await;
     let summary = login_device(
-        &default_config_dir(),
+        &cfg,
         LoginDeviceRequest {
             email,
             password,
@@ -1181,10 +1200,13 @@ async fn sign_in_account(
 #[tauri::command]
 async fn sign_out_account(
     app: AppHandle,
+    sessions: State<'_, ApproverSessions>,
     forget_keys: Option<bool>,
 ) -> Result<Option<String>, String> {
     let forget = forget_keys.unwrap_or(true);
-    let result = logout_device(&default_config_dir(), &default_ipc_endpoint(), forget)
+    let cfg = default_config_dir();
+    sessions.clear_with_cancel(&cfg).await;
+    let result = logout_device(&cfg, &default_ipc_endpoint(), forget)
         .await
         .map_err(|e| e.to_string());
     if result.is_ok() || forget {
@@ -1213,6 +1235,138 @@ async fn create_pairing_code(
     })
     .await
     .map_err(|e| e.to_string())
+}
+
+/// Approvals this trusted device started, by the device being approved. Held in memory only:
+/// the approver's nonce never touches disk.
+#[derive(Default)]
+struct ApproverSessions {
+    sessions: tokio::sync::Mutex<HashMap<String, ApproverSession>>,
+}
+
+impl ApproverSessions {
+    async fn clear_with_cancel(&self, config_dir: &Path) {
+        let drained: Vec<ApproverSession> =
+            self.sessions.lock().await.drain().map(|(_, s)| s).collect();
+        for session in drained {
+            let _ = approval::cancel_device_approval(config_dir, &session).await;
+        }
+    }
+}
+
+#[tauri::command]
+async fn list_account_devices() -> Result<AccountDevicesView, String> {
+    approval::list_account_devices(&default_config_dir())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_device_approval_status() -> Result<DeviceStatusView, String> {
+    approval::device_approval_status(&default_config_dir())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn accept_device_approval(app: AppHandle) -> Result<DeviceStatusView, String> {
+    let status = approval::accept_device_approval(&default_config_dir(), None)
+        .await
+        .map_err(|e| e.to_string())?;
+    notify_embedded_daemon_identity_changed(&app).await;
+    Ok(status)
+}
+
+#[tauri::command]
+async fn reject_device_approval() -> Result<(), String> {
+    approval::reject_device_approval(&default_config_dir())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn start_device_approval(
+    sessions: State<'_, ApproverSessions>,
+    device_id: String,
+) -> Result<ApproverView, String> {
+    let cfg = default_config_dir();
+    let mut guard = sessions.sessions.lock().await;
+    if let Some(previous) = guard.remove(&device_id) {
+        let _ = approval::cancel_device_approval(&cfg, &previous).await;
+    }
+    let mut session = approval::start_device_approval(&cfg, &device_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let view = match approval::poll_device_approval(&cfg, &mut session).await {
+        Ok(view) => view,
+        Err(error) => {
+            let _ = approval::cancel_device_approval(&cfg, &session).await;
+            return Err(error.to_string());
+        }
+    };
+    guard.insert(device_id, session);
+    Ok(view)
+}
+
+#[tauri::command]
+async fn poll_device_approval(
+    sessions: State<'_, ApproverSessions>,
+    device_id: String,
+) -> Result<ApproverView, String> {
+    let mut guard = sessions.sessions.lock().await;
+    let session = guard
+        .get_mut(&device_id)
+        .ok_or_else(|| "no approval in progress for that device".to_owned())?;
+    match approval::poll_device_approval(&default_config_dir(), session).await {
+        Ok(view) => Ok(view),
+        Err(error) => {
+            guard.remove(&device_id);
+            Err(error.to_string())
+        }
+    }
+}
+
+#[tauri::command]
+async fn confirm_device_approval(
+    sessions: State<'_, ApproverSessions>,
+    device_id: String,
+) -> Result<(), String> {
+    let session = sessions
+        .sessions
+        .lock()
+        .await
+        .remove(&device_id)
+        .ok_or_else(|| "no approval in progress for that device".to_owned())?;
+    approval::confirm_device_approval(&default_config_dir(), session)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cancel_device_approval(
+    sessions: State<'_, ApproverSessions>,
+    device_id: String,
+) -> Result<(), String> {
+    let Some(session) = sessions.sessions.lock().await.remove(&device_id) else {
+        return Ok(());
+    };
+    approval::cancel_device_approval(&default_config_dir(), &session)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn deny_device(
+    sessions: State<'_, ApproverSessions>,
+    device_id: String,
+) -> Result<(), String> {
+    let cfg = default_config_dir();
+    if let Some(session) = sessions.sessions.lock().await.remove(&device_id) {
+        let _ = approval::cancel_device_approval(&cfg, &session).await;
+    }
+    approval::deny_device(&cfg, &device_id)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1662,6 +1816,15 @@ pub fn run() {
             sign_in_account,
             sign_out_account,
             create_pairing_code,
+            list_account_devices,
+            get_device_approval_status,
+            accept_device_approval,
+            reject_device_approval,
+            start_device_approval,
+            poll_device_approval,
+            confirm_device_approval,
+            cancel_device_approval,
+            deny_device,
             list_fleet_nodes,
             remote_control_node,
             remote_update_budget,
@@ -1710,6 +1873,7 @@ pub fn run() {
             let boot_settled = Arc::new(AtomicBool::new(false));
             app.manage(WindowShownFlag(Arc::clone(&boot_settled)));
             app.manage(ShellSessionRegistry::default());
+            app.manage(ApproverSessions::default());
             let daemon_controller = EmbeddedDaemonController::default();
             app.manage(daemon_controller.clone());
             {

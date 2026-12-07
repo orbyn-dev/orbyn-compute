@@ -1,6 +1,7 @@
 //! Unified `orbyn-compute` CLI entrypoint.
 
 mod cli;
+mod devices;
 
 use std::collections::HashMap;
 use std::io::Write as _;
@@ -21,6 +22,7 @@ use compute_core::dag::DagPlan;
 use compute_core::policy::{normalize_mac_address, validate_quiet_hours};
 use compute_core::workflows::{find_workload_preset, workload_presets};
 use compute_crypto::{DeviceKeys, DevicePublic, ManifestInputFile, sign_scoped_worker_cert};
+use compute_node::approval::current_device_state;
 use compute_node::cache::CasStore;
 use compute_node::client::{
     EngineAuthClient, FileKeyStore, FilePeerCache, HttpEngineClient, HubHttpClient, KeyStore,
@@ -160,6 +162,13 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 },
             )
             .await?;
+            // A second or later device starts pending until a trusted device approves it.
+            let device_state = current_device_state(&config_dir).await.ok();
+            let pending_hint = if device_state.as_deref() == Some("pending") {
+                "\nthis device is waiting for approval; run `orbyn-compute devices status --wait`"
+            } else {
+                ""
+            };
             print_output(
                 json_mode,
                 &serde_json::json!({
@@ -167,12 +176,13 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     "account_id": summary.account_id,
                     "device_id": summary.device_id,
                     "device_name": summary.device_name,
+                    "device_state": device_state,
                     "email": summary.email,
                     "engine_url": summary.engine_url,
                     "hub_url": summary.hub_url,
                 }),
                 &format!(
-                    "signed in as {} (device {} on {})",
+                    "signed in as {} (device {} on {}){pending_hint}",
                     summary.email, summary.device_id, summary.hub_url
                 ),
             );
@@ -238,35 +248,21 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 ),
             );
         }
-        Commands::Devices(args) => {
-            let store = FileKeyStore::new(&keystore_path);
-            let id = store
-                .load()?
-                .ok_or("not signed in; run `orbyn-compute login` first")?;
-            match args.action.unwrap_or(DeviceAction::List) {
-                DeviceAction::List => {
-                    let engine = HttpEngineClient::new(&id.engine_url)?;
-                    let devices = engine.list_devices(&id.session_token).await?;
-                    let _ = FilePeerCache::new(config_dir.join("known-peers.json"))
-                        .save_from_engine_devices(&devices);
-                    print_output(
-                        json_mode,
-                        &devices,
-                        &format!("{} devices registered on account", devices.len()),
-                    );
-                }
-                DeviceAction::Approve { id: dev_id } => {
-                    println!(
-                        "device approval for `{dev_id}` uses SAS pairing via Orbyn Engine (pending Unit 6 CLI helper)"
-                    );
-                }
-                DeviceAction::Remove { id: dev_id } => {
-                    println!(
-                        "device removal for `{dev_id}` requires signed orbyn/device-removal/v1 via Orbyn Engine"
-                    );
-                }
+        Commands::Devices(args) => match args.action.unwrap_or(DeviceAction::List) {
+            DeviceAction::List => devices::list(&config_dir, json_mode).await?,
+            DeviceAction::Status(status) => devices::status(&config_dir, json_mode, status).await?,
+            DeviceAction::Approve(approve) => {
+                devices::approve(&config_dir, json_mode, approve).await?;
             }
-        }
+            DeviceAction::Deny { id: dev_id } => {
+                devices::deny(&config_dir, json_mode, &dev_id).await?;
+            }
+            DeviceAction::Remove { id: dev_id } => {
+                println!(
+                    "device removal for `{dev_id}` requires signed orbyn/device-removal/v1 via Orbyn Engine"
+                );
+            }
+        },
         Commands::Logout(args) => {
             let _ = logout_device(&config_dir, &ipc_endpoint, args.forget).await?;
             print_output(

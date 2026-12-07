@@ -229,7 +229,7 @@ fn ensure_safe_secret_parent(parent: &Path) -> Result<(), NodeError> {
     }
 }
 
-fn write_restricted_json_file(
+pub(crate) fn write_restricted_json_file(
     path: &Path,
     bytes: &[u8],
     context: &'static str,
@@ -291,7 +291,7 @@ fn write_restricted_json_file(
     Ok(())
 }
 
-fn read_restricted_json_file(
+pub(crate) fn read_restricted_json_file(
     path: &Path,
     context: &'static str,
 ) -> Result<Option<Zeroizing<String>>, NodeError> {
@@ -331,7 +331,10 @@ fn read_restricted_json_file(
     Ok(Some(raw))
 }
 
-fn remove_restricted_json_file(path: &Path, context: &'static str) -> Result<(), NodeError> {
+pub(crate) fn remove_restricted_json_file(
+    path: &Path,
+    context: &'static str,
+) -> Result<(), NodeError> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => std::fs::remove_file(path).map_err(|source| NodeError::Io { context, source }),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1009,6 +1012,35 @@ impl HttpEngineClient {
             session_token: session.token,
             device_keys_b64: pending.device_keys_b64.clone(),
         })
+    }
+
+    /// Sends an authenticated request to `path` (with an optional JSON body) and returns the body
+    /// of a 2xx answer. Any other status becomes [`NodeError::Server`].
+    pub(crate) async fn authed_request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        bearer_token: &str,
+        json_body: Option<Vec<u8>>,
+    ) -> Result<Vec<u8>, NodeError> {
+        let mut req = self
+            .client
+            .request(method, format!("{}{path}", self.base))
+            .bearer_auth(bearer_token);
+        if let Some(body) = json_body {
+            req = req
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| NodeError::Transport(e.to_string()))?;
+        let (status, body) = read_bounded_response(resp).await?;
+        if !(200..300).contains(&status) {
+            return Err(map_server_error(status, &body));
+        }
+        Ok(body)
     }
 
     /// Calls `POST /v1/accounts/email/resend` for a pending sign-up (`204 No Content`).

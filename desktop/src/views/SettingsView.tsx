@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { DeviceApprovalPanel } from "../components/DeviceApprovalPanel";
 import { Icon } from "../components/Icon";
 import { Toggle } from "../components/Toggle";
 import {
@@ -641,6 +642,13 @@ export function SettingsView({
                   </div>
                 )}
               </div>
+
+              {auth?.logged_in && !webMode && canWriteLocal && (
+                <DeviceApprovalPanel bridgeApi={bridgeApi} onTrusted={onRefreshDaemon} />
+              )}
+              {auth?.logged_in && webMode && (
+                <p className="inline-note">Approve new devices in the desktop app or CLI.</p>
+              )}
 
               {auth?.logged_in ? (
                 <>

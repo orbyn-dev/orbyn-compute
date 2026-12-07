@@ -146,3 +146,45 @@ export interface ConnectWebHubRequest {
   engineUrl?: string;
   label?: string;
 }
+
+/** One account device as Settings → Account shows it (`compute_node::approval::AccountDeviceView`). */
+export interface AccountDeviceView {
+  id: string;
+  name: string;
+  platform: string;
+  app: string | null;
+  state: "trusted" | "pending" | string;
+  verified: boolean;
+  can_approve: boolean;
+  current: boolean;
+  created_at: string;
+}
+
+export interface AccountDevicesView {
+  this_device_trusted: boolean;
+  devices: AccountDeviceView[];
+}
+
+export type DevicePhase = "trusted" | "no_request" | "waiting" | "compare" | "confirm";
+
+/** The new device's approval state (`compute_node::approval::DeviceStatusView`). */
+export interface DeviceStatusView {
+  device_id: string;
+  device_name: string;
+  state: string;
+  phase: DevicePhase;
+  sas: string | null;
+  approver_id: string | null;
+  expires_at: string | null;
+}
+
+/** An approval this trusted device started (`compute_node::approval::ApproverView`). */
+export interface ApproverView {
+  device_id: string;
+  device_name: string;
+  approval_id: string;
+  phase: "waiting" | "compare";
+  sas: string | null;
+  fingerprint: string | null;
+  expires_at: string | null;
+}

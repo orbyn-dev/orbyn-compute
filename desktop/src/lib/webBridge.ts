@@ -367,6 +367,18 @@ export function createWebBridge(deps: WebBridgeDeps): ComputeBridge {
         },
       });
     },
+    // The web session holds only a Hub token and no device keys, so it can't verify approval
+    // chains or sign approvals; Settings hides device approval in web mode.
+    listAccountDevices: async () => desktopRequired("listing devices verified by local device keys"),
+    getDeviceApprovalStatus: async () =>
+      desktopRequired("checking device approval with local device keys"),
+    acceptDeviceApproval: async () => desktopRequired("approving a device with local device keys"),
+    rejectDeviceApproval: async () => desktopRequired("approving a device with local device keys"),
+    startDeviceApproval: async () => desktopRequired("approving a device with local device keys"),
+    pollDeviceApproval: async () => desktopRequired("approving a device with local device keys"),
+    confirmDeviceApproval: async () => desktopRequired("approving a device with local device keys"),
+    cancelDeviceApproval: async () => desktopRequired("approving a device with local device keys"),
+    denyDevice: async () => desktopRequired("denying a device with a signed removal"),
     listFleetNodes: async () => {
       const session = requireWebSession();
       return hubFetchJson<NodeListResponse>(session, "/v1/nodes");

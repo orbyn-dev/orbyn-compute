@@ -1281,9 +1281,11 @@ pub async fn logout_device(
     if forget_keys {
         let keystore_path = config_dir.join("identity.json");
         let pending_path = config_dir.join("pending-signup.json");
+        let approval_dir = config_dir.to_path_buf();
         run_blocking_io("clear device identity", move || {
             FileKeyStore::new(keystore_path).clear()?;
-            FilePendingSignupStore::new(pending_path).clear()
+            FilePendingSignupStore::new(pending_path).clear()?;
+            crate::approval::clear_approval_state(&approval_dir)
         })
         .await?;
     }

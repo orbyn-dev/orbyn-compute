@@ -1,5 +1,10 @@
 #![forbid(unsafe_code)]
 
+#[cfg(all(not(debug_assertions), not(feature = "custom-protocol")))]
+compile_error!(
+    "release builds of orbyn-compute-desktop must enable `--features custom-protocol` so Tauri embeds desktop/dist instead of devUrl"
+);
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};

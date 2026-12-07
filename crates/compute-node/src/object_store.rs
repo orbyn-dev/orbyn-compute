@@ -50,6 +50,12 @@ pub trait ObjectStore: Send + Sync {
     /// Stores `bytes` under `digest` in this tier.
     fn put<'a>(&'a self, digest: &'a str, bytes: &'a [u8]) -> BoxFuture<'a, Result<(), NodeError>>;
 
+    /// Evicts `digest` from this tier if present (used when integrity verification rejects a
+    /// corrupted cached blob). Default no-op for read-only/remote tiers.
+    fn remove<'a>(&'a self, _digest: &'a str) -> BoxFuture<'a, Result<(), NodeError>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Returns which [`CacheTier`] this store represents.
     fn tier_name(&self) -> CacheTier;
 }
@@ -132,16 +138,176 @@ impl Default for CircuitBreakerConfig {
 enum PeerCircuitState {
     Closed {
         consecutive_failures: u32,
+        generation: u64,
     },
     Open {
         opened_at: Instant,
         backoff_index: usize,
         cooldown: Duration,
+        generation: u64,
     },
     /// Exactly one probe request is allowed in flight after cooldown expires.
     HalfOpen {
+        opened_at: Instant,
         backoff_index: usize,
+        cooldown: Duration,
+        generation: u64,
     },
+}
+
+/// RAII permit acquired from [`LanPeerCircuitRegistry::try_acquire`] carrying a monotonic
+/// generation counter.
+///
+/// - Calling [`Self::record_success`] or [`Self::record_failure`] settles the permit; stale
+///   generations (from requests started before the circuit opened or moved to half-open) are
+///   ignored so late completions cannot prematurely close an `Open` circuit or hijack a
+///   `HalfOpen` probe.
+/// - Dropping an unsettled `HalfOpen` permit (e.g., when a fetch is cancelled via
+///   `tokio::select!`) restores `Open` with the preserved `opened_at`/`backoff_index`/`cooldown`
+///   so another task can probe immediately rather than leaving the peer permanently locked in
+///   `HalfOpen`.
+#[derive(Debug)]
+pub struct CircuitPermit {
+    registry: Arc<LanPeerCircuitRegistry>,
+    peer_id: String,
+    generation: u64,
+    is_half_open: bool,
+    settled: bool,
+}
+
+impl CircuitPermit {
+    /// Returns the peer device ID bound to this permit.
+    pub fn peer_id(&self) -> &str {
+        &self.peer_id
+    }
+
+    /// Returns `true` if this permit represents the single half-open recovery probe.
+    pub fn is_half_open(&self) -> bool {
+        self.is_half_open
+    }
+
+    /// Settles this permit as a healthy peer response (cache hit or clean 404 miss).
+    ///
+    /// Stale-generation permits from before a circuit state transition are ignored.
+    pub fn record_success(mut self) {
+        self.settled = true;
+        let Ok(mut guard) = self.registry.peers.lock() else {
+            return;
+        };
+        let Some(state) = guard.get_mut(&self.peer_id) else {
+            return;
+        };
+        match *state {
+            PeerCircuitState::Closed { generation, .. }
+                if !self.is_half_open && generation == self.generation =>
+            {
+                *state = PeerCircuitState::Closed {
+                    consecutive_failures: 0,
+                    generation,
+                };
+            }
+            PeerCircuitState::HalfOpen { generation, .. }
+                if self.is_half_open && generation == self.generation =>
+            {
+                *state = PeerCircuitState::Closed {
+                    consecutive_failures: 0,
+                    generation: generation.saturating_add(1),
+                };
+            }
+            _ => {
+                // Ignore stale-generation completions when already Open or in a newer epoch.
+            }
+        }
+    }
+
+    /// Settles this permit as a peer failure at `Instant::now()`.
+    ///
+    /// Returns `true` if this failure transitioned the circuit into `Open`.
+    pub fn record_failure(self) -> bool {
+        self.record_failure_at(Instant::now())
+    }
+
+    /// Time-injectable variant of [`Self::record_failure`] for deterministic tests.
+    pub fn record_failure_at(mut self, now: Instant) -> bool {
+        self.settled = true;
+        let Ok(mut guard) = self.registry.peers.lock() else {
+            return false;
+        };
+        let Some(state) = guard.get_mut(&self.peer_id) else {
+            return false;
+        };
+        match *state {
+            PeerCircuitState::Closed {
+                consecutive_failures,
+                generation,
+            } if !self.is_half_open && generation == self.generation => {
+                let next = consecutive_failures.saturating_add(1);
+                if next >= self.registry.config.failure_threshold {
+                    let cooldown = self.registry.config.backoff_schedule[0];
+                    *state = PeerCircuitState::Open {
+                        opened_at: now,
+                        backoff_index: 0,
+                        cooldown,
+                        generation: generation.saturating_add(1),
+                    };
+                    true
+                } else {
+                    *state = PeerCircuitState::Closed {
+                        consecutive_failures: next,
+                        generation,
+                    };
+                    false
+                }
+            }
+            PeerCircuitState::HalfOpen {
+                backoff_index,
+                generation,
+                ..
+            } if self.is_half_open && generation == self.generation => {
+                let next_idx =
+                    (backoff_index + 1).min(self.registry.config.backoff_schedule.len() - 1);
+                let cooldown = self.registry.config.backoff_schedule[next_idx];
+                *state = PeerCircuitState::Open {
+                    opened_at: now,
+                    backoff_index: next_idx,
+                    cooldown,
+                    generation: generation.saturating_add(1),
+                };
+                true
+            }
+            _ => {
+                // Ignore stale-generation failures when already Open or in a newer epoch.
+                false
+            }
+        }
+    }
+}
+
+impl Drop for CircuitPermit {
+    fn drop(&mut self) {
+        if self.settled || !self.is_half_open {
+            return;
+        }
+        let Ok(mut guard) = self.registry.peers.lock() else {
+            return;
+        };
+        if let Some(state) = guard.get_mut(&self.peer_id)
+            && let PeerCircuitState::HalfOpen {
+                opened_at,
+                backoff_index,
+                cooldown,
+                generation,
+            } = *state
+            && generation == self.generation
+        {
+            *state = PeerCircuitState::Open {
+                opened_at,
+                backoff_index,
+                cooldown,
+                generation: generation.saturating_add(1),
+            };
+        }
+    }
 }
 
 /// Per-peer circuit breaker registry isolating unhealthy or slow LAN peers.
@@ -169,103 +335,59 @@ impl LanPeerCircuitRegistry {
         }
     }
 
-    /// Attempts to acquire permission to query `peer_id` at `Instant::now()`.
+    /// Attempts to acquire an RAII [`CircuitPermit`] to query `peer_id` at `Instant::now()`.
     ///
-    /// Returns `false` if the peer's circuit is currently open or another half-open probe is
+    /// Returns `None` if the peer's circuit is currently open or another half-open probe is
     /// already in flight.
-    pub fn try_acquire(&self, peer_id: &str) -> bool {
+    pub fn try_acquire(self: &Arc<Self>, peer_id: &str) -> Option<CircuitPermit> {
         self.try_acquire_at(peer_id, Instant::now())
     }
 
     /// Time-injectable variant of [`Self::try_acquire`] for deterministic testing.
-    pub fn try_acquire_at(&self, peer_id: &str, now: Instant) -> bool {
+    pub fn try_acquire_at(self: &Arc<Self>, peer_id: &str, now: Instant) -> Option<CircuitPermit> {
         let Ok(mut guard) = self.peers.lock() else {
-            return false;
+            return None;
         };
         let state = guard
             .entry(peer_id.to_owned())
             .or_insert(PeerCircuitState::Closed {
                 consecutive_failures: 0,
+                generation: 0,
             });
         match *state {
-            PeerCircuitState::Closed { .. } => true,
+            PeerCircuitState::Closed { generation, .. } => Some(CircuitPermit {
+                registry: Arc::clone(self),
+                peer_id: peer_id.to_owned(),
+                generation,
+                is_half_open: false,
+                settled: false,
+            }),
             PeerCircuitState::Open {
                 opened_at,
                 backoff_index,
                 cooldown,
+                generation,
             } => {
                 if now.saturating_duration_since(opened_at) >= cooldown {
-                    *state = PeerCircuitState::HalfOpen { backoff_index };
-                    true
-                } else {
-                    false
-                }
-            }
-            PeerCircuitState::HalfOpen { .. } => false,
-        }
-    }
-
-    /// Records a healthy response (cache hit or clean 404 miss) from `peer_id`, closing its circuit.
-    pub fn record_success(&self, peer_id: &str) {
-        if let Ok(mut guard) = self.peers.lock() {
-            guard.insert(
-                peer_id.to_owned(),
-                PeerCircuitState::Closed {
-                    consecutive_failures: 0,
-                },
-            );
-        }
-    }
-
-    /// Records a transport, timeout, auth, 5xx, or integrity failure for `peer_id`.
-    ///
-    /// Returns `true` when this failure transitions the circuit into `Open` (initial open or
-    /// half-open probe failure re-open with escalated backoff).
-    pub fn record_failure(&self, peer_id: &str) -> bool {
-        self.record_failure_at(peer_id, Instant::now())
-    }
-
-    /// Time-injectable variant of [`Self::record_failure`] for deterministic testing.
-    pub fn record_failure_at(&self, peer_id: &str, now: Instant) -> bool {
-        let Ok(mut guard) = self.peers.lock() else {
-            return false;
-        };
-        let state = guard
-            .entry(peer_id.to_owned())
-            .or_insert(PeerCircuitState::Closed {
-                consecutive_failures: 0,
-            });
-        match *state {
-            PeerCircuitState::Closed {
-                consecutive_failures,
-            } => {
-                let next = consecutive_failures.saturating_add(1);
-                if next >= self.config.failure_threshold {
-                    let cooldown = self.config.backoff_schedule[0];
-                    *state = PeerCircuitState::Open {
-                        opened_at: now,
-                        backoff_index: 0,
+                    let next_gen = generation.saturating_add(1);
+                    *state = PeerCircuitState::HalfOpen {
+                        opened_at,
+                        backoff_index,
                         cooldown,
+                        generation: next_gen,
                     };
-                    true
+                    Some(CircuitPermit {
+                        registry: Arc::clone(self),
+                        peer_id: peer_id.to_owned(),
+                        generation: next_gen,
+                        is_half_open: true,
+                        settled: false,
+                    })
                 } else {
-                    *state = PeerCircuitState::Closed {
-                        consecutive_failures: next,
-                    };
-                    false
+                    None
                 }
             }
-            PeerCircuitState::HalfOpen { backoff_index } => {
-                let next_idx = (backoff_index + 1).min(self.config.backoff_schedule.len() - 1);
-                let cooldown = self.config.backoff_schedule[next_idx];
-                *state = PeerCircuitState::Open {
-                    opened_at: now,
-                    backoff_index: next_idx,
-                    cooldown,
-                };
-                true
-            }
-            PeerCircuitState::Open { .. } => false,
+            PeerCircuitState::HalfOpen { .. } => None,
         }
     }
 
@@ -332,10 +454,16 @@ impl ObjectStore for LocalCasTier {
 
     fn get<'a>(&'a self, digest: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, NodeError>> {
         Box::pin(async move {
-            if !self.cache.contains(digest) {
-                return Ok(None);
+            match self.cache.get_raw(digest) {
+                Ok(bytes) => Ok(Some(bytes)),
+                // Concurrent LRU GC or `cache prune` can unlink a blob before `get_raw` reads it.
+                Err(NodeError::Io { source, .. })
+                    if source.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    Ok(None)
+                }
+                Err(err) => Err(err),
             }
-            self.cache.get_raw(digest).map(Some)
         })
     }
 
@@ -351,6 +479,13 @@ impl ObjectStore for LocalCasTier {
                 self.cache
                     .put_unverified_blob(digest, bytes, self.max_storage_bytes)
             }
+        })
+    }
+
+    fn remove<'a>(&'a self, digest: &'a str) -> BoxFuture<'a, Result<(), NodeError>> {
+        Box::pin(async move {
+            let _ = self.cache.remove_blob(digest);
+            Ok(())
         })
     }
 
@@ -433,59 +568,109 @@ impl LanPeerTier {
         &self.circuits
     }
 
-    /// Queries healthy LAN peers in order, returning `(peer_device_id, LanChunkFetch)` on hit.
+    /// Queries healthy LAN peers in order, returning `(CircuitPermit, LanChunkFetch)` on hit.
     ///
     /// Peers with open circuits (or an in-flight half-open probe) are skipped immediately.
-    /// Clean 404 misses keep the peer closed; transport/auth/5xx/integrity errors increment
-    /// `lan_failures` and trip the peer's circuit breaker after the configured threshold.
-    pub async fn fetch_with_peer(&self, digest: &str) -> Option<(String, LanChunkFetch)> {
-        self.fetch_with_peer_at(digest, Instant::now()).await
+    /// Clean 404 misses settle the permit as healthy; transport/auth/5xx/integrity errors
+    /// increment `lan_failures` and settle the permit as a failure (tripping the peer's circuit
+    /// breaker after the configured threshold). If the caller drops the returned permit without
+    /// settling it (e.g., cancelled mid-flight), a `HalfOpen` permit automatically restores `Open`.
+    pub async fn fetch_with_permit(&self, digest: &str) -> Option<(CircuitPermit, LanChunkFetch)> {
+        self.fetch_with_permit_at(digest, Instant::now()).await
     }
 
-    /// Time-injectable variant of [`Self::fetch_with_peer`] for deterministic tests.
-    pub async fn fetch_with_peer_at(
+    /// Time-injectable variant of [`Self::fetch_with_permit`] for deterministic tests.
+    pub async fn fetch_with_permit_at(
         &self,
         digest: &str,
         now: Instant,
-    ) -> Option<(String, LanChunkFetch)> {
+    ) -> Option<(CircuitPermit, LanChunkFetch)> {
         for hint in &self.peers {
-            if !self.circuits.try_acquire_at(&hint.device_id, now) {
+            let Some(permit) = self.circuits.try_acquire_at(&hint.device_id, now) else {
                 continue;
-            }
+            };
             match self
                 .fetcher
                 .fetch_from_peer(&hint.endpoint, &hint.device_id, digest, self.is_tree)
                 .await
             {
                 Ok(fetched) => {
-                    return Some((hint.device_id.clone(), fetched));
+                    return Some((permit, fetched));
                 }
                 Err(err) if is_lan_cache_miss(&err) => {
-                    self.circuits.record_success(&hint.device_id);
+                    permit.record_success();
                 }
                 Err(_) => {
-                    self.record_peer_failure_at(&hint.device_id, now);
+                    self.record_permit_failure_at(permit, now);
                 }
             }
         }
         None
     }
 
-    /// Marks `peer_id` healthy (closes circuit) after caller verification succeeds.
-    pub fn record_peer_success(&self, peer_id: &str) {
-        self.circuits.record_success(peer_id);
+    /// Queries healthy LAN peers in order, running `verify(&LanChunkFetch)` on each candidate hit
+    /// before settling its [`CircuitPermit`]. If a peer returns bytes rejected by `verify`, its
+    /// circuit breaker is tripped and remaining healthy peers are tried before returning `None`.
+    pub async fn fetch_verified_with_stats<T, F>(
+        &self,
+        digest: &str,
+        verify: F,
+    ) -> Option<(LanChunkFetch, T)>
+    where
+        F: Fn(&LanChunkFetch) -> Result<T, NodeError>,
+    {
+        self.fetch_verified_with_stats_at(digest, Instant::now(), verify)
+            .await
     }
 
-    /// Records a peer failure (e.g., corrupted payload rejected by caller verifier) and updates
-    /// failure + circuit-open counters.
-    pub fn record_peer_failure(&self, peer_id: &str) {
-        self.record_peer_failure_at(peer_id, Instant::now());
+    /// Time-injectable variant of [`Self::fetch_verified_with_stats`].
+    pub async fn fetch_verified_with_stats_at<T, F>(
+        &self,
+        digest: &str,
+        now: Instant,
+        verify: F,
+    ) -> Option<(LanChunkFetch, T)>
+    where
+        F: Fn(&LanChunkFetch) -> Result<T, NodeError>,
+    {
+        for hint in &self.peers {
+            let Some(permit) = self.circuits.try_acquire_at(&hint.device_id, now) else {
+                continue;
+            };
+            match self
+                .fetcher
+                .fetch_from_peer(&hint.endpoint, &hint.device_id, digest, self.is_tree)
+                .await
+            {
+                Ok(fetched) => match verify(&fetched) {
+                    Ok(verified) => {
+                        permit.record_success();
+                        return Some((fetched, verified));
+                    }
+                    Err(_) => {
+                        self.record_permit_failure_at(permit, now);
+                    }
+                },
+                Err(err) if is_lan_cache_miss(&err) => {
+                    permit.record_success();
+                }
+                Err(_) => {
+                    self.record_permit_failure_at(permit, now);
+                }
+            }
+        }
+        None
     }
 
-    /// Time-injectable variant of [`Self::record_peer_failure`].
-    pub fn record_peer_failure_at(&self, peer_id: &str, now: Instant) {
+    /// Settles `permit` as a failure and updates failure + circuit-open counters.
+    pub fn record_permit_failure(&self, permit: CircuitPermit) {
+        self.record_permit_failure_at(permit, Instant::now());
+    }
+
+    /// Time-injectable variant of [`Self::record_permit_failure`].
+    pub fn record_permit_failure_at(&self, permit: CircuitPermit, now: Instant) {
         self.metrics.record_lan_failure();
-        if self.circuits.record_failure_at(peer_id, now) {
+        if permit.record_failure_at(now) {
             self.metrics.record_lan_circuit_open();
         }
     }
@@ -498,8 +683,8 @@ impl ObjectStore for LanPeerTier {
 
     fn get<'a>(&'a self, digest: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, NodeError>> {
         Box::pin(async move {
-            if let Some((peer_id, fetched)) = self.fetch_with_peer(digest).await {
-                self.record_peer_success(&peer_id);
+            if let Some((permit, fetched)) = self.fetch_with_permit(digest).await {
+                permit.record_success();
                 return Ok(Some(fetched.plaintext));
             }
             Ok(None)
@@ -646,52 +831,40 @@ impl TieredObjectStore {
     where
         F: Fn(CacheTier, &[u8]) -> Result<Vec<u8>, NodeError>,
     {
-        // 1. Local tier (fastest, never touches LAN or Hub on hit).
+        // 1. Local tier (fastest, never touches LAN or Hub on hit; corrupted local blobs are
+        //    evicted and fall back cleanly to LAN -> Hub).
         if let Some(raw) = self.local.get(digest).await? {
-            let verified = verify(CacheTier::Local, &raw)?;
-            let wire_bytes = u64::try_from(raw.len()).unwrap_or(u64::MAX);
-            self.metrics.record_local_hit(wire_bytes);
-            return Ok(TieredGetResult {
-                bytes: verified,
-                tier: CacheTier::Local,
-                wire_bytes,
-            });
+            match verify(CacheTier::Local, &raw) {
+                Ok(verified) => {
+                    let wire_bytes = u64::try_from(raw.len()).unwrap_or(u64::MAX);
+                    self.metrics.record_local_hit(wire_bytes);
+                    return Ok(TieredGetResult {
+                        bytes: verified,
+                        tier: CacheTier::Local,
+                        wire_bytes,
+                    });
+                }
+                Err(_) => {
+                    let _ = self.local.remove(digest).await;
+                }
+            }
         }
 
         // 2. LAN peer tier (skips open-circuit peers; corrupted bytes trip peer circuit & fall back).
-        if let Some(lan) = &self.lan {
-            for hint in &lan.peers {
-                if !lan.circuits.try_acquire_at(&hint.device_id, now) {
-                    continue;
-                }
-                match lan
-                    .fetcher
-                    .fetch_from_peer(&hint.endpoint, &hint.device_id, digest, lan.is_tree)
-                    .await
-                {
-                    Ok(fetched) => match verify(CacheTier::LanPeer, &fetched.plaintext) {
-                        Ok(verified) => {
-                            lan.record_peer_success(&hint.device_id);
-                            self.local.put(digest, &verified).await?;
-                            self.metrics.record_lan_hit(fetched.ciphertext_bytes);
-                            return Ok(TieredGetResult {
-                                bytes: verified,
-                                tier: CacheTier::LanPeer,
-                                wire_bytes: fetched.ciphertext_bytes,
-                            });
-                        }
-                        Err(_) => {
-                            lan.record_peer_failure_at(&hint.device_id, now);
-                        }
-                    },
-                    Err(err) if is_lan_cache_miss(&err) => {
-                        lan.record_peer_success(&hint.device_id);
-                    }
-                    Err(_) => {
-                        lan.record_peer_failure_at(&hint.device_id, now);
-                    }
-                }
-            }
+        if let Some(lan) = &self.lan
+            && let Some((fetched, verified)) = lan
+                .fetch_verified_with_stats_at(digest, now, |f| {
+                    verify(CacheTier::LanPeer, &f.plaintext)
+                })
+                .await
+        {
+            self.local.put(digest, &verified).await?;
+            self.metrics.record_lan_hit(fetched.ciphertext_bytes);
+            return Ok(TieredGetResult {
+                bytes: verified,
+                tier: CacheTier::LanPeer,
+                wire_bytes: fetched.ciphertext_bytes,
+            });
         }
 
         // 3. Hub tier fallback (authoritative remote CAS; populates Local on verified hit).
@@ -974,44 +1147,135 @@ mod tests {
 
     #[test]
     fn circuit_breaker_escalates_backoff_and_allows_single_half_open_probe() {
-        let reg = LanPeerCircuitRegistry::default();
+        let reg = Arc::new(LanPeerCircuitRegistry::default());
         let t0 = Instant::now();
 
         // 1st and 2nd failures stay Closed.
-        assert!(reg.try_acquire_at("peer-a", t0));
-        assert!(!reg.record_failure_at("peer-a", t0));
+        let p1 = reg.try_acquire_at("peer-a", t0).expect("permit 1");
+        assert!(!p1.is_half_open());
+        assert!(!p1.record_failure_at(t0));
         assert!(!reg.is_open_at("peer-a", t0));
-        assert!(!reg.record_failure_at("peer-a", t0));
+
+        let p2 = reg.try_acquire_at("peer-a", t0).expect("permit 2");
+        assert!(!p2.record_failure_at(t0));
         assert!(!reg.is_open_at("peer-a", t0));
 
         // 3rd failure opens circuit for 5s.
-        assert!(reg.record_failure_at("peer-a", t0));
+        let p3 = reg.try_acquire_at("peer-a", t0).expect("permit 3");
+        assert!(p3.record_failure_at(t0));
         assert!(reg.is_open_at("peer-a", t0 + Duration::from_secs(4)));
-        assert!(!reg.try_acquire_at("peer-a", t0 + Duration::from_secs(4)));
+        assert!(
+            reg.try_acquire_at("peer-a", t0 + Duration::from_secs(4))
+                .is_none()
+        );
 
         // At +5s, exactly one half-open probe is permitted; concurrent callers are rejected.
         let t1 = t0 + Duration::from_secs(5);
-        assert!(reg.try_acquire_at("peer-a", t1));
-        assert!(!reg.try_acquire_at("peer-a", t1));
+        let probe1 = reg.try_acquire_at("peer-a", t1).expect("half-open probe 1");
+        assert!(probe1.is_half_open());
+        assert!(reg.try_acquire_at("peer-a", t1).is_none());
 
         // Failed probe re-opens for 15s.
-        assert!(reg.record_failure_at("peer-a", t1));
+        assert!(probe1.record_failure_at(t1));
         assert!(reg.is_open_at("peer-a", t1 + Duration::from_secs(14)));
-        assert!(!reg.try_acquire_at("peer-a", t1 + Duration::from_secs(14)));
+        assert!(
+            reg.try_acquire_at("peer-a", t1 + Duration::from_secs(14))
+                .is_none()
+        );
 
         // At +15s, probe fails again -> re-opens for 45s.
         let t2 = t1 + Duration::from_secs(15);
-        assert!(reg.try_acquire_at("peer-a", t2));
-        assert!(reg.record_failure_at("peer-a", t2));
+        let probe2 = reg.try_acquire_at("peer-a", t2).expect("half-open probe 2");
+        assert!(probe2.record_failure_at(t2));
         assert!(reg.is_open_at("peer-a", t2 + Duration::from_secs(44)));
-        assert!(!reg.try_acquire_at("peer-a", t2 + Duration::from_secs(44)));
+        assert!(
+            reg.try_acquire_at("peer-a", t2 + Duration::from_secs(44))
+                .is_none()
+        );
 
         // At +45s, probe succeeds -> circuit closes cleanly.
         let t3 = t2 + Duration::from_secs(45);
-        assert!(reg.try_acquire_at("peer-a", t3));
-        reg.record_success("peer-a");
+        let probe3 = reg.try_acquire_at("peer-a", t3).expect("half-open probe 3");
+        probe3.record_success();
         assert!(!reg.is_open_at("peer-a", t3));
-        assert!(reg.try_acquire_at("peer-a", t3));
+        assert!(reg.try_acquire_at("peer-a", t3).is_some());
+    }
+
+    #[test]
+    fn dropped_half_open_permit_restores_open_and_allows_subsequent_recovery() {
+        let reg = Arc::new(LanPeerCircuitRegistry::default());
+        let t0 = Instant::now();
+
+        for _ in 0..3 {
+            let p = reg.try_acquire_at("peer-drop", t0).expect("closed permit");
+            let _ = p.record_failure_at(t0);
+        }
+        assert!(reg.is_open_at("peer-drop", t0));
+
+        // After 5s cooldown, acquire a half-open probe and drop it without settling (simulated cancel).
+        let t1 = t0 + Duration::from_secs(5);
+        {
+            let probe = reg
+                .try_acquire_at("peer-drop", t1)
+                .expect("half-open probe");
+            assert!(probe.is_half_open());
+            // While probe is held, a concurrent caller is rejected.
+            assert!(reg.try_acquire_at("peer-drop", t1).is_none());
+        } // `probe` dropped unsettled -> restores `Open` with original elapsed cooldown!
+
+        // A subsequent caller can immediately acquire a new half-open probe and recover the peer.
+        let recovery_probe = reg
+            .try_acquire_at("peer-drop", t1)
+            .expect("second half-open probe after drop");
+        assert!(recovery_probe.is_half_open());
+        recovery_probe.record_success();
+        assert!(!reg.is_open_at("peer-drop", t1));
+        assert!(reg.try_acquire_at("peer-drop", t1).is_some());
+    }
+
+    #[test]
+    fn stale_generation_completions_do_not_corrupt_open_or_half_open_circuit() {
+        let reg = Arc::new(LanPeerCircuitRegistry::default());
+        let t0 = Instant::now();
+
+        // Acquire 4 concurrent permits while Closed (generation 0).
+        let stale_ok = reg.try_acquire_at("peer-stale", t0).expect("stale ok");
+        let stale_err = reg.try_acquire_at("peer-stale", t0).expect("stale err");
+        let p1 = reg.try_acquire_at("peer-stale", t0).expect("p1");
+        let p2 = reg.try_acquire_at("peer-stale", t0).expect("p2");
+        let p3 = reg.try_acquire_at("peer-stale", t0).expect("p3");
+
+        // p1, p2, p3 fail and trip the circuit to Open (generation 1).
+        assert!(!p1.record_failure_at(t0));
+        assert!(!p2.record_failure_at(t0));
+        assert!(p3.record_failure_at(t0));
+        assert!(reg.is_open_at("peer-stale", t0 + Duration::from_secs(2)));
+
+        // Stale pre-open success MUST NOT close the Open circuit.
+        stale_ok.record_success();
+        assert!(
+            reg.is_open_at("peer-stale", t0 + Duration::from_secs(2)),
+            "stale pre-open success must not prematurely close Open circuit"
+        );
+
+        // Enter HalfOpen at +5s (generation 2).
+        let t1 = t0 + Duration::from_secs(5);
+        let active_probe = reg
+            .try_acquire_at("peer-stale", t1)
+            .expect("active half-open probe");
+        assert!(active_probe.is_half_open());
+
+        // Stale pre-open failure MUST NOT hijack or re-open the active HalfOpen probe.
+        assert!(!stale_err.record_failure_at(t1));
+        assert!(
+            reg.try_acquire_at("peer-stale", t1).is_none(),
+            "active half-open probe must still own the probe slot"
+        );
+
+        // Settling the active probe closes the circuit cleanly.
+        active_probe.record_success();
+        assert!(!reg.is_open_at("peer-stale", t1));
+        assert!(reg.try_acquire_at("peer-stale", t1).is_some());
     }
 
     #[tokio::test]
@@ -1151,5 +1415,65 @@ mod tests {
         assert_eq!(snap.lan_failures, 0);
         assert_eq!(snap.lan_circuit_opens, 0);
         assert_eq!(snap.hub_fetches, 5);
+    }
+
+    #[tokio::test]
+    async fn local_cas_toctou_not_found_and_corrupt_blob_evict_and_fallback_to_hub() {
+        let dir = std::env::temp_dir().join(format!("orbyn-local-toctou-{}", Uuid::new_v4()));
+        let cas = CasStore::open(&dir).expect("open cas");
+        let local = Arc::new(LocalCasTier::new_chunks(cas.clone(), 10 * 1024 * 1024));
+        let hub = Arc::new(MemoryObjectStore::new(CacheTier::Hub));
+        let metrics = Arc::new(CacheTierMetrics::new());
+        let store = TieredObjectStore::new(local.clone(), None, hub.clone(), metrics.clone());
+
+        // 1. TOCTOU miss: blob was unlinked concurrently on disk before `get_raw` runs ->
+        //    `LocalCasTier::get` maps `NotFound` to `Ok(None)` and falls back cleanly to Hub.
+        let good1 = b"toctou-good-bytes".to_vec();
+        let h1 = blake3::hash(&good1).to_hex().to_string();
+        cas.put_verified(&h1, &good1, 10 * 1024 * 1024)
+            .expect("seed cas");
+        let blob_path1 = dir.join("cas").join(&h1);
+        std::fs::remove_file(&blob_path1).expect("unlink underlying file to simulate TOCTOU");
+        assert_eq!(
+            local.get(&h1).await.expect("NotFound maps to Ok(None)"),
+            None
+        );
+        hub.insert(&h1, good1.clone());
+
+        let r1 = store
+            .get_verified(&h1, verify_blake3_digest(&h1))
+            .await
+            .expect("TOCTOU NotFound must fall back to Hub");
+        assert_eq!(r1.tier, CacheTier::Hub);
+        assert_eq!(r1.bytes, good1);
+        assert_eq!(
+            std::fs::read(&blob_path1).expect("re-populated on disk"),
+            good1
+        );
+
+        // 2. Corrupted local blob on disk: verifier rejects it -> evicted and repaired from Hub.
+        let good2 = b"repairable-local-blob".to_vec();
+        let h2 = blake3::hash(&good2).to_hex().to_string();
+        cas.put_unverified_blob(&h2, b"corrupted-on-disk", 10 * 1024 * 1024)
+            .expect("seed corrupt local blob");
+        hub.insert(&h2, good2.clone());
+
+        let r2 = store
+            .get_verified(&h2, verify_blake3_digest(&h2))
+            .await
+            .expect("corrupted local blob must evict and fall back to Hub");
+        assert_eq!(r2.tier, CacheTier::Hub);
+        assert_eq!(r2.bytes, good2);
+        assert_eq!(
+            cas.get_verified(&h2)
+                .expect("local repaired with verified bytes"),
+            good2
+        );
+
+        let snap = metrics.snapshot();
+        assert_eq!(snap.local_hits, 0);
+        assert_eq!(snap.hub_fetches, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

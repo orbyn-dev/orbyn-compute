@@ -2659,11 +2659,7 @@ impl WorkerRuntime {
         Ok(final_outcome)
     }
 
-    async fn try_fetch_lan_object_with_stats(
-        &self,
-        blake3_hex: &str,
-        is_tree: bool,
-    ) -> Option<(String, crate::lan::LanChunkFetch)> {
+    fn build_lan_peer_tier(&self, is_tree: bool) -> Option<LanPeerTier> {
         if self.config.lan_peers.is_empty()
             || self
                 .config
@@ -2677,22 +2673,13 @@ impl WorkerRuntime {
         let client = crate::lan::LanPeerClient::new(&self.identity.device_id, keys)
             .ok()?
             .with_peer_keys(self.peer_keys.clone());
-        let lan_tier = LanPeerTier::new(
+        Some(LanPeerTier::new(
             Arc::new(LanClientFetcher::new(client)),
             self.config.lan_peers.clone(),
             is_tree,
             self.lan_circuits.clone(),
             self.cache_tier_metrics.clone(),
-        );
-        lan_tier.fetch_with_peer(blake3_hex).await
-    }
-
-    async fn try_fetch_chunk_from_lan_with_stats(
-        &self,
-        blake3_hex: &str,
-    ) -> Option<(String, crate::lan::LanChunkFetch)> {
-        self.try_fetch_lan_object_with_stats(blake3_hex, false)
-            .await
+        ))
     }
 
     async fn fetch_remote_tree_object(
@@ -2702,32 +2689,23 @@ impl WorkerRuntime {
         job_key: &JobKey,
         tree_digest: CasDigest,
     ) -> Result<FetchedTreeObject, NodeError> {
-        if let Some((peer_id, lan_fetch)) = self
-            .try_fetch_lan_object_with_stats(&tree_digest.blake3_hex, true)
-            .await
+        if let Some(lan_tier) = self.build_lan_peer_tier(true)
+            && let Some((lan_fetch, (tree, dec_dur))) = lan_tier
+                .fetch_verified_with_stats(&tree_digest.blake3_hex, |fetched| {
+                    let dec_start = Instant::now();
+                    let tree = decode_and_verify_tree_object(&fetched.plaintext, &tree_digest)?;
+                    Ok((tree, dec_start.elapsed()))
+                })
+                .await
         {
-            let dec_start = Instant::now();
-            match decode_and_verify_tree_object(&lan_fetch.plaintext, &tree_digest) {
-                Ok(tree) => {
-                    self.lan_circuits.record_success(&peer_id);
-                    let dec_dur = dec_start.elapsed();
-                    return Ok(FetchedTreeObject {
-                        digest: tree_digest,
-                        tree,
-                        encoded: lan_fetch.plaintext,
-                        from_lan: true,
-                        ciphertext_bytes: lan_fetch.ciphertext_bytes,
-                        verify_decrypt_dur: lan_fetch.verify_decrypt_dur + dec_dur,
-                    });
-                }
-                Err(_) => {
-                    // Corrupted LAN tree payload trips the peer's circuit breaker and falls back to Hub.
-                    self.cache_tier_metrics.record_lan_failure();
-                    if self.lan_circuits.record_failure(&peer_id) {
-                        self.cache_tier_metrics.record_lan_circuit_open();
-                    }
-                }
-            }
+            return Ok(FetchedTreeObject {
+                digest: tree_digest,
+                tree,
+                encoded: lan_fetch.plaintext,
+                from_lan: true,
+                ciphertext_bytes: lan_fetch.ciphertext_bytes,
+                verify_decrypt_dur: lan_fetch.verify_decrypt_dur + dec_dur,
+            });
         }
 
         let sealed_bytes = self
@@ -2758,10 +2736,10 @@ impl WorkerRuntime {
         scope_key: &JobKey,
         blake3_hex: String,
     ) -> Result<FetchedChunkObject, NodeError> {
-        if let Some((peer_id, lan_fetch)) =
-            self.try_fetch_chunk_from_lan_with_stats(&blake3_hex).await
+        if let Some(lan_tier) = self.build_lan_peer_tier(false)
+            && let Some((permit, lan_fetch)) = lan_tier.fetch_with_permit(&blake3_hex).await
         {
-            self.lan_circuits.record_success(&peer_id);
+            permit.record_success();
             return Ok(FetchedChunkObject {
                 blake3_hex,
                 plaintext: lan_fetch.plaintext,
@@ -3196,6 +3174,7 @@ impl WorkerRuntime {
                     }) {
                         Some(opened) => {
                             stats.record_local_hit(open_start.elapsed());
+                            self.cache_tier_metrics.record_local_hit(raw.len() as u64);
                             Some(opened)
                         }
                         None => None,
@@ -3217,11 +3196,9 @@ impl WorkerRuntime {
                 let sealed = SealedPayload::from_bytes(&sealed_bytes)?;
                 let opened =
                     parent_key.open_manifest(account_id, scope_job_id, manifest_hex, &sealed)?;
-                stats.record_hub_fetch(
-                    u64::try_from(sealed_bytes.len()).unwrap_or(u64::MAX),
-                    fetch_dur,
-                    dec_start.elapsed(),
-                );
+                let hub_bytes = u64::try_from(sealed_bytes.len()).unwrap_or(u64::MAX);
+                stats.record_hub_fetch(hub_bytes, fetch_dur, dec_start.elapsed());
+                self.cache_tier_metrics.record_hub_fetch(hub_bytes);
                 if (sealed_bytes.len() as u64) <= max_storage_bytes {
                     let write_start = Instant::now();
                     let _ = self.cache.put_unverified_blob(

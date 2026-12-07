@@ -115,6 +115,7 @@ fn build_http_client(base: &str) -> Result<(reqwest::Client, String), NodeError>
         .https_only(!loopback)
         .timeout(HTTP_TIMEOUT)
         .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .pool_max_idle_per_host(32)
         .user_agent(concat!("orbyn-compute-node/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| NodeError::Transport(e.to_string()))?;

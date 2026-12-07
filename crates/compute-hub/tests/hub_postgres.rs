@@ -3500,3 +3500,152 @@ async fn waiting_for_node_v2_shard_ignores_v1_node_and_wakes_only_on_v2_node() {
     let _ = ws_v1_ready.close(None).await;
     let _ = ws_v2_ready.close(None).await;
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres via DATABASE_URL"]
+async fn cas_concurrent_scoped_puts_have_zero_deadlocks_and_exact_quota() {
+    let _guard = db_guard().lock().await;
+    let (url, pool) = setup_clean_db().await;
+    let cas_dir = std::env::temp_dir().join(format!("orbyn-cas-conc-{}", Uuid::new_v4()));
+    let cfg = test_config(url.clone(), cas_dir.clone());
+    let hub = start_hub_with_config(cfg, pool.clone()).await;
+
+    let keys = DeviceKeys::generate().expect("keys");
+    let pubk = keys.public();
+    hub.verifier.insert(
+        "tok-conc",
+        VerifiedSession {
+            account_id: "acct-conc".into(),
+            device_id: "dev-conc".into(),
+            device_state: DeviceState::Trusted,
+            app: Some("compute".into()),
+            signing_key: pubk.signing,
+            agreement_key: pubk.agreement,
+        },
+    );
+
+    // 1. Fire 16 concurrent HTTP PUT /v1/cas/{hash}?scope=job-conc-1 requests for the same account/scope.
+    let client = reqwest::Client::builder()
+        .pool_max_idle_per_host(32)
+        .build()
+        .expect("http client");
+    let payloads: Vec<(String, Vec<u8>)> = (0..16usize)
+        .map(|i| {
+            let data = vec![u8::try_from(i + 1).expect("u8"); 4096 + i * 17];
+            let hex = blake3::hash(&data).to_hex().to_string();
+            (hex, data)
+        })
+        .collect();
+    let expected_total_bytes: i64 = payloads
+        .iter()
+        .map(|(_, d)| i64::try_from(d.len()).expect("i64"))
+        .sum();
+
+    let mut handles = Vec::with_capacity(payloads.len());
+    for (hex, data) in payloads.clone() {
+        let client = client.clone();
+        let url = format!("{}/v1/cas/{hex}?scope=job-conc-1", hub.base_url);
+        handles.push(tokio::spawn(async move {
+            let resp = client
+                .put(url)
+                .bearer_auth("tok-conc")
+                .body(data)
+                .send()
+                .await
+                .expect("put chunk");
+            resp.status()
+        }));
+    }
+    for h in handles {
+        assert_eq!(h.await.expect("join put"), StatusCode::NO_CONTENT);
+    }
+
+    let db_sum: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(size_bytes), 0)::BIGINT FROM cas_scoped_objects
+         WHERE account_id = 'acct-conc' AND scope_id = 'job-conc-1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("query sum");
+    assert_eq!(db_sum, expected_total_bytes);
+
+    for (hex, expected) in &payloads {
+        let got = hub
+            .state
+            .cas
+            .get_chunk_in_scope(&pool, "acct-conc", Some("job-conc-1"), hex)
+            .await
+            .expect("get uploaded chunk");
+        assert_eq!(&got, expected);
+    }
+
+    // 2. Fire 16 concurrent direct `put_chunk_in_scope` calls against a tight quota allowing only 10 chunks.
+    sqlx::query("TRUNCATE cas_objects, cas_scoped_objects")
+        .execute(&pool)
+        .await
+        .expect("truncate cas");
+    let quota_dir = std::env::temp_dir().join(format!("orbyn-cas-quota-{}", Uuid::new_v4()));
+    let chunk_size: usize = 1024;
+    let tight_cas = Arc::new(compute_hub::CasStore::new(
+        quota_dir.clone(),
+        (10 * chunk_size) as u64,
+        Duration::from_secs(3600),
+    ));
+
+    let mut quota_handles = Vec::with_capacity(16);
+    for i in 0..16usize {
+        let cas = tight_cas.clone();
+        let pool = pool.clone();
+        let data = vec![u8::try_from(i + 100).expect("u8"); chunk_size];
+        let hex = blake3::hash(&data).to_hex().to_string();
+        quota_handles.push(tokio::spawn(async move {
+            cas.put_chunk_in_scope(&pool, "acct-quota", Some("job-quota-1"), &hex, &data)
+                .await
+        }));
+    }
+
+    let mut ok_count = 0usize;
+    let mut quota_err_count = 0usize;
+    for h in quota_handles {
+        match h.await.expect("join quota put") {
+            Ok(()) => ok_count += 1,
+            Err(HubError::CasQuotaExceeded) => quota_err_count += 1,
+            Err(other) => panic!("unexpected error under concurrent quota test: {other:?}"),
+        }
+    }
+    assert_eq!(ok_count, 10, "expected exactly 10 chunks accepted");
+    assert_eq!(
+        quota_err_count, 6,
+        "expected exactly 6 chunks rejected with CasQuotaExceeded"
+    );
+
+    let quota_sum: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(size_bytes), 0)::BIGINT FROM cas_scoped_objects
+         WHERE account_id = 'acct-quota' AND scope_id = 'job-quota-1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("query quota sum");
+    assert_eq!(quota_sum, i64::try_from(10 * chunk_size).expect("i64"));
+
+    // Verify no leaked `.tmp-*` files remain in the CAS directory tree.
+    let mut stack = vec![quota_dir.clone()];
+    while let Some(dir) = stack.pop() {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    assert!(
+                        !name.starts_with(".tmp-"),
+                        "leaked temp file in CAS dir: {}",
+                        p.display()
+                    );
+                }
+            }
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&quota_dir);
+}

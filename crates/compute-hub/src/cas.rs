@@ -238,18 +238,38 @@ impl CasStore {
         let size_i64 = i64::try_from(bytes.len())
             .map_err(|_| HubError::PayloadTooLarge("CAS chunk exceeds maximum size."))?;
 
-        let mut tx = pool.begin().await?;
-        // Serialize quota accounting across concurrent uploads via an advisory transaction lock.
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('compute_cas_quota'))")
-            .execute(&mut *tx)
-            .await?;
+        // Prepare and fsync the temp file before acquiring the Postgres quota lock so concurrent
+        // uploads perform disk I/O in parallel and hold the advisory lock only for metadata checks.
+        let dest = self.object_path(account_id, scope, blake3_hex);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).await?;
+        }
+        let tmp_name = format!(".tmp-{blake3_hex}-{}", Uuid::new_v4());
+        let tmp_path = dest.with_file_name(tmp_name);
+        let write_result: std::io::Result<()> = async {
+            let mut file = fs::File::create(&tmp_path).await?;
+            file.write_all(bytes).await?;
+            file.sync_all().await?;
+            Ok(())
+        }
+        .await;
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp_path).await;
+            return Err(HubError::Io(err));
+        }
 
-        let existing_size: Option<i64> =
-            match scope {
+        let db_result: Result<(), HubError> = async {
+            let mut tx = pool.begin().await?;
+            // Serialize quota accounting across concurrent uploads via an advisory transaction lock.
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext('compute_cas_quota'))")
+                .execute(&mut *tx)
+                .await?;
+
+            let existing_size: Option<i64> = match scope {
                 Some(scope_id) => {
                     sqlx::query_scalar(
                         "SELECT size_bytes FROM cas_scoped_objects
-                     WHERE account_id = $1 AND scope_id = $2 AND blake3_hash = $3",
+                         WHERE account_id = $1 AND scope_id = $2 AND blake3_hash = $3",
                     )
                     .bind(account_id)
                     .bind(scope_id)
@@ -266,83 +286,77 @@ impl CasStore {
                 .await?,
             };
 
-        let total_used: i64 = sqlx::query_scalar(
-            "SELECT (
-                 COALESCE((SELECT SUM(size_bytes) FROM cas_objects), 0)
-                 + COALESCE((SELECT SUM(size_bytes) FROM cas_scoped_objects), 0)
-             )::BIGINT",
-        )
-        .fetch_one(&mut *tx)
-        .await?;
+            let total_used: i64 = sqlx::query_scalar(
+                "SELECT (
+                     COALESCE((SELECT SUM(size_bytes) FROM cas_objects), 0)
+                     + COALESCE((SELECT SUM(size_bytes) FROM cas_scoped_objects), 0)
+                 )::BIGINT",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
 
-        let existing_u64 = existing_size
-            .and_then(|v| u64::try_from(v).ok())
-            .unwrap_or(0);
-        let total_u64 = u64::try_from(total_used).unwrap_or(0);
-        let projected = total_u64
-            .saturating_sub(existing_u64)
-            .saturating_add(bytes.len() as u64);
-        if projected > self.max_bytes {
-            return Err(HubError::CasQuotaExceeded);
-        }
+            let existing_u64 = existing_size
+                .and_then(|v| u64::try_from(v).ok())
+                .unwrap_or(0);
+            let total_u64 = u64::try_from(total_used).unwrap_or(0);
+            let projected = total_u64
+                .saturating_sub(existing_u64)
+                .saturating_add(bytes.len() as u64);
+            if projected > self.max_bytes {
+                return Err(HubError::CasQuotaExceeded);
+            }
 
-        let dest = self.object_path(account_id, scope, blake3_hex);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).await?;
+            fs::rename(&tmp_path, &dest).await.map_err(HubError::Io)?;
+
+            let disk_path = dest.to_string_lossy().into_owned();
+            let expiry = self.next_expiry();
+            match scope {
+                Some(scope_id) => {
+                    sqlx::query(
+                        "INSERT INTO cas_scoped_objects (account_id, scope_id, blake3_hash, size_bytes, expires_at, disk_path)
+                         VALUES ($1, $2, $3, $4, $5, $6)
+                         ON CONFLICT (account_id, scope_id, blake3_hash) DO UPDATE
+                         SET size_bytes = EXCLUDED.size_bytes,
+                             expires_at = EXCLUDED.expires_at,
+                             disk_path = EXCLUDED.disk_path",
+                    )
+                    .bind(account_id)
+                    .bind(scope_id)
+                    .bind(blake3_hex)
+                    .bind(size_i64)
+                    .bind(expiry)
+                    .bind(disk_path)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                None => {
+                    sqlx::query(
+                        "INSERT INTO cas_objects (account_id, blake3_hash, size_bytes, expires_at, disk_path)
+                         VALUES ($1, $2, $3, $4, $5)
+                         ON CONFLICT (account_id, blake3_hash) DO UPDATE
+                         SET size_bytes = EXCLUDED.size_bytes,
+                             expires_at = EXCLUDED.expires_at,
+                             disk_path = EXCLUDED.disk_path",
+                    )
+                    .bind(account_id)
+                    .bind(blake3_hex)
+                    .bind(size_i64)
+                    .bind(expiry)
+                    .bind(disk_path)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
+
+            tx.commit().await?;
+            Ok(())
         }
-        let tmp_name = format!(".tmp-{blake3_hex}-{}", Uuid::new_v4());
-        let tmp_path = dest.with_file_name(tmp_name);
-        {
-            let mut file = fs::File::create(&tmp_path).await?;
-            file.write_all(bytes).await?;
-            file.sync_all().await?;
-        }
-        if let Err(err) = fs::rename(&tmp_path, &dest).await {
+        .await;
+
+        if let Err(err) = db_result {
             let _ = fs::remove_file(&tmp_path).await;
-            return Err(HubError::Io(err));
+            return Err(err);
         }
-
-        let disk_path = dest.to_string_lossy().into_owned();
-        let expiry = self.next_expiry();
-        match scope {
-            Some(scope_id) => {
-                sqlx::query(
-                    "INSERT INTO cas_scoped_objects (account_id, scope_id, blake3_hash, size_bytes, expires_at, disk_path)
-                     VALUES ($1, $2, $3, $4, $5, $6)
-                     ON CONFLICT (account_id, scope_id, blake3_hash) DO UPDATE
-                     SET size_bytes = EXCLUDED.size_bytes,
-                         expires_at = EXCLUDED.expires_at,
-                         disk_path = EXCLUDED.disk_path",
-                )
-                .bind(account_id)
-                .bind(scope_id)
-                .bind(blake3_hex)
-                .bind(size_i64)
-                .bind(expiry)
-                .bind(disk_path)
-                .execute(&mut *tx)
-                .await?;
-            }
-            None => {
-                sqlx::query(
-                    "INSERT INTO cas_objects (account_id, blake3_hash, size_bytes, expires_at, disk_path)
-                     VALUES ($1, $2, $3, $4, $5)
-                     ON CONFLICT (account_id, blake3_hash) DO UPDATE
-                     SET size_bytes = EXCLUDED.size_bytes,
-                         expires_at = EXCLUDED.expires_at,
-                         disk_path = EXCLUDED.disk_path",
-                )
-                .bind(account_id)
-                .bind(blake3_hex)
-                .bind(size_i64)
-                .bind(expiry)
-                .bind(disk_path)
-                .execute(&mut *tx)
-                .await?;
-            }
-        }
-
-        tx.commit().await?;
         Ok(())
     }
 

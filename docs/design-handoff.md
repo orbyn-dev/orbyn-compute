@@ -112,7 +112,7 @@ Built from the same Vite bundle (`npm --prefix desktop run build:web` -> `deskto
 ## 5. Design Tokens (`desktop/src/styles/tokens.css`)
 
 - **Themes (`:root[data-theme="light" | "dark" | "dim"]`):**
-  - **Light:** `--bg: #f6f6f6`, `--main: #ffffff`, `--raise: rgba(0,0,0,0.035)`, `--sel: rgba(0,0,0,0.065)`, `--btn: #111111`, `--btnt: #ffffff`, `--green: #16a34a`, `--amber: #c2710a`, `--red: #d42a2a`, `--blue: #2563eb`.
+  - **Light:** `--bg: #f6f6f6`, `--main: #ffffff`, `--raise: rgba(0,0,0,0.035)`, `--sel: rgba(0,0,0,0.065)`, `--btn: #111111`, `--btnt: #ffffff`, `--green: #16a34a`, `--amber: #c2710a`, `--amber-text: #8f5004`, `--red: #c22020`, `--blue: #2563eb`.
   - **Dark:** `--bg: #000000`, `--main: #0a0a0a`, `--raise: rgba(255,255,255,0.05)`, `--sel: rgba(255,255,255,0.085)`, `--btn: #ffffff`, `--btnt: #000000`, `--green: #4ade80`, `--amber: #fbbf24`, `--red: #f05252`, `--blue: #60a5fa`.
   - **Dim:** `--bg: #101010`, `--main: #161616`, `--raise: rgba(255,255,255,0.04)`, `--sel: rgba(255,255,255,0.08)`, `--btn: #f2f2f2`, `--btnt: #101010`, `--green: hsl(142 62% 56%)`, `--amber: hsl(40 78% 63%)`, `--red: hsl(4 82% 67%)`, `--blue: hsl(214 82% 66%)`.
 - **Typography:** `--sans: "Geist Variable", "Geist", system-ui, ...` and `--mono: "JetBrains Mono", ui-monospace, ...` with `tabular-nums` on telemetry/KPIs; scale `--fs-10-5` (`10.5px`) through `--fs-22` (`22px`).

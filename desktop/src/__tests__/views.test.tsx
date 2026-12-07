@@ -2610,4 +2610,62 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     expect(await screen.findByText(/Email verified!/i)).toBeInTheDocument();
     expect(screen.getByText("staging-box")).toBeInTheDocument();
   });
+
+  it("collapses sidebar into a narrow overlay drawer on <= 767px viewports and restores focus on close", async () => {
+    const origMatchMedia = window.matchMedia;
+    const listeners = new Set<(ev: MediaQueryListEvent) => void>();
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      writable: true,
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: query.includes("767px"),
+        media: query,
+        addEventListener: (_: string, cb: (ev: MediaQueryListEvent) => void) => listeners.add(cb),
+        removeEventListener: (_: string, cb: (ev: MediaQueryListEvent) => void) =>
+          listeners.delete(cb),
+      })),
+    });
+
+    try {
+      const bridgeApi = makeMockBridge();
+      const { container } = render(<App bridgeApi={bridgeApi} />);
+
+      const appShell = container.querySelector(".app") as HTMLElement;
+      expect(appShell).toHaveClass("side-narrow", "side-hidden");
+
+      const toggleBtn = screen.getByRole("button", { name: "Toggle sidebar" });
+      expect(toggleBtn).toHaveAttribute("aria-expanded", "false");
+
+      // Opening drawer reveals overlay backdrop and nav.
+      await userEvent.click(toggleBtn);
+      expect(appShell).not.toHaveClass("side-hidden");
+      expect(toggleBtn).toHaveAttribute("aria-expanded", "true");
+      expect(container.querySelector(".side-backdrop")).toBeInTheDocument();
+
+      // Escape closes drawer and returns focus to toggle button.
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(appShell).toHaveClass("side-hidden");
+      expect(container.querySelector(".side-backdrop")).not.toBeInTheDocument();
+      expect(document.activeElement).toBe(toggleBtn);
+
+      // Re-opening and clicking backdrop also closes and returns focus.
+      await userEvent.click(toggleBtn);
+      const backdrop = container.querySelector(".side-backdrop") as HTMLElement;
+      await userEvent.click(backdrop);
+      expect(appShell).toHaveClass("side-hidden");
+      expect(document.activeElement).toBe(toggleBtn);
+
+      // Selecting a nav item closes the drawer automatically.
+      await userEvent.click(toggleBtn);
+      await userEvent.click(screen.getByRole("button", { name: /^Fleet$/i }));
+      expect(appShell).toHaveClass("side-hidden");
+      expect(await screen.findByRole("heading", { level: 1, name: "Fleet" })).toBeInTheDocument();
+    } finally {
+      Object.defineProperty(window, "matchMedia", {
+        configurable: true,
+        writable: true,
+        value: origMatchMedia,
+      });
+    }
+  });
 });

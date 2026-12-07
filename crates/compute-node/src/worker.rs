@@ -958,6 +958,11 @@ async fn upload_single_cas_item<'a>(
     }
 }
 
+/// Uploads missing CAS chunks and tree objects with bounded concurrency (`1..=32`).
+///
+/// Timing semantics: `upload_wall_dur` records the wall-clock span of the concurrent upload
+/// batch (so `SubmitSyncStats::upload_ms` reflects actual elapsed transfer time rather than the
+/// sum of overlapping per-object durations), while `seal_dur` sums per-object sealing work.
 async fn upload_cas_items_bounded<'a>(
     account_id: &'a str,
     job_id: &'a str,
@@ -997,6 +1002,9 @@ async fn upload_cas_items_bounded<'a>(
 }
 
 /// Builds, encrypts, and uploads v2 workspace trees + chunks while recording [`SubmitSyncStats`].
+///
+/// Missing objects are uploaded concurrently up to [`cas_upload_concurrency()`]; `upload_ms`
+/// measures the wall-clock duration of `/v1/cas/missing` plus the concurrent upload batch.
 pub async fn prepare_and_upload_job_with_stats(
     job: &JobSpec,
     submitter_keys: &DeviceKeys,
@@ -2327,6 +2335,17 @@ impl WorkerRuntime {
         });
     }
 
+    async fn wait_for_cancel_true(cancel_rx: &mut watch::Receiver<bool>) {
+        loop {
+            if *cancel_rx.borrow_and_update() {
+                return;
+            }
+            if cancel_rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn execute_leased_shard(
         &self,
@@ -2391,97 +2410,107 @@ impl WorkerRuntime {
 
         let mut pinned_hashes = Vec::new();
         let mut mat_acc = MaterializeStatsAccumulator::new();
-        let stage_res = async {
-            // 2. Open and verify manifest (v2 CAS TreeObject walk or v1 inline MerkleManifest).
-            let manifest = if let Some(mref) = manifest_ref {
-                if mref.version != MANIFEST_VERSION_V2 {
-                    return Err(NodeError::InvalidInput(format!(
-                        "unsupported manifest version {}",
-                        mref.version
-                    )));
-                }
-                if let Some(digest) = job.manifest_digest.as_ref()
-                    && digest.blake3_hex != mref.root_tree.blake3_hex
-                {
-                    return Err(CasIntegrityError::DigestMismatch {
-                        expected: digest.blake3_hex.clone(),
-                        actual: mref.root_tree.blake3_hex.clone(),
+        let mut stage_cancel_rx = cancel_rx.clone();
+        let stage_res: Option<Result<EncryptedShardCommand, NodeError>> = if *stage_cancel_rx
+            .borrow()
+        {
+            None
+        } else {
+            let stage_fut = async {
+                // 2. Open and verify manifest (v2 CAS TreeObject walk or v1 inline MerkleManifest).
+                let manifest = if let Some(mref) = manifest_ref {
+                    if mref.version != MANIFEST_VERSION_V2 {
+                        return Err(NodeError::InvalidInput(format!(
+                            "unsupported manifest version {}",
+                            mref.version
+                        )));
                     }
-                    .into());
-                }
-                self.resolve_v2_tree_manifest(
-                    &job.account_id,
-                    &job.job_id,
-                    &job_key,
-                    &mref.root_tree,
-                    policy.ceiling.max_storage_bytes,
-                    &mut pinned_hashes,
-                    &mut mat_acc,
-                )
-                .await?
-            } else {
-                let manifest_digest = job
-                    .manifest_digest
-                    .as_ref()
-                    .ok_or_else(|| NodeError::InvalidInput("job missing manifest_digest".into()))?;
-                let sealed_manifest_bytes = B64
-                    .decode(sealed_manifest_b64)
-                    .map_err(|_| NodeError::InvalidInput("invalid sealed_manifest_b64".into()))?;
-                let dec_start = Instant::now();
-                let sealed_manifest = SealedPayload::from_bytes(&sealed_manifest_bytes)?;
-                let opened = job_key.open_manifest(
-                    &job.account_id,
-                    &job.job_id,
-                    &manifest_digest.blake3_hex,
-                    &sealed_manifest,
-                )?;
-                mat_acc.record_verify_decrypt(dec_start.elapsed());
-                if (sealed_manifest_bytes.len() as u64) <= policy.ceiling.max_storage_bytes {
-                    let write_start = Instant::now();
-                    let _ = self.cache.put_unverified_blob(
-                        &manifest_digest.blake3_hex,
-                        &sealed_manifest_bytes,
+                    if let Some(digest) = job.manifest_digest.as_ref()
+                        && digest.blake3_hex != mref.root_tree.blake3_hex
+                    {
+                        return Err(CasIntegrityError::DigestMismatch {
+                            expected: digest.blake3_hex.clone(),
+                            actual: mref.root_tree.blake3_hex.clone(),
+                        }
+                        .into());
+                    }
+                    self.resolve_v2_tree_manifest(
+                        &job.account_id,
+                        &job.job_id,
+                        &job_key,
+                        &mref.root_tree,
                         policy.ceiling.max_storage_bytes,
-                    );
-                    mat_acc.record_write(write_start.elapsed());
-                }
-                opened
-            };
+                        &mut pinned_hashes,
+                        &mut mat_acc,
+                    )
+                    .await?
+                } else {
+                    let manifest_digest = job.manifest_digest.as_ref().ok_or_else(|| {
+                        NodeError::InvalidInput("job missing manifest_digest".into())
+                    })?;
+                    let sealed_manifest_bytes = B64.decode(sealed_manifest_b64).map_err(|_| {
+                        NodeError::InvalidInput("invalid sealed_manifest_b64".into())
+                    })?;
+                    let dec_start = Instant::now();
+                    let sealed_manifest = SealedPayload::from_bytes(&sealed_manifest_bytes)?;
+                    let opened = job_key.open_manifest(
+                        &job.account_id,
+                        &job.job_id,
+                        &manifest_digest.blake3_hex,
+                        &sealed_manifest,
+                    )?;
+                    mat_acc.record_verify_decrypt(dec_start.elapsed());
+                    if (sealed_manifest_bytes.len() as u64) <= policy.ceiling.max_storage_bytes {
+                        let write_start = Instant::now();
+                        let _ = self.cache.put_unverified_blob(
+                            &manifest_digest.blake3_hex,
+                            &sealed_manifest_bytes,
+                            policy.ceiling.max_storage_bytes,
+                        );
+                        mat_acc.record_write(write_start.elapsed());
+                    }
+                    opened
+                };
 
-            // 3. Stage workspace + parent DAG outputs in isolated directory and pin CAS chunks.
-            let cmd = self
-                .stage_manifest(
-                    &job.account_id,
-                    &job.job_id,
-                    &shard.shard_id,
-                    &job_key,
-                    &manifest,
-                    &workspace_dir,
-                    policy.ceiling.max_storage_bytes,
-                    &mut pinned_hashes,
-                    &mut mat_acc,
-                )
-                .await?;
-            if !parent_outputs.is_empty() {
-                self.stage_parent_outputs(
-                    &device_keys,
-                    &job.account_id,
-                    &job.job_id,
-                    &job_key,
-                    parent_outputs,
-                    &workspace_dir,
-                    policy.ceiling.max_storage_bytes,
-                    &mut pinned_hashes,
-                    &mut mat_acc,
-                )
-                .await?;
+                // 3. Stage workspace + parent DAG outputs in isolated directory and pin CAS chunks.
+                let cmd = self
+                    .stage_manifest(
+                        &job.account_id,
+                        &job.job_id,
+                        &shard.shard_id,
+                        &job_key,
+                        &manifest,
+                        &workspace_dir,
+                        policy.ceiling.max_storage_bytes,
+                        &mut pinned_hashes,
+                        &mut mat_acc,
+                    )
+                    .await?;
+                if !parent_outputs.is_empty() {
+                    self.stage_parent_outputs(
+                        &device_keys,
+                        &job.account_id,
+                        &job.job_id,
+                        &job_key,
+                        parent_outputs,
+                        &workspace_dir,
+                        policy.ceiling.max_storage_bytes,
+                        &mut pinned_hashes,
+                        &mut mat_acc,
+                    )
+                    .await?;
+                }
+                Ok::<EncryptedShardCommand, NodeError>(cmd)
+            };
+            tokio::select! {
+                biased;
+                _ = Self::wait_for_cancel_true(&mut stage_cancel_rx) => None,
+                res = stage_fut => Some(res),
             }
-            Ok::<EncryptedShardCommand, NodeError>(cmd)
-        }
-        .await;
+        };
 
         let exec_cmd = match stage_res {
-            Ok(cmd) => {
+            Some(Ok(cmd)) => {
                 let mat_stats = mat_acc.finish();
                 emit_materialize_sync_stats(
                     &lease.job_id,
@@ -2491,12 +2520,19 @@ impl WorkerRuntime {
                 );
                 cmd
             }
-            Err(err) => {
+            Some(Err(err)) => {
                 for h in pinned_hashes {
                     let _ = self.cache.unpin(&h);
                 }
                 let _ = std::fs::remove_dir_all(&workspace_dir);
                 return Err(err);
+            }
+            None => {
+                for h in pinned_hashes {
+                    let _ = self.cache.unpin(&h);
+                }
+                let _ = std::fs::remove_dir_all(&workspace_dir);
+                return Ok(LeaseExecutionOutcome::Cancelled);
             }
         };
 
@@ -2733,6 +2769,9 @@ impl WorkerRuntime {
         })
     }
 
+    /// Walks a v2 `TreeObject` hierarchy level-by-level (BFS), fetching uncached trees per level
+    /// with bounded concurrency (`cas_fetch_concurrency()`). `MaterializeSyncStats::fetch_ms`
+    /// accumulates the wall-clock duration of each concurrent remote-fetch batch.
     #[allow(clippy::too_many_arguments)]
     async fn resolve_v2_tree_manifest(
         &self,
@@ -2760,8 +2799,25 @@ impl WorkerRuntime {
             }
 
             let mut next_level: Vec<CasDigest> = Vec::new();
+            let mut next_level_seen: HashMap<String, u64> = HashMap::new();
             let mut to_fetch_remote: Vec<CasDigest> = Vec::new();
             let mut level_seen: HashMap<String, u64> = HashMap::new();
+
+            let mut enqueue_child = |child_digest: CasDigest| -> Result<(), NodeError> {
+                if let Some(&seen_size) = next_level_seen.get(&child_digest.blake3_hex) {
+                    if child_digest.size_bytes != seen_size {
+                        return Err(CasIntegrityError::TotalBytesMismatch {
+                            expected: seen_size,
+                            actual: child_digest.size_bytes,
+                        }
+                        .into());
+                    }
+                    return Ok(());
+                }
+                next_level_seen.insert(child_digest.blake3_hex.clone(), child_digest.size_bytes);
+                next_level.push(child_digest);
+                Ok(())
+            };
 
             for digest in current_level {
                 if let Some((_, cached_len)) = tree_cache.get(&digest.blake3_hex) {
@@ -2818,7 +2874,7 @@ impl WorkerRuntime {
                                 .tree
                                 .clone()
                                 .ok_or(CasIntegrityError::InvalidManifestEncoding)?;
-                            next_level.push(child_digest);
+                            enqueue_child(child_digest)?;
                         }
                     }
                     tree_cache.insert(digest.blake3_hex, (tree, raw.len() as u64));
@@ -2828,6 +2884,8 @@ impl WorkerRuntime {
             }
 
             if !to_fetch_remote.is_empty() {
+                // Wall-clock span of this level's concurrent remote-fetch batch (recorded once
+                // below rather than summing overlapping per-tree fetch durations).
                 let fetch_batch_start = Instant::now();
                 let mut stream = futures_util::stream::iter(to_fetch_remote)
                     .map(|digest| {
@@ -2867,7 +2925,7 @@ impl WorkerRuntime {
                                 .tree
                                 .clone()
                                 .ok_or(CasIntegrityError::InvalidManifestEncoding)?;
-                            next_level.push(child_digest);
+                            enqueue_child(child_digest)?;
                         }
                     }
                     tree_cache.insert(
@@ -2889,6 +2947,9 @@ impl WorkerRuntime {
         Ok(manifest)
     }
 
+    /// Prefetches uncached chunks with bounded concurrency (`cas_fetch_concurrency()`), then writes
+    /// verified files to `target_dir`. `MaterializeSyncStats::fetch_ms` records the wall-clock
+    /// duration of the concurrent prefetch batch.
     #[allow(clippy::too_many_arguments)]
     async fn materialize_manifest_entries(
         &self,
@@ -2902,9 +2963,17 @@ impl WorkerRuntime {
         command_spec_path: Option<&str>,
         stats: &mut MaterializeStatsAccumulator,
     ) -> Result<Option<EncryptedShardCommand>, NodeError> {
+        let is_skipped_sibling_cmd = |path: &str| {
+            command_spec_path
+                .is_some_and(|cmd_path| path != cmd_path && path.starts_with(".orbyn/shards/"))
+        };
+
         let mut missing_chunks: Vec<String> = Vec::new();
         let mut missing_seen: HashSet<String> = HashSet::new();
         for entry in &manifest.entries {
+            if is_skipped_sibling_cmd(&entry.path) {
+                continue;
+            }
             for chunk_digest in &entry.chunks {
                 self.cache.pin(&chunk_digest.blake3_hex)?;
                 pinned_hashes.push(chunk_digest.blake3_hex.clone());
@@ -2918,6 +2987,7 @@ impl WorkerRuntime {
 
         if !missing_chunks.is_empty() {
             let concurrency = cas_fetch_concurrency();
+            // Wall-clock span of the concurrent missing-chunk prefetch batch.
             let fetch_batch_start = Instant::now();
             let mut stream = futures_util::stream::iter(missing_chunks)
                 .map(|hash| {
@@ -2959,6 +3029,9 @@ impl WorkerRuntime {
         let mut command_spec: Option<EncryptedShardCommand> = None;
 
         for entry in &manifest.entries {
+            if is_skipped_sibling_cmd(&entry.path) {
+                continue;
+            }
             let mut chunk_bufs: Vec<Vec<u8>> = Vec::with_capacity(entry.chunks.len());
             for chunk_digest in &entry.chunks {
                 let (plaintext, _read_dur, verify_dur) =
@@ -2979,9 +3052,6 @@ impl WorkerRuntime {
                 }
                 command_spec = Some(serde_json::from_slice(&combined)?);
                 stats.record_verify_decrypt(dec_start.elapsed());
-                continue;
-            }
-            if command_spec_path.is_some() && entry.path.starts_with(".orbyn/shards/") {
                 continue;
             }
 
@@ -7389,6 +7459,7 @@ mod tests {
         get_delay: Duration,
         fail_on_put_call: Option<usize>,
         put_calls: std::sync::atomic::AtomicUsize,
+        get_calls: std::sync::atomic::AtomicUsize,
         put_in_flight: std::sync::atomic::AtomicUsize,
         max_put_in_flight: std::sync::atomic::AtomicUsize,
         get_in_flight: std::sync::atomic::AtomicUsize,
@@ -7404,6 +7475,7 @@ mod tests {
                 get_delay,
                 fail_on_put_call,
                 put_calls: std::sync::atomic::AtomicUsize::new(0),
+                get_calls: std::sync::atomic::AtomicUsize::new(0),
                 put_in_flight: std::sync::atomic::AtomicUsize::new(0),
                 max_put_in_flight: std::sync::atomic::AtomicUsize::new(0),
                 get_in_flight: std::sync::atomic::AtomicUsize::new(0),
@@ -7465,6 +7537,7 @@ mod tests {
             blake3_hex: &'a str,
         ) -> BoxFuture<'a, Result<Vec<u8>, NodeError>> {
             Box::pin(async move {
+                self.get_calls.fetch_add(1, Ordering::SeqCst);
                 Self::update_max(&self.get_in_flight, &self.max_get_in_flight);
                 if !self.get_delay.is_zero() {
                     tokio::time::sleep(self.get_delay).await;
@@ -7611,14 +7684,24 @@ mod tests {
             }],
             ..JobSpec::default()
         };
-        let cmds = HashMap::from([(
-            "s0".to_string(),
-            EncryptedShardCommand {
-                image: None,
-                command: vec!["true".into()],
-                env: vec![],
-            },
-        )]);
+        let cmds = HashMap::from([
+            (
+                "s0".to_string(),
+                EncryptedShardCommand {
+                    image: None,
+                    command: vec!["true".into()],
+                    env: vec![],
+                },
+            ),
+            (
+                "s1".to_string(),
+                EncryptedShardCommand {
+                    image: None,
+                    command: vec!["echo".into(), "sibling-shard-only".into()],
+                    env: vec![],
+                },
+            ),
+        ]);
 
         let cas = Arc::new(ConcurrentTrackingCas::new(
             Duration::ZERO,
@@ -7705,13 +7788,175 @@ mod tests {
 
         let mat_stats = acc.finish();
         assert_eq!(mat_stats.trees_hub_fetched, upload_stats.trees_total);
-        assert_eq!(mat_stats.chunks_hub_fetched, upload_stats.chunks_total);
+        // Sibling shard `s1` command chunk must be skipped during `s0` staging (N2).
+        assert_eq!(mat_stats.chunks_hub_fetched, upload_stats.chunks_total - 1);
         assert_eq!(mat_stats.chunks_local_hit, 0);
 
         for (rel, expected) in &file_storage {
             let actual = std::fs::read(ws.join(rel)).expect("read materialized file");
             assert_eq!(&actual, expected);
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn parallel_cas_staging_cancellation_aborts_fetches_and_cleans_up() {
+        let dir = std::env::temp_dir().join(format!("orbyn-par-cancel-{}", Uuid::new_v4()));
+        let sub_keys = DeviceKeys::generate().expect("sub keys");
+        let worker_keys = DeviceKeys::generate().expect("worker keys");
+        let recipients = vec![("node-1".to_string(), worker_keys.public())];
+
+        let mut file_storage: Vec<(String, Vec<u8>)> = Vec::new();
+        for dir_idx in 0..4 {
+            for file_idx in 0..5 {
+                file_storage.push((
+                    format!("dir{dir_idx}/f{file_idx}.txt"),
+                    format!("cancel-payload-{dir_idx}-{file_idx}").into_bytes(),
+                ));
+            }
+        }
+        let inputs: Vec<ManifestInputFile<'_>> = file_storage
+            .iter()
+            .map(|(path, data)| ManifestInputFile {
+                path,
+                executable: false,
+                data,
+            })
+            .collect();
+
+        let job = JobSpec {
+            job_id: "job-par-cancel".into(),
+            account_id: "acct-par".into(),
+            submitter_device_id: "sub-1".into(),
+            shards: vec![ShardSpec {
+                shard_id: "s0".into(),
+                ..ShardSpec::default()
+            }],
+            ..JobSpec::default()
+        };
+        let cmds = HashMap::from([(
+            "s0".to_string(),
+            EncryptedShardCommand {
+                image: None,
+                command: vec!["true".into()],
+                env: vec![],
+            },
+        )]);
+
+        let cas = Arc::new(ConcurrentTrackingCas::new(
+            Duration::ZERO,
+            Duration::from_millis(150),
+            None,
+        ));
+        let (req, _job_key, upload_stats) = prepare_and_upload_job_with_stats_and_concurrency(
+            &job,
+            &sub_keys,
+            &recipients,
+            &inputs,
+            &cmds,
+            cas.as_ref(),
+            4,
+        )
+        .await
+        .expect("upload v2");
+
+        let w_dir = dir.join("worker");
+        let cache = CasStore::open(w_dir.join("cas")).expect("open cache");
+        let mut pol = crate::policy::default_policy(w_dir.to_string_lossy().into_owned());
+        pol.role = DeviceRole::Node;
+        pol.sharing_enabled = true;
+        pol.ceiling.max_storage_bytes = 100 * 1024 * 1024;
+        pol.active_budget.sharing_enabled = true;
+        pol.active_budget.max_storage_bytes = 100 * 1024 * 1024;
+        let policy = PolicyManager::from_policy(w_dir.join("policy.toml"), pol).expect("policy");
+        let resolver = Arc::new(StaticPeerResolver::from_public_keys([(
+            "sub-1".to_string(),
+            sub_keys.public(),
+        )]));
+        let runtime = WorkerRuntime::new(
+            test_identity(&worker_keys, "https://compute.orbyn.dev"),
+            policy,
+            cache,
+            cas.clone(),
+            resolver,
+            Arc::new(FakeRunner::new(FakeRunPlan::default())),
+            WorkerConfig::default(),
+            w_dir.join("work"),
+        );
+
+        let lease = LeaseGrant {
+            lease_id: 99,
+            job_id: req.job.job_id.clone(),
+            shard_id: "s0".into(),
+            device_id: "node-1".into(),
+            attempt: 1,
+            ttl_secs: 30,
+            issued_at_unix_ms: now_unix_ms(),
+            expires_at_unix_ms: now_unix_ms() + 30_000,
+        };
+        let workspace_dir = runtime.workspace_root.join("job-par-cancel-s0-99");
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+
+        let rt_clone = runtime.clone();
+        let req_clone = req.clone();
+        let lease_clone = lease.clone();
+        let handle = tokio::spawn(async move {
+            rt_clone
+                .execute_leased_shard(
+                    &lease_clone,
+                    &req_clone.job,
+                    &req_clone.job.shards[0],
+                    &req_clone.wrapped_keys[0],
+                    &req_clone.sealed_manifest,
+                    req_clone.manifest.as_ref(),
+                    &[],
+                    cancel_rx,
+                )
+                .await
+        });
+
+        // Wait until concurrent CAS fetches are actively in-flight, then cancel the lease.
+        for _ in 0..100 {
+            if cas.get_in_flight.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            cas.get_in_flight.load(Ordering::SeqCst) > 0,
+            "expected CAS fetch to be in-flight before cancellation"
+        );
+        cancel_tx.send(true).expect("send cancel");
+
+        let outcome = handle
+            .await
+            .expect("join execute_leased_shard")
+            .expect("cancelled lease returns Ok");
+        assert!(matches!(outcome, LeaseExecutionOutcome::Cancelled));
+        assert!(
+            !workspace_dir.exists(),
+            "workspace_dir must be removed on staging cancellation"
+        );
+
+        // Verify all hashes pinned before cancellation were unpinned (prune evicts all blobs).
+        let _ = runtime
+            .cache
+            .prune(Some(u64::MAX), 0, u64::MAX)
+            .expect("prune cache");
+        let status = runtime.cache.status(0, 0).expect("cache status");
+        assert_eq!(
+            status.blob_count, 0,
+            "all pinned hashes must be unpinned on staging cancellation"
+        );
+
+        let total_objects =
+            usize::try_from(upload_stats.trees_total + upload_stats.chunks_total).unwrap_or(0);
+        let fetched = cas.get_calls.load(Ordering::SeqCst);
+        assert!(
+            fetched < total_objects,
+            "expected staging cancellation to abort before fetching all {total_objects} objects, fetched {fetched}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

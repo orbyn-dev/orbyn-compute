@@ -3649,3 +3649,101 @@ async fn cas_concurrent_scoped_puts_have_zero_deadlocks_and_exact_quota() {
 
     let _ = std::fs::remove_dir_all(&quota_dir);
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres via DATABASE_URL"]
+async fn cas_dropped_put_future_cleans_up_temp_file() {
+    let _guard = db_guard().lock().await;
+    let (_url, pool) = setup_clean_db().await;
+    let cas_dir = std::env::temp_dir().join(format!("orbyn-cas-abort-{}", Uuid::new_v4()));
+    let cas = Arc::new(compute_hub::CasStore::new(
+        cas_dir.clone(),
+        10 * 1024 * 1024,
+        Duration::from_secs(3600),
+    ));
+
+    // Hold the quota advisory lock on a separate transaction so `put_chunk_in_scope` writes and
+    // fsyncs its `.tmp-*` file and then blocks awaiting the lock.
+    let mut blocker_tx = pool.begin().await.expect("begin blocker tx");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('compute_cas_quota'))")
+        .execute(&mut *blocker_tx)
+        .await
+        .expect("acquire advisory lock");
+
+    let data = vec![0x5Au8; 4096];
+    let hex = blake3::hash(&data).to_hex().to_string();
+    let cas_clone = cas.clone();
+    let pool_clone = pool.clone();
+    let hex_clone = hex.clone();
+    let put_handle = tokio::spawn(async move {
+        cas_clone
+            .put_chunk_in_scope(
+                &pool_clone,
+                "acct-abort",
+                Some("job-abort"),
+                &hex_clone,
+                &data,
+            )
+            .await
+    });
+
+    // Wait until the `.tmp-*` file appears on disk, confirming the future is suspended mid-flight.
+    let mut saw_tmp = false;
+    for _ in 0..100 {
+        let mut stack = vec![cas_dir.clone()];
+        while let Some(dir) = stack.pop() {
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if let Some(name) = p.file_name().and_then(|n| n.to_str())
+                        && name.starts_with(".tmp-")
+                    {
+                        saw_tmp = true;
+                    }
+                }
+            }
+        }
+        if saw_tmp {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        saw_tmp,
+        "expected put_chunk_in_scope to create .tmp-* file before blocking on advisory lock"
+    );
+
+    // Abort/drop the in-flight `put_chunk_in_scope` future and wait for cancellation to complete.
+    put_handle.abort();
+    let join_err = put_handle.await.expect_err("task should be aborted");
+    assert!(join_err.is_cancelled());
+
+    blocker_tx.rollback().await.expect("rollback blocker tx");
+
+    // Verify zero `.tmp-*` files remain and no uncommitted destination object exists.
+    let mut stack = vec![cas_dir.clone()];
+    while let Some(dir) = stack.pop() {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    assert!(
+                        !name.starts_with(".tmp-"),
+                        "leaked temp file after dropped put future: {}",
+                        p.display()
+                    );
+                    assert_ne!(
+                        name, hex,
+                        "aborted put future must not publish destination file"
+                    );
+                }
+            }
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&cas_dir);
+}

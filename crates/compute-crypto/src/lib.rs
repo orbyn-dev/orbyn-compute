@@ -20,8 +20,9 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub use cas::{
-    BuiltTreeManifest, CasIntegrityError, MAX_CHUNK_BYTES, ManifestInputFile, PlainChunk,
-    TREE_DIGEST_DOMAIN, build_merkle_manifest, build_tree_hierarchy, chunk_bytes, compress_chunk,
+    BuiltTreeManifest, CasIntegrityError, MAX_CHUNK_BYTES, MAX_TREE_DEPTH, MAX_TREE_ENTRIES,
+    MAX_TREE_VISITS, ManifestInputFile, PlainChunk, TREE_DIGEST_DOMAIN, build_merkle_manifest,
+    build_tree_hierarchy, build_tree_hierarchy_with_workspace_root, chunk_bytes, compress_chunk,
     compute_tree_digest, compute_tree_digest_from_encoded, decode_and_verify_tree_object,
     decompress_chunk, encode_tree_object, flatten_tree_objects, validate_relative_path,
     validate_tree_entry_name, verify_chunk_bytes, verify_file_chunks, verify_merkle_manifest,

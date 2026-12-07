@@ -435,7 +435,7 @@ async fn e2e_idle_only_preemption_and_requeue_to_dedicated_peer() {
         (worker_b_id.clone(), b_keys.public()),
         (submitter_id.clone(), sub_keys.public()),
     ];
-    let (submit_req, job_key, _) =
+    let (submit_req, job_key) =
         prepare_and_upload_job(&job, &sub_keys, &recipients, &[], &cmds, &sub_client)
             .await
             .expect("prepare");
@@ -1043,7 +1043,7 @@ async fn e2e_scoped_worker_lifecycle_least_privilege_and_revocation() {
         recipients.iter().any(|(id, _)| id == &scoped_id),
         "verified_scoped_recipients must discover and validate scoped worker cert"
     );
-    let (submit_req, job_key, _) =
+    let (submit_req, job_key) =
         prepare_and_upload_job(&job, &trusted_keys, &recipients, &[], &cmds, &trusted_hub)
             .await
             .expect("prepare");

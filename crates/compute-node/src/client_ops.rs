@@ -33,7 +33,7 @@ use crate::policy::{load_policy, validate_node_name};
 use crate::worker::{
     DownloadedShardArtifacts, EncryptedShardCommand, EnginePeerResolver, PeerKeyResolver,
     download_and_verify_artifacts_with_keys, duration_ms, fetch_and_verify_entry_chunks,
-    prepare_and_upload_job_with_stats, resolve_shard_output_manifest,
+    is_no_capable_node_error, prepare_and_submit_with_v1_fallback, resolve_shard_output_manifest,
     trusted_recipients_from_devices, verified_scoped_recipients,
 };
 
@@ -442,16 +442,19 @@ pub async fn submit_encrypted_shards_with_clients_and_stats(
         ..JobSpec::default()
     };
 
-    let (submit_req, job_key, _, mut submit_stats) = prepare_and_upload_job_with_stats(
+    let (resp, job_key, mut submit_stats) = prepare_and_submit_with_v1_fallback(
         &job,
         &keys,
         &recipients,
         &input_refs,
         &params.shard_commands,
         hub,
+        || hub.list_nodes(),
+        |req| async move { hub.submit_job(&req).await },
+        is_no_capable_node_error,
+        std::convert::identity,
     )
     .await?;
-    let resp = hub.submit_job(&submit_req).await?;
     submit_stats.scan_ms = duration_ms(scan_dur);
     submit_stats.total_ms = duration_ms(total_start.elapsed());
 

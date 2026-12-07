@@ -450,7 +450,7 @@ async fn e2e_client_submits_encrypted_job_and_node_completes_with_sealed_logs_an
         (harness.node_a_id.clone(), harness.node_a_keys.public()),
         (harness.node_b_id.clone(), harness.node_b_keys.public()),
     ];
-    let (submit_req, job_key, _) = prepare_and_upload_job(
+    let (submit_req, job_key) = prepare_and_upload_job(
         &job,
         &harness.submitter_keys,
         &recipients,
@@ -598,7 +598,7 @@ async fn e2e_real_docker_container_executes_sealed_workspace_and_returns_artifac
         (harness.node_b_id.clone(), harness.node_b_keys.public()),
     ];
 
-    let (submit_req, job_key, _) = prepare_and_upload_job(
+    let (submit_req, job_key) = prepare_and_upload_job(
         &job,
         &harness.submitter_keys,
         &recipients,

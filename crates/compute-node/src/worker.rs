@@ -14,18 +14,19 @@ use compute_contracts::{
     ActiveLeaseRef, CasDigest, DeviceRole, JobSpec, JobStatusResponse, LeaseGrant,
     LogsPageResponse, MANIFEST_VERSION_V1, MANIFEST_VERSION_V2, ManifestRef, MaterializeSyncStats,
     MerkleManifest, NodeBudget, NodeClientMessage, NodeConnectProof, NodeControlAction,
-    NodeServerMessage, PolitenessMode, ScopedWorkerCert, ScopedWorkerView, ShardEdge,
-    ShardFailureKind, ShardOutputRef, ShardSpec, ShardState, SubmitJobRequest, SubmitSyncStats,
-    TreeEntryKind, TreeObject, WrappedKeyEnvelope,
+    NodeListResponse, NodeServerMessage, PolitenessMode, RegisteredNode, ScopedWorkerCert,
+    ScopedWorkerView, ShardEdge, ShardFailureKind, ShardOutputRef, ShardSpec, ShardState,
+    SubmitJobRequest, SubmitSyncStats, TreeEntryKind, TreeObject, WrappedKeyEnvelope,
 };
 use compute_core::dag::DagPlan;
 use compute_core::policy::{build_wol_magic_packet, is_within_quiet_hours};
 use compute_crypto::{
     CONTEXT_WRAP_V1, CasIntegrityError, DeviceKeys, DevicePublic, JobKey, MAX_CHUNK_BYTES,
-    ManifestInputFile, SealedPayload, build_merkle_manifest, build_tree_hierarchy,
-    compute_action_key_hash, decode_and_verify_tree_object, flatten_tree_objects,
-    sign_connect_proof, unwrap_job_key, validate_tree_entry_name, verify_file_chunks,
-    verify_merkle_manifest, verify_scoped_worker_cert, wrap_job_key,
+    MAX_TREE_DEPTH, MAX_TREE_VISITS, ManifestInputFile, SealedPayload, build_merkle_manifest,
+    build_tree_hierarchy_with_workspace_root, compute_action_key_hash,
+    decode_and_verify_tree_object, flatten_tree_objects, sign_connect_proof, unwrap_job_key,
+    validate_tree_entry_name, verify_file_chunks, verify_merkle_manifest,
+    verify_scoped_worker_cert, wrap_job_key,
 };
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -714,8 +715,8 @@ pub async fn prepare_and_upload_job(
     workspace_files: &[ManifestInputFile<'_>],
     shard_commands: &HashMap<String, EncryptedShardCommand>,
     cas: &dyn CasTransport,
-) -> Result<(SubmitJobRequest, JobKey, MerkleManifest), NodeError> {
-    let (req, job_key, manifest, _stats) = prepare_and_upload_job_with_stats(
+) -> Result<(SubmitJobRequest, JobKey), NodeError> {
+    let (req, job_key, _stats) = prepare_and_upload_job_with_stats(
         job,
         submitter_keys,
         recipients,
@@ -724,7 +725,104 @@ pub async fn prepare_and_upload_job(
         cas,
     )
     .await?;
-    Ok((req, job_key, manifest))
+    Ok((req, job_key))
+}
+
+/// Returns `true` when registered nodes exist on the account and none advertise v2 manifest support.
+pub fn should_prefer_v1_manifest(nodes: &[RegisteredNode]) -> bool {
+    !nodes.is_empty()
+        && !nodes.iter().any(|n| {
+            n.capabilities
+                .supports_manifest_version(MANIFEST_VERSION_V2)
+        })
+}
+
+/// Returns `true` when `err` is a Hub `no_capable_node` rejection eligible for a single v1 fallback retry.
+pub fn is_no_capable_node_error(err: &NodeError) -> bool {
+    matches!(err, NodeError::Server { status: 400, code, .. } if code == "no_capable_node")
+}
+
+/// Prepares and submits a job with rolling-upgrade v1 compatibility fallback for CLI/Desktop/MCP callers.
+///
+/// Queries `list_nodes`: if registered nodes exist and none advertise v2 support, submits v1 directly.
+/// Otherwise submits v2 and retries once with v1 if the Hub rejects with `no_capable_node`.
+#[allow(clippy::too_many_arguments)]
+pub async fn prepare_and_submit_with_v1_fallback<
+    R,
+    E,
+    FNodes,
+    FNodesFut,
+    FSubmit,
+    FSubmitFut,
+    FMapErr,
+>(
+    job: &JobSpec,
+    submitter_keys: &DeviceKeys,
+    recipients: &[(String, DevicePublic)],
+    workspace_files: &[ManifestInputFile<'_>],
+    shard_commands: &HashMap<String, EncryptedShardCommand>,
+    cas: &dyn CasTransport,
+    list_nodes: FNodes,
+    submit_job: FSubmit,
+    is_no_capable: fn(&E) -> bool,
+    map_node_err: FMapErr,
+) -> Result<(R, JobKey, SubmitSyncStats), E>
+where
+    FNodes: FnOnce() -> FNodesFut,
+    FNodesFut: std::future::Future<Output = Result<NodeListResponse, E>>,
+    FSubmit: Fn(SubmitJobRequest) -> FSubmitFut,
+    FSubmitFut: std::future::Future<Output = Result<R, E>>,
+    FMapErr: Fn(NodeError) -> E,
+{
+    let prefer_v1 = match list_nodes().await {
+        Ok(list) => should_prefer_v1_manifest(&list.nodes),
+        Err(_) => false,
+    };
+
+    if prefer_v1 {
+        let (v1_req, v1_key, _manifest, v1_stats) = prepare_and_upload_job_v1_with_stats(
+            job,
+            submitter_keys,
+            recipients,
+            workspace_files,
+            shard_commands,
+            cas,
+        )
+        .await
+        .map_err(&map_node_err)?;
+        let resp = submit_job(v1_req).await?;
+        return Ok((resp, v1_key, v1_stats));
+    }
+
+    let (v2_req, v2_key, v2_stats) = prepare_and_upload_job_with_stats(
+        job,
+        submitter_keys,
+        recipients,
+        workspace_files,
+        shard_commands,
+        cas,
+    )
+    .await
+    .map_err(&map_node_err)?;
+
+    match submit_job(v2_req).await {
+        Ok(resp) => Ok((resp, v2_key, v2_stats)),
+        Err(err) if is_no_capable(&err) => {
+            let (v1_req, v1_key, _manifest, v1_stats) = prepare_and_upload_job_v1_with_stats(
+                job,
+                submitter_keys,
+                recipients,
+                workspace_files,
+                shard_commands,
+                cas,
+            )
+            .await
+            .map_err(&map_node_err)?;
+            let resp = submit_job(v1_req).await?;
+            Ok((resp, v1_key, v1_stats))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Builds, encrypts, and uploads v2 workspace trees + chunks while recording [`SubmitSyncStats`].
@@ -735,7 +833,7 @@ pub async fn prepare_and_upload_job_with_stats(
     workspace_files: &[ManifestInputFile<'_>],
     shard_commands: &HashMap<String, EncryptedShardCommand>,
     cas: &dyn CasTransport,
-) -> Result<(SubmitJobRequest, JobKey, MerkleManifest, SubmitSyncStats), NodeError> {
+) -> Result<(SubmitJobRequest, JobKey, SubmitSyncStats), NodeError> {
     let total_start = Instant::now();
     let files_scanned = u64::try_from(workspace_files.len()).unwrap_or(u64::MAX);
     let bytes_scanned = workspace_files
@@ -744,31 +842,35 @@ pub async fn prepare_and_upload_job_with_stats(
 
     let hash_start = Instant::now();
     let mut job_with_manifest = job.clone();
-    if job_with_manifest
+    let needs_workspace_root = job_with_manifest
         .shards
         .iter()
-        .any(|s| s.use_action_cache && s.action_key_hash.is_empty())
-    {
-        let workspace_tree = build_tree_hierarchy(workspace_files, MAX_CHUNK_BYTES)?;
+        .any(|s| s.use_action_cache && s.action_key_hash.is_empty());
+
+    let encoded_cmds = encode_shard_commands(shard_commands)?;
+    let extra_cmd_files: Vec<ManifestInputFile<'_>> = encoded_cmds
+        .iter()
+        .map(|(path, bytes)| ManifestInputFile {
+            path,
+            executable: false,
+            data: bytes,
+        })
+        .collect();
+
+    let (built, workspace_root) = build_tree_hierarchy_with_workspace_root(
+        workspace_files,
+        &extra_cmd_files,
+        needs_workspace_root,
+        MAX_CHUNK_BYTES,
+    )?;
+    if let Some(ws_root) = workspace_root {
         populate_action_key_hashes(
             &mut job_with_manifest.shards,
             &job_with_manifest.edges,
             shard_commands,
-            &workspace_tree.root_digest.blake3_hex,
+            &ws_root.blake3_hex,
         )?;
     }
-
-    let encoded_cmds = encode_shard_commands(shard_commands)?;
-    let mut all_files: Vec<ManifestInputFile<'_>> = workspace_files.to_vec();
-    for (path, bytes) in &encoded_cmds {
-        all_files.push(ManifestInputFile {
-            path,
-            executable: false,
-            data: bytes,
-        });
-    }
-
-    let built = build_tree_hierarchy(&all_files, MAX_CHUNK_BYTES)?;
     let hash_dur = hash_start.elapsed();
 
     let job_key = JobKey::generate()?;
@@ -888,13 +990,6 @@ pub async fn prepare_and_upload_job_with_stats(
         .map(|v| u64::try_from(v.len()).unwrap_or(u64::MAX))
         .unwrap_or(0);
 
-    let tree_map: HashMap<String, TreeObject> = built
-        .trees
-        .into_iter()
-        .map(|(d, t, _)| (d.blake3_hex, t))
-        .collect();
-    let flat_manifest = flatten_tree_objects(&built.root_digest, &tree_map)?;
-
     let stats = SubmitSyncStats {
         files_scanned,
         bytes_scanned,
@@ -913,7 +1008,7 @@ pub async fn prepare_and_upload_job_with_stats(
         total_ms: duration_ms(total_start.elapsed()),
     };
 
-    Ok((submit_req, job_key, flat_manifest, stats))
+    Ok((submit_req, job_key, stats))
 }
 
 /// Legacy v1 inline-manifest builder kept for offline LAN requests and backwards-compat tests.
@@ -2380,7 +2475,7 @@ impl WorkerRuntime {
         max_storage_bytes: u64,
         pinned_hashes: &mut Vec<String>,
         stats: &mut MaterializeStatsAccumulator,
-    ) -> Result<TreeObject, NodeError> {
+    ) -> Result<(TreeObject, u64), NodeError> {
         self.cache.pin(&tree_digest.blake3_hex)?;
         pinned_hashes.push(tree_digest.blake3_hex.clone());
 
@@ -2390,7 +2485,7 @@ impl WorkerRuntime {
             match decode_and_verify_tree_object(&raw, tree_digest) {
                 Ok(tree) => {
                     stats.record_tree_local_hit(dec_start.elapsed());
-                    return Ok(tree);
+                    return Ok((tree, raw.len() as u64));
                 }
                 Err(err) => {
                     let _ = self.cache.remove_blob(&tree_digest.blake3_hex);
@@ -2420,7 +2515,7 @@ impl WorkerRuntime {
                 )?;
                 stats.record_write(write_start.elapsed());
             }
-            return Ok(tree);
+            return Ok((tree, lan_fetch.plaintext.len() as u64));
         }
 
         let fetch_start = Instant::now();
@@ -2442,7 +2537,7 @@ impl WorkerRuntime {
                 .put_unverified_blob(&tree_digest.blake3_hex, &encoded, max_storage_bytes)?;
             stats.record_write(write_start.elapsed());
         }
-        Ok(tree)
+        Ok((tree, encoded.len() as u64))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2456,30 +2551,38 @@ impl WorkerRuntime {
         pinned_hashes: &mut Vec<String>,
         stats: &mut MaterializeStatsAccumulator,
     ) -> Result<MerkleManifest, NodeError> {
-        const MAX_TREE_DEPTH: usize = 1024;
-        const MAX_TREE_NODES: usize = 100_000;
-
-        let mut tree_cache: HashMap<String, TreeObject> = HashMap::new();
+        let mut tree_cache: HashMap<String, (TreeObject, u64)> = HashMap::new();
         let mut pending: Vec<(CasDigest, usize)> = vec![(root_tree.clone(), 0)];
         let mut nodes_visited: usize = 0;
 
         while let Some((digest, depth)) = pending.pop() {
             if depth > MAX_TREE_DEPTH {
-                return Err(NodeError::InvalidInput(
-                    "v2 manifest exceeds maximum directory depth".into(),
-                ));
+                return Err(CasIntegrityError::TreeLimitExceeded {
+                    limit_name: "max tree depth",
+                    limit: MAX_TREE_DEPTH,
+                }
+                .into());
             }
-            if tree_cache.contains_key(&digest.blake3_hex) {
+            if let Some((_, cached_len)) = tree_cache.get(&digest.blake3_hex) {
+                if digest.size_bytes != *cached_len {
+                    return Err(CasIntegrityError::TotalBytesMismatch {
+                        expected: *cached_len,
+                        actual: digest.size_bytes,
+                    }
+                    .into());
+                }
                 continue;
             }
             nodes_visited = nodes_visited.saturating_add(1);
-            if nodes_visited > MAX_TREE_NODES {
-                return Err(NodeError::InvalidInput(
-                    "v2 manifest exceeds maximum tree node count".into(),
-                ));
+            if nodes_visited > MAX_TREE_VISITS {
+                return Err(CasIntegrityError::TreeLimitExceeded {
+                    limit_name: "max tree visits",
+                    limit: MAX_TREE_VISITS,
+                }
+                .into());
             }
 
-            let tree = self
+            let (tree, encoded_len) = self
                 .fetch_and_verify_tree_object(
                     account_id,
                     job_id,
@@ -2500,10 +2603,12 @@ impl WorkerRuntime {
                     pending.push((child_digest, depth + 1));
                 }
             }
-            tree_cache.insert(digest.blake3_hex.clone(), tree);
+            tree_cache.insert(digest.blake3_hex.clone(), (tree, encoded_len));
         }
 
-        let manifest = flatten_tree_objects(root_tree, &tree_cache)?;
+        let tree_map: HashMap<String, TreeObject> =
+            tree_cache.into_iter().map(|(k, (t, _))| (k, t)).collect();
+        let manifest = flatten_tree_objects(root_tree, &tree_map)?;
         verify_merkle_manifest(&manifest)?;
         Ok(manifest)
     }
@@ -3680,7 +3785,7 @@ mod tests {
                 env: vec![],
             },
         )]);
-        let (submit_req, _, _) = prepare_and_upload_job(
+        let (submit_req, _) = prepare_and_upload_job(
             &job,
             &submitter,
             &[("node-1".into(), worker_keys.public())],
@@ -3859,7 +3964,7 @@ mod tests {
             executable: false,
             data: b"input-data",
         }];
-        let (submit_req, job_key, _) = prepare_and_upload_job(
+        let (submit_req, job_key) = prepare_and_upload_job(
             &job,
             &submitter,
             &[("node-1".into(), worker_keys.public())],
@@ -4030,7 +4135,7 @@ mod tests {
         )]);
         // Hub replaces wrapped_key + sealed manifest with an attacker-signed envelope whose
         // sender_signing_key matches the attacker key, NOT laptop's pinned trusted signing key!
-        let (submit_req, _, _) = prepare_and_upload_job(
+        let (submit_req, _) = prepare_and_upload_job(
             &job,
             &forged_attacker,
             &[("node-1".into(), worker_keys.public())],
@@ -4336,7 +4441,7 @@ mod tests {
                 env: vec![],
             },
         )]);
-        let (submit_req, job_key, _) = prepare_and_upload_job(
+        let (submit_req, job_key) = prepare_and_upload_job(
             &job,
             &submitter,
             &[("node-1".into(), worker_keys.public())],
@@ -6005,7 +6110,7 @@ mod tests {
         };
 
         // 1. Cold submit: all chunks missing and uploaded.
-        let (req1, job_key1, manifest1, sub1) = prepare_and_upload_job_with_stats(
+        let (req1, job_key1, sub1) = prepare_and_upload_job_with_stats(
             &job1,
             &sub_keys,
             &recipients,
@@ -6037,7 +6142,7 @@ mod tests {
             job_id: "job-sync-2".into(),
             ..job1.clone()
         };
-        let (_req2, _job_key2, _manifest2, sub2) = prepare_and_upload_job_with_stats(
+        let (_req2, _job_key2, sub2) = prepare_and_upload_job_with_stats(
             &job2,
             &sub_keys,
             &recipients,
@@ -6073,7 +6178,7 @@ mod tests {
             job_id: "job-sync-3".into(),
             ..job1.clone()
         };
-        let (_req3, _job_key3, _manifest3, sub3) = prepare_and_upload_job_with_stats(
+        let (_req3, _job_key3, sub3) = prepare_and_upload_job_with_stats(
             &job3,
             &sub_keys,
             &recipients,
@@ -6133,7 +6238,7 @@ mod tests {
             )
             .await
             .expect("cold resolve v2 tree");
-        assert_eq!(resolved1.entries, manifest1.entries);
+        assert_eq!(resolved1.entries.len(), 3);
         let cmd1 = runtime
             .stage_manifest(
                 &req1.job.account_id,
@@ -6366,7 +6471,7 @@ mod tests {
             job_id: "job-p1a-v2".into(),
             ..v1_job.clone()
         };
-        let (v2_req, v2_key, _v2_manifest, _v2_stats) = prepare_and_upload_job_with_stats(
+        let (v2_req, v2_key, _v2_stats) = prepare_and_upload_job_with_stats(
             &v2_job,
             &sub_keys,
             &recipients,
@@ -6459,7 +6564,225 @@ mod tests {
             "unexpected error for tampered tree: {err:?}"
         );
 
+        // 3. M2 in resolve_v2_tree_manifest: cache hit with mismatched digest.size_bytes is rejected.
+        // (`pending.pop()` visits `b` first to populate `tree_cache`, then hits the cache on `a`.)
+        let sub_built = compute_crypto::build_tree_hierarchy(
+            &[ManifestInputFile {
+                path: "x.txt",
+                executable: false,
+                data: b"x",
+            }],
+            MAX_CHUNK_BYTES,
+        )
+        .expect("sub built");
+        let sub_digest = sub_built.root_digest.clone();
+        let mut forged_sub_digest = sub_digest.clone();
+        forged_sub_digest.size_bytes += 1;
+        let m2_root = TreeObject {
+            schema_version: MANIFEST_VERSION_V2,
+            entries: vec![
+                compute_contracts::TreeEntry {
+                    name: "a".into(),
+                    kind: TreeEntryKind::Dir,
+                    executable: false,
+                    size: 1,
+                    file_blake3_hex: None,
+                    chunks: Vec::new(),
+                    tree: Some(forged_sub_digest),
+                },
+                compute_contracts::TreeEntry {
+                    name: "b".into(),
+                    kind: TreeEntryKind::Dir,
+                    executable: false,
+                    size: 1,
+                    file_blake3_hex: None,
+                    chunks: Vec::new(),
+                    tree: Some(sub_digest.clone()),
+                },
+            ],
+        };
+        let m2_cas = Arc::new(MemoryCas::default());
+        let m2_key = JobKey::generate().expect("m2 key");
+        let m2_job_id = "job-m2-size";
+        let m2_acct = "acct-m2";
+        for (_, tree_obj, _) in &sub_built.trees {
+            let (d, sealed) = m2_key
+                .seal_tree(m2_acct, m2_job_id, tree_obj)
+                .expect("seal sub");
+            m2_cas
+                .put_chunk_scoped(m2_job_id, &d.blake3_hex, sealed.to_bytes())
+                .await
+                .expect("put sub");
+        }
+        let (m2_root_digest, sealed_m2_root) = m2_key
+            .seal_tree(m2_acct, m2_job_id, &m2_root)
+            .expect("seal m2 root");
+        m2_cas
+            .put_chunk_scoped(
+                m2_job_id,
+                &m2_root_digest.blake3_hex,
+                sealed_m2_root.to_bytes(),
+            )
+            .await
+            .expect("put m2 root");
+        let m2_dir = dir.join("m2-worker");
+        let m2_cache = CasStore::open(m2_dir.join("cas")).expect("m2 cache");
+        let mut m2_pol = crate::policy::default_policy(m2_dir.to_string_lossy().into_owned());
+        m2_pol.role = DeviceRole::Node;
+        m2_pol.sharing_enabled = true;
+        m2_pol.ceiling.max_storage_bytes = 100 * 1024 * 1024;
+        m2_pol.active_budget.sharing_enabled = true;
+        m2_pol.active_budget.max_storage_bytes = 100 * 1024 * 1024;
+        let m2_policy =
+            PolicyManager::from_policy(m2_dir.join("policy.toml"), m2_pol).expect("m2 pol");
+        let m2_rt = WorkerRuntime::new(
+            test_identity(&worker_keys, "https://compute.orbyn.dev"),
+            m2_policy,
+            m2_cache,
+            m2_cas,
+            Arc::new(StaticPeerResolver::from_public_keys([(
+                "sub-1".to_string(),
+                sub_keys.public(),
+            )])),
+            Arc::new(FakeRunner::new(FakeRunPlan::default())),
+            WorkerConfig::default(),
+            m2_dir.join("work"),
+        );
+        let mut m2_pins = Vec::new();
+        let mut m2_acc = MaterializeStatsAccumulator::new();
+        let m2_err = m2_rt
+            .resolve_v2_tree_manifest(
+                m2_acct,
+                m2_job_id,
+                &m2_key,
+                &m2_root_digest,
+                100 * 1024 * 1024,
+                &mut m2_pins,
+                &mut m2_acc,
+            )
+            .await
+            .expect_err("cached tree size_bytes mismatch must fail");
+        assert!(
+            matches!(
+                m2_err,
+                NodeError::Cas(CasIntegrityError::TotalBytesMismatch { .. })
+            ),
+            "expected TotalBytesMismatch on cached size mismatch, got {m2_err:?}"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn n1_prepare_and_submit_with_v1_fallback_handles_v1_nodes_and_retry() {
+        let cas = MemoryCas::default();
+        let sub_keys = DeviceKeys::generate().expect("sub keys");
+        let worker_keys = DeviceKeys::generate().expect("worker keys");
+        let recipients = vec![("worker-1".to_string(), worker_keys.public())];
+        let cmds = HashMap::from([(
+            "s0".to_string(),
+            EncryptedShardCommand {
+                image: Some("alpine:3.20".into()),
+                command: vec!["true".into()],
+                env: Vec::new(),
+            },
+        )]);
+        let job = JobSpec {
+            job_id: "job-n1-fallback".into(),
+            account_id: "acct-n1".into(),
+            submitter_device_id: "sub-1".into(),
+            shards: vec![ShardSpec {
+                shard_id: "s0".into(),
+                ..ShardSpec::default()
+            }],
+            ..JobSpec::default()
+        };
+
+        let make_node = |versions: Vec<u32>| RegisteredNode {
+            device_id: "worker-1".into(),
+            name: "worker-1".into(),
+            capabilities: compute_contracts::NodeCapabilities {
+                supported_manifest_versions: versions,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // 1. Account only has v1 node -> selects v1 immediately (1 submit call).
+        let seen_versions = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = seen_versions.clone();
+        let (resp1, _k1, _stats1) = prepare_and_submit_with_v1_fallback(
+            &job,
+            &sub_keys,
+            &recipients,
+            &[],
+            &cmds,
+            &cas,
+            || async {
+                Ok::<NodeListResponse, NodeError>(NodeListResponse {
+                    nodes: vec![make_node(vec![1])],
+                })
+            },
+            move |req| {
+                let seen_inner = seen_clone.clone();
+                let ver = req.job.effective_manifest_version();
+                async move {
+                    seen_inner.lock().expect("lock").push(ver);
+                    Ok(ver)
+                }
+            },
+            is_no_capable_node_error,
+            std::convert::identity,
+        )
+        .await
+        .expect("v1 direct");
+        assert_eq!(resp1, MANIFEST_VERSION_V1);
+        assert_eq!(
+            *seen_versions.lock().expect("lock"),
+            vec![MANIFEST_VERSION_V1]
+        );
+
+        // 2. Account lists v2 node, but Hub returns 400 no_capable_node -> retries once with v1.
+        let seen_retry = Arc::new(Mutex::new(Vec::new()));
+        let seen_retry_clone = seen_retry.clone();
+        let (resp2, _k2, _stats2) = prepare_and_submit_with_v1_fallback(
+            &job,
+            &sub_keys,
+            &recipients,
+            &[],
+            &cmds,
+            &cas,
+            || async {
+                Ok::<NodeListResponse, NodeError>(NodeListResponse {
+                    nodes: vec![make_node(vec![1, 2])],
+                })
+            },
+            move |req| {
+                let seen_inner = seen_retry_clone.clone();
+                let ver = req.job.effective_manifest_version();
+                async move {
+                    seen_inner.lock().expect("lock").push(ver);
+                    if ver == MANIFEST_VERSION_V2 {
+                        Err(NodeError::Server {
+                            status: 400,
+                            code: "no_capable_node".into(),
+                            message: "v2 unsupported".into(),
+                        })
+                    } else {
+                        Ok(ver)
+                    }
+                }
+            },
+            is_no_capable_node_error,
+            std::convert::identity,
+        )
+        .await
+        .expect("v2 -> v1 retry");
+        assert_eq!(resp2, MANIFEST_VERSION_V1);
+        assert_eq!(
+            *seen_retry.lock().expect("lock"),
+            vec![MANIFEST_VERSION_V2, MANIFEST_VERSION_V1]
+        );
     }
 
     #[tokio::test]

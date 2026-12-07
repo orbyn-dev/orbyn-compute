@@ -419,7 +419,7 @@ async fn submit_e2e_job(
         edges,
         ..JobSpec::default()
     };
-    let (submit_req, job_key, _) = prepare_and_upload_job(
+    let (submit_req, job_key) = prepare_and_upload_job(
         &job,
         submitter_keys,
         recipients,

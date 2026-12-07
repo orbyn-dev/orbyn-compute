@@ -244,6 +244,32 @@ async fn connect_and_auth_node(
     budget: NodeBudget,
     active_leases: Vec<ActiveLeaseRef>,
 ) -> (WsSocket, NodeStatus, Vec<ActiveLeaseRef>) {
+    connect_and_auth_node_with_caps(
+        hub,
+        token,
+        account_id,
+        device_id,
+        keys,
+        role,
+        ready_caps(),
+        budget,
+        active_leases,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connect_and_auth_node_with_caps(
+    hub: &TestHub,
+    token: &str,
+    account_id: &str,
+    device_id: &str,
+    keys: &DeviceKeys,
+    role: DeviceRole,
+    capabilities: NodeCapabilities,
+    budget: NodeBudget,
+    active_leases: Vec<ActiveLeaseRef>,
+) -> (WsSocket, NodeStatus, Vec<ActiveLeaseRef>) {
     let (mut socket, _) = tokio_tungstenite::connect_async(format!("{}/v1/nodes/ws", hub.ws_base))
         .await
         .expect("ws connect");
@@ -272,7 +298,7 @@ async fn connect_and_auth_node(
                 bearer_token: Some(token.into()),
                 scoped_cert: None,
                 role,
-                capabilities: ready_caps(),
+                capabilities,
                 active_budget: budget,
                 active_leases,
             },
@@ -3323,4 +3349,154 @@ async fn unit11_opt_in_e2e_encrypted_shell_relay() {
     );
 
     let _ = ws_node.close(None).await;
+}
+
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn waiting_for_node_v2_shard_ignores_v1_node_and_wakes_only_on_v2_node() {
+    let _guard = db_guard().lock().await;
+    let (url, pool) = setup_clean_db().await;
+    let hub = start_hub_with_config(test_config(url, temp_cas_dir("wait-v2")), pool.clone()).await;
+    let client = reqwest::Client::new();
+
+    let _submit_keys = register_device(&hub.verifier, "tok-laptop", "acct-1", "laptop-1");
+    let v1_keys = register_device(&hub.verifier, "tok-v1", "acct-1", "node-v1");
+    let v2_keys = register_device(&hub.verifier, "tok-v2", "acct-1", "node-v2");
+
+    // Register node-v2 (v1+v2 capable) and node-v1 (v1-only), then take both Offline.
+    let mut v2_caps = ready_caps();
+    v2_caps.supported_manifest_versions = vec![1, 2];
+    let (mut ws_v2, _, _) = connect_and_auth_node_with_caps(
+        &hub,
+        "tok-v2",
+        "acct-1",
+        "node-v2",
+        &v2_keys,
+        DeviceRole::Node,
+        v2_caps.clone(),
+        ready_budget(true),
+        vec![],
+    )
+    .await;
+    let _ = ws_v2.close(None).await;
+
+    let mut v1_caps = ready_caps();
+    v1_caps.supported_manifest_versions = vec![1];
+    let (mut ws_v1, _, _) = connect_and_auth_node_with_caps(
+        &hub,
+        "tok-v1",
+        "acct-1",
+        "node-v1",
+        &v1_keys,
+        DeviceRole::Node,
+        v1_caps.clone(),
+        ready_budget(true),
+        vec![],
+    )
+    .await;
+    let _ = ws_v1.close(None).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Upload a dummy root tree blob into CAS and submit a v2 job while node-v2 is Offline.
+    let root_tree_bytes = b"dummy-sealed-root-tree";
+    let root_hex = blake3::hash(root_tree_bytes).to_hex().to_string();
+    let cas_put = client
+        .put(format!("{}/v1/cas/{}", hub.base_url, root_hex))
+        .bearer_auth("tok-laptop")
+        .body(root_tree_bytes.to_vec())
+        .send()
+        .await
+        .expect("put root tree");
+    assert_eq!(cas_put.status(), StatusCode::NO_CONTENT);
+
+    let root_digest = CasDigest {
+        blake3_hex: root_hex,
+        size_bytes: root_tree_bytes.len() as u64,
+    };
+    let mut v2_req = sample_submit_request(
+        vec!["node-v1".into(), "node-v2".into()],
+        60,
+        None,
+        ShardConstraints {
+            os: Some("linux".into()),
+            ..ShardConstraints::default()
+        },
+        RetryPolicy::Idempotent,
+    );
+    v2_req.job.manifest_version = 2;
+    v2_req.job.manifest_digest = Some(root_digest.clone());
+    v2_req.sealed_manifest.clear();
+    v2_req.manifest = Some(compute_contracts::ManifestRef {
+        version: 2,
+        root_tree: root_digest,
+    });
+
+    let sub_resp = client
+        .post(format!("{}/v1/jobs", hub.base_url))
+        .bearer_auth("tok-laptop")
+        .json(&v2_req)
+        .send()
+        .await
+        .expect("submit v2");
+    assert_eq!(sub_resp.status(), StatusCode::CREATED);
+    let sub: SubmitJobResponse = sub_resp.json().await.expect("parse submit");
+    assert_eq!(sub.state, JobState::WaitingForNode);
+    assert_eq!(sub.shards[0].state, ShardState::WaitingForNode);
+
+    // 1. v1-only node reconnects Ready: v2 shard MUST stay WaitingForNode (never promoted to queued).
+    let (mut ws_v1_ready, st1, _) = connect_and_auth_node_with_caps(
+        &hub,
+        "tok-v1",
+        "acct-1",
+        "node-v1",
+        &v1_keys,
+        DeviceRole::Node,
+        v1_caps,
+        ready_budget(true),
+        vec![],
+    )
+    .await;
+    assert_eq!(st1, NodeStatus::Ready);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let status_after_v1: JobStatusResponse = client
+        .get(format!("{}/v1/jobs/{}", hub.base_url, sub.job_id))
+        .bearer_auth("tok-laptop")
+        .send()
+        .await
+        .expect("get status")
+        .json()
+        .await
+        .expect("parse status");
+    assert_eq!(status_after_v1.state, JobState::WaitingForNode);
+    assert_eq!(status_after_v1.shards[0].state, ShardState::WaitingForNode);
+
+    // 2. v2-capable node reconnects Ready: shard promotes to queued and leases onto node-v2.
+    let (mut ws_v2_ready, st2, _) = connect_and_auth_node_with_caps(
+        &hub,
+        "tok-v2",
+        "acct-1",
+        "node-v2",
+        &v2_keys,
+        DeviceRole::Node,
+        v2_caps,
+        ready_budget(true),
+        vec![],
+    )
+    .await;
+    assert_eq!(st2, NodeStatus::Ready);
+
+    match next_ws_msg(&mut ws_v2_ready).await {
+        NodeServerMessage::LeaseAssign {
+            lease, manifest, ..
+        } => {
+            assert_eq!(lease.job_id, sub.job_id);
+            assert_eq!(lease.device_id, "node-v2");
+            assert_eq!(manifest.map(|m| m.version), Some(2));
+        }
+        other => panic!("expected LeaseAssign on node-v2, got {other:?}"),
+    }
+
+    let _ = ws_v1_ready.close(None).await;
+    let _ = ws_v2_ready.close(None).await;
 }

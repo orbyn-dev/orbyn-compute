@@ -1304,6 +1304,17 @@ pub async fn handle_compute_affected_tests(
 ) -> Result<Value, McpError> {
     let input: AffectedTestsInput =
         serde_json::from_value(args).map_err(|e| McpError::InvalidParams(e.to_string()))?;
+    if let Some(img) = input.image.as_deref() {
+        compute_core::workflows::validate_container_image_name(img.trim())
+            .map_err(|e| McpError::InvalidParams(e.to_string()))?;
+    }
+    if let Some(ts) = input.timeout_secs
+        && !(10..=86_400).contains(&ts)
+    {
+        return Err(McpError::InvalidParams(
+            "timeout_secs must be between 10 and 86400".into(),
+        ));
+    }
     let sync_root = Path::new(&input.sync_root);
     if !sync_root.is_dir() {
         return Err(McpError::InvalidParams(format!(
@@ -1363,18 +1374,41 @@ pub async fn handle_compute_affected_tests(
 }
 
 /// Handles `compute_bisect` (dry-run planning or parallel fleet bisect with advisory-only revert).
-pub async fn handle_compute_bisect(
+pub async fn handle_compute_bisect<P>(
     backend: &dyn McpHubBackend,
     key_store: &JobKeyStore,
     tasks: &TaskRegistry,
     args: Value,
-) -> Result<Value, McpError> {
+    on_round: P,
+) -> Result<Value, McpError>
+where
+    P: FnMut(u32, usize),
+{
     let input: BisectInput =
         serde_json::from_value(args).map_err(|e| McpError::InvalidParams(e.to_string()))?;
     if input.command.is_empty() {
         return Err(McpError::InvalidParams(
             "command must contain at least one argument".into(),
         ));
+    }
+    if !(1..=16).contains(&input.max_parallel) {
+        return Err(McpError::InvalidParams(
+            "max_parallel must be between 1 and 16".into(),
+        ));
+    }
+    if input.retries > 5 {
+        return Err(McpError::InvalidParams(
+            "retries must be between 0 and 5".into(),
+        ));
+    }
+    if !(10..=86_400).contains(&input.timeout_secs) {
+        return Err(McpError::InvalidParams(
+            "timeout_secs must be between 10 and 86400".into(),
+        ));
+    }
+    if let Some(img) = input.image.as_deref() {
+        compute_core::workflows::validate_container_image_name(img.trim())
+            .map_err(|e| McpError::InvalidParams(e.to_string()))?;
     }
     let sync_root = Path::new(&input.sync_root);
     if !sync_root.is_dir() {
@@ -1411,72 +1445,77 @@ pub async fn handle_compute_bisect(
     let command_template = input.command;
     let image_override = input.image;
     let timeout_secs = input.timeout_secs;
-    let res = compute_node::bisect::run_parallel_bisect(sync_root, &cfg, |sha, archived_dir| {
-        let cmd = command_template.clone();
-        let image = image_override
-            .clone()
-            .unwrap_or_else(|| "rust:1.86-slim".into());
-        async move {
-            let shard_id = format!("bisect-{}", &sha[..sha.len().min(8)]);
-            let shards = vec![ShardSpec {
-                shard_id: shard_id.clone(),
-                shard_index: 0,
-                constraints: ShardConstraints {
-                    sandbox: SandboxKind::Container,
-                    timeout_secs: Some(timeout_secs),
-                    ..ShardConstraints::default()
-                },
-                estimated_ms: 15_000,
-                max_attempts: 1,
-                use_action_cache: false,
-                ..ShardSpec::default()
-            }];
-            let cmds = HashMap::from([(
-                shard_id,
-                EncryptedShardCommand {
-                    image: Some(image),
-                    command: cmd,
-                    env: Vec::new(),
-                },
-            )]);
-            let dir_str = archived_dir.to_string_lossy().into_owned();
-            let (handle, _) = submit_prepared_job(
-                backend,
-                key_store,
-                tasks,
-                JobKind::Single,
-                JobPriority::Interactive,
-                RetryPolicy::Idempotent,
-                FailurePolicy::FailFast,
-                60,
-                None,
-                Some(&dir_str),
-                shards,
-                Vec::new(),
-                cmds,
-            )
-            .await
-            .map_err(|e| compute_node::NodeError::InvalidInput(e.to_string()))?;
+    let res = compute_node::bisect::run_parallel_bisect_with_progress(
+        sync_root,
+        &cfg,
+        |sha, archived_dir| {
+            let cmd = command_template.clone();
+            let image = image_override
+                .clone()
+                .unwrap_or_else(|| "rust:1.86-slim".into());
+            async move {
+                let shard_id = format!("bisect-{}", &sha[..sha.len().min(8)]);
+                let shards = vec![ShardSpec {
+                    shard_id: shard_id.clone(),
+                    shard_index: 0,
+                    constraints: ShardConstraints {
+                        sandbox: SandboxKind::Container,
+                        timeout_secs: Some(timeout_secs),
+                        ..ShardConstraints::default()
+                    },
+                    estimated_ms: 15_000,
+                    max_attempts: 1,
+                    use_action_cache: false,
+                    ..ShardSpec::default()
+                }];
+                let cmds = HashMap::from([(
+                    shard_id,
+                    EncryptedShardCommand {
+                        image: Some(image),
+                        command: cmd,
+                        env: Vec::new(),
+                    },
+                )]);
+                let dir_str = archived_dir.to_string_lossy().into_owned();
+                let (handle, _) = submit_prepared_job(
+                    backend,
+                    key_store,
+                    tasks,
+                    JobKind::Single,
+                    JobPriority::Interactive,
+                    RetryPolicy::Idempotent,
+                    FailurePolicy::FailFast,
+                    60,
+                    None,
+                    Some(&dir_str),
+                    shards,
+                    Vec::new(),
+                    cmds,
+                )
+                .await
+                .map_err(|e| compute_node::NodeError::InvalidInput(e.to_string()))?;
 
-            loop {
-                let status = backend
-                    .get_job(&handle.job_id)
-                    .await
-                    .map_err(|e| compute_node::NodeError::Transport(e.to_string()))?;
-                if is_terminal_job_state(status.state) {
-                    let exit_code = status.shards.first().and_then(|s| s.exit_code).or_else(|| {
-                        if status.state == JobState::Completed {
-                            Some(0)
-                        } else {
-                            Some(1)
-                        }
-                    });
-                    return Ok((exit_code, Some(handle.job_id)));
+                let poll_deadline = Instant::now()
+                    + std::time::Duration::from_secs(timeout_secs.saturating_add(90));
+                loop {
+                    let status = backend
+                        .get_job(&handle.job_id)
+                        .await
+                        .map_err(|e| compute_node::NodeError::Transport(e.to_string()))?;
+                    if is_terminal_job_state(status.state) {
+                        let exit_code = compute_node::bisect::classify_bisect_job_outcome(&status);
+                        return Ok((exit_code, Some(handle.job_id)));
+                    }
+                    if Instant::now() >= poll_deadline {
+                        let _ = backend.cancel_job(&handle.job_id).await;
+                        return Ok((None, Some(handle.job_id)));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
-        }
-    })
+        },
+        on_round,
+    )
     .await
     .map_err(|e| McpError::InvalidParams(e.to_string()))?;
 

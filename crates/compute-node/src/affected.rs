@@ -96,13 +96,16 @@ pub fn discover_changed_files(
 
     let mut changed = BTreeSet::new();
     let triple_dot = format!("{base_ref}...HEAD");
-    match run_git_lines(workspace_dir, &["diff", "--name-only", &triple_dot, "--"]) {
+    match run_git_lines(
+        workspace_dir,
+        &["diff", "--name-only", "--relative", &triple_dot, "--"],
+    ) {
         Ok(lines) => changed.extend(lines),
         Err(first_err) => {
             // Fall back to two-ref diff when histories have no merge-base (e.g. shallow clone).
             match run_git_lines(
                 workspace_dir,
-                &["diff", "--name-only", base_ref, "HEAD", "--"],
+                &["diff", "--name-only", "--relative", base_ref, "HEAD", "--"],
             ) {
                 Ok(lines) => changed.extend(lines),
                 Err(_) => return Err(first_err),
@@ -111,10 +114,13 @@ pub fn discover_changed_files(
     }
 
     // Include local unstaged, staged, and untracked files so dirty working trees are tested too.
-    if let Ok(lines) = run_git_lines(workspace_dir, &["diff", "--name-only", "--"]) {
+    if let Ok(lines) = run_git_lines(workspace_dir, &["diff", "--name-only", "--relative", "--"]) {
         changed.extend(lines);
     }
-    if let Ok(lines) = run_git_lines(workspace_dir, &["diff", "--name-only", "--cached", "--"]) {
+    if let Ok(lines) = run_git_lines(
+        workspace_dir,
+        &["diff", "--name-only", "--relative", "--cached", "--"],
+    ) {
         changed.extend(lines);
     }
     if let Ok(lines) = run_git_lines(

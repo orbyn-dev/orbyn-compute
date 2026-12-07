@@ -40,6 +40,7 @@ struct FakeHubState {
     peer_signing_keys: HashMap<String, [u8; 32]>,
     submitted_count: usize,
     cas_put_count: usize,
+    bisect_outcomes: HashMap<String, (JobState, Option<i32>)>,
 }
 
 #[derive(Clone)]
@@ -194,6 +195,22 @@ impl McpHubBackend for FakeBackend {
             guard
                 .submitted_reqs
                 .insert(req.job.job_id.clone(), req.clone());
+            let override_outcome = req
+                .job
+                .shards
+                .first()
+                .and_then(|s| guard.bisect_outcomes.get(&s.shard_id).copied());
+            let (job_state, shard_state, shard_exit) = match override_outcome {
+                Some((js, code)) => {
+                    let ss = if js == JobState::Completed {
+                        ShardState::Completed
+                    } else {
+                        ShardState::Failed
+                    };
+                    (js, ss, code)
+                }
+                None => (JobState::Queued, ShardState::Queued, None),
+            };
             let shards: Vec<ShardStatusView> = req
                 .job
                 .shards
@@ -201,16 +218,17 @@ impl McpHubBackend for FakeBackend {
                 .map(|s| ShardStatusView {
                     shard_id: s.shard_id.clone(),
                     shard_index: s.shard_index,
-                    state: ShardState::Queued,
+                    state: shard_state,
                     attempt: 0,
                     max_attempts: s.max_attempts,
+                    exit_code: shard_exit,
                     ..ShardStatusView::default()
                 })
                 .collect();
             let job_status = JobStatusResponse {
                 job_id: req.job.job_id.clone(),
                 submitter_device_id: req.job.submitter_device_id.clone(),
-                state: JobState::Queued,
+                state: job_state,
                 kind: req.job.kind,
                 priority: req.job.priority,
                 retry_policy: req.job.retry_policy,
@@ -1507,6 +1525,108 @@ async fn mcp_exposes_and_runs_compute_affected_tests_and_compute_bisect() {
     assert_eq!(sc_bis["status"], "dry_run");
     assert_eq!(sc_bis["commits_total"], 2);
     assert_eq!(sc_bis["suggested_revert_cmd"], Value::Null);
+
+    // 5. Invalid-input rejections return JSON-RPC -32602 (InvalidParams).
+    for bad_call in [
+        json!({
+            "name": "compute_affected_tests",
+            "arguments": {
+                "sync_root": repo.to_string_lossy(),
+                "base_ref": "--exec=evil",
+                "dry_run": true
+            }
+        }),
+        json!({
+            "name": "compute_affected_tests",
+            "arguments": {
+                "sync_root": repo.to_string_lossy(),
+                "image": "--privileged",
+                "dry_run": true
+            }
+        }),
+        json!({
+            "name": "compute_bisect",
+            "arguments": {
+                "sync_root": repo.to_string_lossy(),
+                "good_rev": good_sha,
+                "bad_rev": bad_sha,
+                "command": ["cargo", "test"],
+                "max_parallel": 99,
+                "dry_run": true
+            }
+        }),
+        json!({
+            "name": "compute_bisect",
+            "arguments": {
+                "sync_root": repo.to_string_lossy(),
+                "good_rev": good_sha,
+                "bad_rev": bad_sha,
+                "command": ["cargo", "test"],
+                "timeout_secs": 1,
+                "dry_run": true
+            }
+        }),
+    ] {
+        let resp = server
+            .handle_request(compute_mcp::JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(5)),
+                method: "tools/call".into(),
+                params: Some(bad_call),
+            })
+            .await
+            .expect("invalid params response");
+        assert_eq!(
+            resp.error.as_ref().map(|e| e.code),
+            Some(-32602),
+            "expected -32602 InvalidParams, got {:?}",
+            resp.error
+        );
+    }
+
+    // 6. Non-dry-run compute_bisect isolates exact first bad commit and emits advisory revert cmd.
+    let c1_sha = git(&["rev-parse", "HEAD~1"]);
+    {
+        let mut guard = backend.state.lock().expect("lock");
+        guard.bisect_outcomes.insert(
+            format!("bisect-{}", &c1_sha[..8]),
+            (JobState::Completed, Some(0)),
+        );
+        guard.bisect_outcomes.insert(
+            format!("bisect-{}", &bad_sha[..8]),
+            (JobState::Failed, Some(1)),
+        );
+    }
+    let bis_live = server
+        .handle_request(compute_mcp::JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(6)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "compute_bisect",
+                "arguments": {
+                    "sync_root": repo.to_string_lossy(),
+                    "good_rev": good_sha,
+                    "bad_rev": bad_sha,
+                    "command": ["cargo", "test"],
+                    "max_parallel": 2,
+                    "retries": 0,
+                    "dry_run": false
+                },
+                "_meta": { "progressToken": "bisect-tok-1" }
+            })),
+        })
+        .await
+        .expect("bisect live");
+    assert!(bis_live.error.is_none(), "err: {:?}", bis_live.error);
+    let sc_live = &bis_live.result.expect("res")["structuredContent"];
+    assert_eq!(sc_live["status"], "found");
+    assert_eq!(sc_live["first_bad_commit"]["sha"], bad_sha);
+    assert_eq!(sc_live["first_bad_commit"]["subject"], "commit 2");
+    assert_eq!(
+        sc_live["suggested_revert_cmd"],
+        format!("git revert --no-edit {bad_sha}")
+    );
 
     let _ = std::fs::remove_dir_all(&repo);
 }

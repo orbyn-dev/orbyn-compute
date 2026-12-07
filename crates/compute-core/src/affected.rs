@@ -65,11 +65,14 @@ pub struct AffectedTestPlan {
     pub fallback_full_suite: bool,
 }
 
-/// Validates a Git ref/revision string to prevent CLI option injection (e.g. `--exec=...`).
+/// Validates a Git ref/revision string to prevent CLI option injection (e.g. `--exec=...`)
+/// and range/reflog injection (`..`, `@{`).
 pub fn validate_git_ref(rev: &str) -> Result<(), WorkflowPlanError> {
     if rev.is_empty()
         || rev.len() > 256
         || rev.starts_with('-')
+        || rev.contains("..")
+        || rev.contains("@{")
         || rev
             .chars()
             .any(|c| c.is_whitespace() || c.is_control() || c == '\0')
@@ -79,12 +82,29 @@ pub fn validate_git_ref(rev: &str) -> Result<(), WorkflowPlanError> {
     Ok(())
 }
 
-fn validate_safe_arg(raw: &str) -> Result<(), WorkflowPlanError> {
+fn validate_cargo_feature(raw: &str) -> Result<(), WorkflowPlanError> {
+    if raw.is_empty()
+        || raw.len() > 128
+        || raw.starts_with('-')
+        || raw.contains("..")
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'+' | b'-'))
+    {
+        return Err(WorkflowPlanError::UnsafeTarget(raw.to_owned()));
+    }
+    Ok(())
+}
+
+fn validate_safe_rel_path(raw: &str) -> Result<(), WorkflowPlanError> {
     if raw.is_empty()
         || raw.starts_with('-')
+        || raw.starts_with('/')
+        || raw.contains('\\')
         || raw
             .chars()
             .any(|c| c.is_whitespace() || c.is_control() || c == '\0')
+        || raw.split('/').any(|seg| seg == "..")
     {
         return Err(WorkflowPlanError::UnsafeTarget(raw.to_owned()));
     }
@@ -141,7 +161,7 @@ fn build_cargo_targets(
     features: &[String],
     include_clippy: bool,
 ) -> Result<Vec<AffectedTarget>, WorkflowPlanError> {
-    validate_safe_arg(&c.manifest_path)?;
+    validate_safe_rel_path(&c.manifest_path)?;
     let mut test_cmd = vec![
         "cargo".to_owned(),
         "test".to_owned(),
@@ -192,7 +212,7 @@ fn build_vitest_targets(p: &VitestProject) -> Result<Vec<AffectedTarget>, Workfl
     let test_cmd = if dir.is_empty() || dir == "." {
         vec!["npx".to_owned(), "vitest".to_owned(), "run".to_owned()]
     } else {
-        validate_safe_arg(&dir)?;
+        validate_safe_rel_path(&dir)?;
         vec![
             "npm".to_owned(),
             "--prefix".to_owned(),
@@ -211,12 +231,15 @@ fn build_vitest_targets(p: &VitestProject) -> Result<Vec<AffectedTarget>, Workfl
         let tsc_cmd = if dir.is_empty() || dir == "." {
             vec!["npx".to_owned(), "tsc".to_owned(), "--noEmit".to_owned()]
         } else {
+            let tsconfig_path = format!("{dir}/tsconfig.json");
             vec![
                 "npx".to_owned(),
                 "--prefix".to_owned(),
                 dir,
                 "tsc".to_owned(),
                 "--noEmit".to_owned(),
+                "-p".to_owned(),
+                tsconfig_path,
             ]
         };
         out.push(AffectedTarget {
@@ -235,7 +258,7 @@ fn build_pytest_target(p: &PytestProject) -> Result<AffectedTarget, WorkflowPlan
     let cmd = if dir.is_empty() || dir == "." {
         vec!["pytest".to_owned()]
     } else {
-        validate_safe_arg(&dir)?;
+        validate_safe_rel_path(&dir)?;
         vec!["pytest".to_owned(), dir]
     };
     Ok(AffectedTarget {
@@ -249,17 +272,17 @@ fn build_pytest_target(p: &PytestProject) -> Result<AffectedTarget, WorkflowPlan
 
 /// Maps `changed_files` against `inventory` into deterministic, multi-toolchain affected targets.
 ///
-/// - Uses `--manifest-path <crate>/Cargo.toml` for Cargo targets (avoiding `-p` ambiguity and
-///   supporting standalone/binary crates cleanly).
+/// - Uses direct-crate mapping (`--manifest-path <crate>/Cargo.toml`) for Cargo targets (avoiding
+///   `-p` ambiguity and supporting standalone/binary crates cleanly without invoking `cargo metadata`).
 /// - Supports mixed toolchains when `runner_filter` is `None` or `Some("auto")`.
-/// - Sets `fallback_full_suite = true` when a root build/lock config file changed.
+/// - Sets `fallback_full_suite = true` when a root build/lock config file for an allowed runner changed.
 pub fn plan_affected_tests(
     changed_files: &[String],
     inventory: &AffectedWorkspaceInventory,
     options: &AffectedPlanOptions,
 ) -> Result<AffectedTestPlan, WorkflowPlanError> {
     for feat in &options.features {
-        validate_safe_arg(feat)?;
+        validate_cargo_feature(feat)?;
     }
     if let Some(filter) = options.runner_filter.as_deref()
         && !filter.is_empty()
@@ -288,15 +311,24 @@ pub fn plan_affected_tests(
     let mut all_pytest = false;
 
     for path in &normalized {
-        if is_root_cargo_config(path) && !inventory.cargo_crates.is_empty() {
+        if runner_allowed(filter, "cargo")
+            && is_root_cargo_config(path)
+            && !inventory.cargo_crates.is_empty()
+        {
             fallback_full_suite = true;
             all_cargo = true;
         }
-        if is_root_node_config(path) && !inventory.vitest_projects.is_empty() {
+        if runner_allowed(filter, "vitest")
+            && is_root_node_config(path)
+            && !inventory.vitest_projects.is_empty()
+        {
             fallback_full_suite = true;
             all_vitest = true;
         }
-        if is_root_python_config(path) && !inventory.pytest_projects.is_empty() {
+        if runner_allowed(filter, "pytest")
+            && is_root_python_config(path)
+            && !inventory.pytest_projects.is_empty()
+        {
             fallback_full_suite = true;
             all_pytest = true;
         }
@@ -366,9 +398,11 @@ pub fn plan_affected_tests(
                     })
                 {
                     let owned_by_other = normalize_rel_path(&best.dir) == "."
-                        && inventory.cargo_crates.iter().any(|c| {
+                        && (inventory.cargo_crates.iter().any(|c| {
                             normalize_rel_path(&c.dir) != "." && path_in_dir(path, &c.dir)
-                        });
+                        }) || inventory.pytest_projects.iter().any(|py| {
+                            normalize_rel_path(&py.dir) != "." && path_in_dir(path, &py.dir)
+                        }));
                     if !owned_by_other {
                         for t in build_vitest_targets(best)? {
                             insert_target(t);
@@ -504,6 +538,23 @@ mod tests {
                 .iter()
                 .any(|t| t.target == "compute-cli:clippy")
         );
+        let tsc_target = plan
+            .affected_targets
+            .iter()
+            .find(|t| t.target == "desktop:tsc")
+            .expect("nested tsc target");
+        assert_eq!(
+            tsc_target.command,
+            vec![
+                "npx",
+                "--prefix",
+                "desktop",
+                "tsc",
+                "--noEmit",
+                "-p",
+                "desktop/tsconfig.json"
+            ]
+        );
     }
 
     #[test]
@@ -528,26 +579,43 @@ mod tests {
                 .iter()
                 .any(|t| t.target == "compute-cli")
         );
+
+        // Filtered to vitest only -> Cargo.lock must NOT trigger fallback_full_suite (N2).
+        let vitest_only = plan_affected_tests(
+            &["Cargo.lock".to_owned()],
+            &inv,
+            &AffectedPlanOptions {
+                runner_filter: Some("vitest".into()),
+                ..AffectedPlanOptions::default()
+            },
+        )
+        .expect("vitest filter");
+        assert!(!vitest_only.fallback_full_suite);
+        assert!(vitest_only.affected_targets.is_empty());
     }
 
     #[test]
     fn rejects_option_injection_in_refs_and_features() {
         assert!(validate_git_ref("--exec=evil").is_err());
         assert!(validate_git_ref("-c").is_err());
+        assert!(validate_git_ref("main..HEAD").is_err());
+        assert!(validate_git_ref("HEAD@{1}").is_err());
         assert!(validate_git_ref("origin/main").is_ok());
         assert!(validate_git_ref("HEAD~10").is_ok());
 
         let inv = mixed_inventory();
-        let err = plan_affected_tests(
-            &["crates/compute-core/src/lib.rs".to_owned()],
-            &inv,
-            &AffectedPlanOptions {
-                runner_filter: None,
-                features: vec!["--all-targets".into()],
-                include_clippy: false,
-            },
-        )
-        .expect_err("leading-dash feature rejected");
-        assert!(matches!(err, WorkflowPlanError::UnsafeTarget(_)));
+        for bad_feat in ["--all-targets", "a,b", "feat..evil"] {
+            let err = plan_affected_tests(
+                &["crates/compute-core/src/lib.rs".to_owned()],
+                &inv,
+                &AffectedPlanOptions {
+                    runner_filter: None,
+                    features: vec![bad_feat.into()],
+                    include_clippy: false,
+                },
+            )
+            .expect_err("unsafe feature rejected");
+            assert!(matches!(err, WorkflowPlanError::UnsafeTarget(_)));
+        }
     }
 }

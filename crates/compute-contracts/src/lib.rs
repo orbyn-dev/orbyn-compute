@@ -909,4 +909,66 @@ mod tests {
             with_stats
         );
     }
+
+    #[test]
+    fn phase5_affected_tests_and_bisect_serde_compat() {
+        let aff = AffectedTestsResult {
+            base_ref: "origin/main".into(),
+            changed_files: vec!["crates/compute-core/src/lib.rs".into()],
+            affected_targets: vec![AffectedTarget {
+                runner: "cargo".into(),
+                target: "compute-core".into(),
+                manifest_path: Some("crates/compute-core/Cargo.toml".into()),
+                command: vec![
+                    "cargo".into(),
+                    "test".into(),
+                    "--manifest-path".into(),
+                    "crates/compute-core/Cargo.toml".into(),
+                ],
+                features: vec!["full".into()],
+            }],
+            fallback_full_suite: false,
+            job_id: None,
+            status: "dry_run".into(),
+        };
+        let aff_val = serde_json::to_value(&aff).expect("ser affected");
+        assert!(
+            !aff_val.as_object().expect("obj").contains_key("job_id"),
+            "job_id: None must be omitted"
+        );
+        assert_eq!(
+            serde_json::from_value::<AffectedTestsResult>(aff_val).expect("de affected"),
+            aff
+        );
+
+        let bis = BisectResult {
+            bisect_id: "bisect_1".into(),
+            commits_total: 16,
+            rounds: 2,
+            status: "found".into(),
+            first_bad_commit: Some(BisectFirstBad {
+                sha: "a".repeat(40),
+                subject: Some("break parser".into()),
+            }),
+            tested: vec![BisectTestedCommit {
+                sha: "a".repeat(40),
+                outcome: BisectCommitOutcome::Bad,
+                exit_code: Some(1),
+                job_id: Some("job_1".into()),
+                attempts: 2,
+            }],
+            remaining_suspects: Vec::new(),
+            reason: None,
+            suggested_revert_cmd: Some(format!("git revert --no-edit {}", "a".repeat(40))),
+        };
+        let bis_val = serde_json::to_value(&bis).expect("ser bisect");
+        assert!(
+            !bis_val.as_object().expect("obj").contains_key("reason"),
+            "reason: None must be omitted"
+        );
+        assert_eq!(
+            serde_json::from_value::<BisectResult>(bis_val).expect("de bisect"),
+            bis
+        );
+    }
 }

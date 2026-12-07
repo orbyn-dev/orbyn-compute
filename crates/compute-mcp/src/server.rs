@@ -210,10 +210,24 @@ impl McpServer {
                 )
                 .await?,
             ),
-            "compute_bisect" => sync_tool_result(
-                handle_compute_bisect(self.backend.as_ref(), &self.key_store, &self.tasks, args)
-                    .await?,
-            ),
+            "compute_bisect" => {
+                let res = handle_compute_bisect(
+                    self.backend.as_ref(),
+                    &self.key_store,
+                    &self.tasks,
+                    args,
+                    |round, tested| {
+                        self.emit_progress(
+                            progress_token.clone(),
+                            u64::from(round),
+                            None,
+                            format!("bisect round {round} completed ({tested} commits tested)"),
+                        );
+                    },
+                )
+                .await?;
+                sync_tool_result(res)
+            }
             other => Err(McpError::InvalidParams(format!("unknown tool `{other}`"))),
         }
     }

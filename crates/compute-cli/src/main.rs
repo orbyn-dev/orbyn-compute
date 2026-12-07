@@ -860,6 +860,9 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
         }
         Commands::Test(args) => {
             if args.affected {
+                if let Some(raw_img) = args.image.as_deref() {
+                    validate_container_image(raw_img.trim())?;
+                }
                 let scan_dir = args.dir.clone();
                 let runner_filter = args
                     .framework
@@ -1741,6 +1744,9 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
         },
         Commands::Bisect(args) => {
+            if let Some(raw_img) = args.image.as_deref() {
+                validate_container_image(raw_img.trim())?;
+            }
             let cfg = compute_node::bisect::BisectRunConfig {
                 good_rev: args.good.clone(),
                 bad_rev: args.bad.clone(),
@@ -1832,6 +1838,8 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                         .await
                         .map_err(|e| compute_node::NodeError::InvalidInput(e.to_string()))?;
 
+                        let poll_deadline = std::time::Instant::now()
+                            + std::time::Duration::from_secs(timeout_secs.saturating_add(90));
                         loop {
                             let status = hub.get_job(&resp.job_id).await?;
                             match status.state {
@@ -1840,18 +1848,14 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                                 | JobState::Cancelled
                                 | JobState::TimedOut => {
                                     let exit_code =
-                                        status.shards.first().and_then(|s| s.exit_code).or_else(
-                                            || {
-                                                if status.state == JobState::Completed {
-                                                    Some(0)
-                                                } else {
-                                                    Some(1)
-                                                }
-                                            },
-                                        );
+                                        compute_node::bisect::classify_bisect_job_outcome(&status);
                                     return Ok((exit_code, Some(resp.job_id)));
                                 }
                                 _ => {
+                                    if std::time::Instant::now() >= poll_deadline {
+                                        let _ = hub.cancel_job(&resp.job_id).await;
+                                        return Ok((None, Some(resp.job_id)));
+                                    }
                                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                                 }
                             }

@@ -18,7 +18,7 @@ Replace the placeholder app icon assets below while keeping exact filenames and 
 | `desktop/src-tauri/icons/32x32.png` | PNG `32x32` RGBA | Small launcher / Linux desktop icon |
 | `desktop/src-tauri/icons/128x128.png` | PNG `128x128` RGBA | Standard app icon |
 | `desktop/src-tauri/icons/128x128@2x.png` | PNG `256x256` RGBA | HiDPI (`@2x`) app icon |
-| `desktop/src-tauri/icons/icon.png` | PNG `512x512` RGBA | High-res master icon & `AppImage` / `.desktop` |
+| `desktop/src-tauri/icons/icon.png` | PNG `512x512` RGBA | High-res master icon (not listed directly in `desktop/src-tauri/tauri.conf.json`) |
 | `desktop/src-tauri/icons/icon.icns` | macOS `.icns` | `Orbyn Compute.app` Dock / Finder / DMG bundle icon |
 | `desktop/src-tauri/icons/icon.ico` | Windows `.ico` (multi-size, incl. `32x32`, `48x48`) | Windows EXE / installer / taskbar icon |
 | `desktop/src-tauri/icons/tray.png` | PNG `32x32` RGBA | Menu-bar / system-tray icon (`icon_as_template(true)` on macOS) |

@@ -27,8 +27,8 @@ Status: Units 1–15 implemented on `main` (unreleased; pre-v1).
 
 - **Account & pairing:** `orbyn-compute signup`, `verify-email`, `login`, `pair --code <XXXX-XXXX> --hub <URL>`, `devices [approve|remove]`, `logout [--forget]`
 - **Local node & policy:** `orbyn-compute node init`, `node limits show|set [--ceiling] [--allow-shell true]`, `share on|off`, `node start|pause|drain|rename|quiet-hours|wol|wake`
-- **Workloads, testing & shell:** `orbyn-compute presets`, `test [dir]` (auto-shards `cargo`, `pytest`, `vitest`/`jest`), `watch [dir]`, `run [--preset <id>] [--gpu] [--vram-gib <N>]`, `fanout`, `dag`, `jobs`, `status`, `logs [-f]`, `artifacts`, `cancel`, `queue status|pause|resume|priority`, `shell <device-id>` (opt-in E2E encrypted remote shell)
-- **AI agents (MCP):** `orbyn-compute mcp [--stdio | --http 127.0.0.1:<port>]`, `mcp setup <client>` (`claude_desktop`, `cursor`, `windsurf`, `antigravity`), `mcp print-config`
+- **Workloads, testing & shell:** `orbyn-compute presets`, `test [dir]` (auto-shards `cargo`, `pytest`, `vitest`), `watch [dir]`, `run [--preset <id>] [--gpu] [--vram-gib <N>]`, `fanout`, `dag`, `jobs`, `status`, `logs [-f]`, `artifacts`, `cancel`, `queue status|pause|resume|priority`, `shell <device-id>` (opt-in E2E encrypted remote shell)
+- **AI agents (MCP):** `orbyn-compute mcp [--stdio | --http 127.0.0.1:<port>]`, `mcp print-config` (one-click MCP client registration for `Claude Desktop`, `Cursor`, `Windsurf`, and `Antigravity` lives in Desktop `Settings → MCP & Agents` via `compute_node::mcp_setup`)
 
 ### Local staging wiring (alongside `orbyn-engine`)
 

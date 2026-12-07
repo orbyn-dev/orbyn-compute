@@ -3,4 +3,12 @@
 /**
  * Aggregate CAS cache-tier hit/fetch/error counts and served bytes across the fleet.
  */
-export type TelemetryCacheTiers = { local_hits: number, lan_hits: number, hub_fetches: number, misses: number, errors: number, lan_circuit_open_count: number, bytes_local: number, bytes_lan: number, bytes_hub: number, };
+export type TelemetryCacheTiers = { local_hits: number, lan_hits: number, hub_fetches: number, 
+/**
+ * Aggregate local+LAN cache misses requiring a Hub CAS fetch (`hub_fetches`).
+ */
+misses: number, 
+/**
+ * Aggregate LAN peer fetch errors across the fleet (`lan_failures`).
+ */
+errors: number, lan_circuit_open_count: number, bytes_local: number, bytes_lan: number, bytes_hub: number, };

@@ -14,6 +14,7 @@ import {
 } from "../lib/format";
 import type {
   CacheLayerTelemetrySample,
+  CacheTierStats,
   DaemonStatusView,
   NodeBudget,
   NodeControlAction,
@@ -91,6 +92,40 @@ function clampDraftToCeiling(budget: NodeBudget, daemon: DaemonStatusView): Node
 
 const clampPercent = (val: number | undefined): number | undefined =>
   val === undefined || !Number.isFinite(val) ? undefined : Math.min(100, Math.max(0, Math.round(val)));
+
+export function computeCacheTierPcts(stats: CacheTierStats): {
+  localPct: number;
+  lanPct: number;
+  hubPct: number;
+} | null {
+  const total = stats.local_hits + stats.lan_hits + stats.hub_fetches;
+  if (total <= 0) return null;
+  const localPct = Math.min(100, Math.max(0, Math.round((stats.local_hits / total) * 100)));
+  const lanPct = Math.min(
+    100 - localPct,
+    Math.max(0, Math.round((stats.lan_hits / total) * 100)),
+  );
+  const hubPct = 100 - localPct - lanPct;
+  return { localPct, lanPct, hubPct };
+}
+
+function seedDemoCacheSamples(pcts: {
+  localPct: number;
+  lanPct: number;
+  hubPct: number;
+}): CacheLayerTelemetrySample[] {
+  const step = (dl: number, dla: number): CacheLayerTelemetrySample => {
+    const local_pct = Math.min(100, Math.max(0, pcts.localPct + dl));
+    const lan_pct = Math.min(100 - local_pct, Math.max(0, pcts.lanPct + dla));
+    return { local_pct, lan_pct, hub_pct: 100 - local_pct - lan_pct };
+  };
+  return [
+    step(-6, 3),
+    step(-4, 2),
+    step(-2, 1),
+    { local_pct: pcts.localPct, lan_pct: pcts.lanPct, hub_pct: pcts.hubPct },
+  ];
+}
 
 function validateWolMacInput(raw: string): string | null {
   const trimmed = raw.trim();
@@ -215,20 +250,12 @@ export function MachineView({
     : "";
   const [cacheHistory, setCacheHistory] = useState<CacheLayerTelemetrySample[]>(() => {
     if (!cacheStats) return [];
-    const total = cacheStats.local_hits + cacheStats.lan_hits + cacheStats.hub_fetches;
-    if (total <= 0) return [];
-    const localPct = Math.round((cacheStats.local_hits / total) * 100);
-    const lanPct = Math.round((cacheStats.lan_hits / total) * 100);
-    const hubPct = Math.max(0, 100 - localPct - lanPct);
+    const pcts = computeCacheTierPcts(cacheStats);
+    if (!pcts) return [];
     if (bridgeApi === bridge && getRuntimeMode() === "demo") {
-      return [
-        { local_pct: Math.max(0, localPct - 6), lan_pct: Math.max(0, lanPct + 3), hub_pct: hubPct + 3 },
-        { local_pct: Math.max(0, localPct - 4), lan_pct: Math.max(0, lanPct + 2), hub_pct: hubPct + 2 },
-        { local_pct: Math.max(0, localPct - 2), lan_pct: Math.max(0, lanPct + 1), hub_pct: hubPct + 1 },
-        { local_pct: localPct, lan_pct: lanPct, hub_pct: hubPct },
-      ];
+      return seedDemoCacheSamples(pcts);
     }
-    return [{ local_pct: localPct, lan_pct: lanPct, hub_pct: hubPct }];
+    return [{ local_pct: pcts.localPct, lan_pct: pcts.lanPct, hub_pct: pcts.hubPct }];
   });
   const prevCacheKeyRef = useRef<string>(cacheStatsKey);
 
@@ -237,15 +264,18 @@ export function MachineView({
       return;
     }
     prevCacheKeyRef.current = cacheStatsKey;
-    const total = cacheStats.local_hits + cacheStats.lan_hits + cacheStats.hub_fetches;
-    if (total <= 0) return;
-    const localPct = Math.round((cacheStats.local_hits / total) * 100);
-    const lanPct = Math.round((cacheStats.lan_hits / total) * 100);
-    const hubPct = Math.max(0, 100 - localPct - lanPct);
-    setCacheHistory((prev) =>
-      [...prev, { local_pct: localPct, lan_pct: lanPct, hub_pct: hubPct }].slice(-20),
-    );
-  }, [cacheStats, cacheStatsKey]);
+    const pcts = computeCacheTierPcts(cacheStats);
+    if (!pcts) return;
+    setCacheHistory((prev) => {
+      if (prev.length === 0 && bridgeApi === bridge && getRuntimeMode() === "demo") {
+        return seedDemoCacheSamples(pcts);
+      }
+      return [
+        ...prev,
+        { local_pct: pcts.localPct, lan_pct: pcts.lanPct, hub_pct: pcts.hubPct },
+      ].slice(-20);
+    });
+  }, [bridgeApi, cacheStats, cacheStatsKey]);
 
   if (!daemon || !draft) {
     return (
@@ -481,14 +511,10 @@ export function MachineView({
   const tierLanHits = cacheStats?.lan_hits ?? 0;
   const tierHubFetches = cacheStats?.hub_fetches ?? 0;
   const tierTotalReads = tierLocalHits + tierLanHits + tierHubFetches;
-  const tierLocalPct =
-    tierTotalReads > 0 ? Math.round((tierLocalHits / tierTotalReads) * 100) : undefined;
-  const tierLanPct =
-    tierTotalReads > 0 ? Math.round((tierLanHits / tierTotalReads) * 100) : undefined;
-  const tierHubPct =
-    tierLocalPct !== undefined && tierLanPct !== undefined
-      ? Math.max(0, 100 - tierLocalPct - tierLanPct)
-      : undefined;
+  const tierPcts = cacheStats ? computeCacheTierPcts(cacheStats) : null;
+  const tierLocalPct = tierPcts?.localPct;
+  const tierLanPct = tierPcts?.lanPct;
+  const tierHubPct = tierPcts?.hubPct;
   const tierCircuitOpens = cacheStats?.lan_circuit_opens ?? 0;
   const tierLocalSeries = cacheHistory.map((s) => s.local_pct);
   const tierLanSeries = cacheHistory.map((s) => s.lan_pct);

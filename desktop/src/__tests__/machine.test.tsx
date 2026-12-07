@@ -1,7 +1,8 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
-import { MachineView } from "../views/MachineView";
+import { bridge } from "../lib/bridge";
+import { MachineView, computeCacheTierPcts } from "../views/MachineView";
 import { GIB, makeDaemonStatus, makeMockBridge } from "./fixtures";
 
 describe("MachineView role guards, ceiling clamping, and local IPC", () => {
@@ -445,5 +446,46 @@ describe("MachineView role guards, ceiling clamping, and local IPC", () => {
     expect(
       within(layersBlock).getByRole("img", { name: "This Machine CAS hit rate trend" }).tagName.toLowerCase(),
     ).toBe("svg");
+  });
+
+  it("seeds Cache Layers sparklines on daemon null -> populated in ?demo=1 and keeps pcts summing to 100", async () => {
+    const pcts = computeCacheTierPcts({
+      local_hits: 1,
+      lan_hits: 2,
+      hub_fetches: 0,
+      lan_failures: 0,
+      lan_circuit_opens: 0,
+      bytes_local: 100,
+      bytes_lan: 200,
+      bytes_hub: 0,
+    });
+    expect(pcts).toEqual({ localPct: 33, lanPct: 67, hubPct: 0 });
+    expect(pcts!.localPct + pcts!.lanPct + pcts!.hubPct).toBe(100);
+
+    const prevHref = window.location.href;
+    window.history.replaceState({}, "", "/?demo=1");
+    try {
+      const { container, rerender } = render(
+        <MachineView daemon={null} onDaemonChange={vi.fn()} bridgeApi={bridge} />,
+      );
+      expect(screen.getByText("Loading machine policy…")).toBeInTheDocument();
+
+      const populated = await bridge.getDaemonStatus();
+      rerender(<MachineView daemon={populated} onDaemonChange={vi.fn()} bridgeApi={bridge} />);
+
+      const layersBlock = container.querySelector("#compute-telemetry-cache-layers") as HTMLElement;
+      expect(layersBlock).toBeInTheDocument();
+      expect(
+        within(layersBlock).getByRole("img", { name: "This Machine CAS hit rate trend" }).tagName.toLowerCase(),
+      ).toBe("svg");
+      expect(
+        within(layersBlock).getByRole("img", { name: "LAN Peer Cache hit rate trend" }).tagName.toLowerCase(),
+      ).toBe("svg");
+      expect(
+        within(layersBlock).getByRole("img", { name: "Hub Cache fetch share trend" }).tagName.toLowerCase(),
+      ).toBe("svg");
+    } finally {
+      window.history.replaceState({}, "", prevHref);
+    }
   });
 });

@@ -858,11 +858,14 @@ export function JobsView({
                         sourceSnapshot !== undefined ? sourceSnapshot : (previewData?.snapshot ?? null);
                       const activeBisect =
                         bisectTimeline !== undefined ? bisectTimeline : (previewData?.bisect ?? null);
+                      const validFallbackSha =
+                        activeBisect?.first_bad_sha &&
+                        /^[0-9a-fA-F]{7,64}$/.test(activeBisect.first_bad_sha)
+                          ? activeBisect.first_bad_sha
+                          : null;
                       const revertCmd =
                         activeBisect?.suggested_revert_cmd ??
-                        (activeBisect?.first_bad_sha
-                          ? `git revert --no-edit ${activeBisect.first_bad_sha}`
-                          : null);
+                        (validFallbackSha ? `git revert --no-edit ${validFallbackSha}` : null);
 
                       return (
                         <>
@@ -924,10 +927,10 @@ export function JobsView({
                               </div>
                               <div className="bisect-rail" role="list" aria-label="Bisect commits">
                                 {activeBisect.commits.map((commit) => {
-                                  const isFirstBad =
-                                    activeBisect.first_bad_sha === commit.sha ||
-                                    (commit.outcome === "bad" &&
-                                      !activeBisect.first_bad_sha);
+                                  const isFirstBad = Boolean(
+                                    activeBisect.first_bad_sha &&
+                                      activeBisect.first_bad_sha === commit.sha,
+                                  );
                                   return (
                                     <div
                                       key={commit.sha}

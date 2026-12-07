@@ -238,8 +238,10 @@ pub struct TelemetryCacheTiers {
     pub lan_hits: u64,
     #[ts(type = "number")]
     pub hub_fetches: u64,
+    /// Aggregate local+LAN cache misses requiring a Hub CAS fetch (`hub_fetches`).
     #[ts(type = "number")]
     pub misses: u64,
+    /// Aggregate LAN peer fetch errors across the fleet (`lan_failures`).
     #[ts(type = "number")]
     pub errors: u64,
     #[ts(type = "number")]

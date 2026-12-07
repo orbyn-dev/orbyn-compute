@@ -1535,4 +1535,6 @@ export const bridge: ComputeBridge = {
           cb(event.payload);
         })
       : activeNonTauriBridge().onPolicyUpdated(cb),
+  getJobTelemetryPreview: async (jobId) =>
+    isTauriRuntime() ? null : (activeNonTauriBridge().getJobTelemetryPreview?.(jobId) ?? null),
 };

@@ -745,11 +745,20 @@ pub fn compute_telemetry_summary_from_snapshots(
     let queue_wait_p95_ms = if queued_waits_ms.is_empty() {
         0
     } else {
-        let idx = ((queued_waits_ms.len() * 95).div_ceil(100)).saturating_sub(1);
+        let idx = queued_waits_ms
+            .len()
+            .saturating_mul(95)
+            .div_ceil(100)
+            .saturating_sub(1)
+            .min(queued_waits_ms.len() - 1);
         queued_waits_ms[idx]
     };
 
-    recent_failures.sort_by_key(|f| f.age_secs);
+    recent_failures.sort_by(|a, b| {
+        a.age_secs
+            .cmp(&b.age_secs)
+            .then_with(|| a.job_id.cmp(&b.job_id))
+    });
     recent_failures.truncate(MAX_TELEMETRY_RECENT_FAILURES);
 
     TelemetrySummary {
@@ -1796,5 +1805,96 @@ mod tests {
         assert_eq!(paths, vec!["src/main.rs"]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compute_telemetry_summary_handles_empty_zero_capacity_and_failure_cap() {
+        use chrono::{Duration as ChronoDuration, Utc};
+        use compute_contracts::{
+            CacheTierStats, JobKind, JobPriority, JobState, JobSummaryView, NodeBudget,
+            NodeCapabilities, NodeStatus, QueueStatusResponse, RegisteredNode,
+        };
+
+        let now = Utc::now();
+
+        // 1. Empty fleet / queue / jobs.
+        let empty = super::compute_telemetry_summary_from_snapshots(
+            now,
+            300,
+            &[],
+            &QueueStatusResponse::default(),
+            &[],
+        );
+        assert_eq!(empty.queue_depth, 0);
+        assert_eq!(empty.oldest_queued_secs, 0);
+        assert_eq!(empty.queue_wait_p95_ms, 0);
+        assert_eq!(empty.active_leases, 0);
+        assert!(empty.nodes.is_empty());
+        assert!(empty.recent_failures.is_empty());
+
+        // 2. Zero-capacity / zero-counter node produces finite 0.0 percentages and rates.
+        let zero_node = RegisteredNode {
+            device_id: "zero-1".into(),
+            name: "Zero Box".into(),
+            status: NodeStatus::Ready,
+            capabilities: NodeCapabilities {
+                total_memory_bytes: 0,
+                memory_used_bytes: Some(0),
+                cache_tier_stats: Some(CacheTierStats::default()),
+                ..NodeCapabilities::default()
+            },
+            budget: NodeBudget {
+                max_storage_bytes: 0,
+                free_storage_bytes: 0,
+                ..NodeBudget::default()
+            },
+            ..RegisteredNode::default()
+        };
+
+        // 3. 25 failed jobs within window truncate to 20 sorted by (age_secs, job_id).
+        let mut jobs = Vec::new();
+        for i in (0..25usize).rev() {
+            jobs.push(JobSummaryView {
+                job_id: format!("job-fail-{i:02}"),
+                state: JobState::Failed,
+                kind: JobKind::Single,
+                priority: JobPriority::Batch,
+                shard_count: 1,
+                completed_shards: 0,
+                failed_shards: 1,
+                created_at: (now - ChronoDuration::seconds(30)).to_rfc3339(),
+                // Group identical ages to verify secondary job_id tie-breaking.
+                completed_at: Some((now - ChronoDuration::seconds((i / 3) as i64)).to_rfc3339()),
+            });
+        }
+
+        let summary = super::compute_telemetry_summary_from_snapshots(
+            now,
+            300,
+            &[zero_node],
+            &QueueStatusResponse::default(),
+            &jobs,
+        );
+        assert_eq!(summary.nodes.len(), 1);
+        let n = &summary.nodes[0];
+        assert!(n.cpu_pct.is_finite() && n.cpu_pct == 0.0);
+        assert!(n.ram_pct.is_finite() && n.ram_pct == 0.0);
+        assert!(n.disk_free_gb.is_finite() && n.disk_free_gb == 0.0);
+        assert!(n.disk_free_pct.is_finite() && n.disk_free_pct == 0.0);
+        assert!(n.cache_hit_rate_local.is_finite() && n.cache_hit_rate_local == 0.0);
+        assert!(n.cache_hit_rate_lan.is_finite() && n.cache_hit_rate_lan == 0.0);
+        assert!(n.cache_hit_rate_hub.is_finite() && n.cache_hit_rate_hub == 0.0);
+
+        assert_eq!(summary.recent_failures.len(), 20);
+        for pair in summary.recent_failures.windows(2) {
+            assert!(
+                (pair[0].age_secs, &pair[0].job_id) <= (pair[1].age_secs, &pair[1].job_id),
+                "failures must be sorted by (age_secs, job_id): {:?}",
+                pair
+            );
+        }
+        assert_eq!(summary.recent_failures[0].job_id, "job-fail-00");
+        assert_eq!(summary.recent_failures[1].job_id, "job-fail-01");
+        assert_eq!(summary.recent_failures[2].job_id, "job-fail-02");
     }
 }

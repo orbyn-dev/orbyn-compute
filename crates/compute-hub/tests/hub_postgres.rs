@@ -3502,9 +3502,6 @@ async fn waiting_for_node_v2_shard_ignores_v1_node_and_wakes_only_on_v2_node() {
     let _ = ws_v2_ready.close(None).await;
 }
 
-    let _ = std::fs::remove_dir_all(&cas_dir);
-}
-
 #[tokio::test]
 #[ignore = "requires Postgres via DATABASE_URL"]
 async fn cas_concurrent_scoped_puts_have_zero_deadlocks_and_exact_quota() {

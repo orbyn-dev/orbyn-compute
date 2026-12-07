@@ -290,12 +290,17 @@ pub async fn handle_ipc_request(req: LocalIpcRequest, state: &DaemonState) -> Lo
                             error: ApiError::new("keystore_error", e.to_string()),
                         };
                     }
-                    if let Some(dir) = config_dir
-                        && let Err(e) = crate::approval::clear_approval_state(&dir)
-                    {
-                        return LocalIpcResponse::Error {
-                            error: ApiError::new("keystore_error", e.to_string()),
-                        };
+                    if let Some(dir) = config_dir {
+                        if let Err(e) = crate::approval::clear_approval_state(&dir) {
+                            return LocalIpcResponse::Error {
+                                error: ApiError::new("keystore_error", e.to_string()),
+                            };
+                        }
+                        if let Err(e) = crate::aok::AokStore::for_config_dir(&dir).delete() {
+                            return LocalIpcResponse::Error {
+                                error: ApiError::new("keystore_error", e.to_string()),
+                            };
+                        }
                     }
                 }
                 if let Some(w) = state.worker.read().await.as_ref() {
@@ -728,6 +733,7 @@ mod tests {
             std::fs::write(cfg.join("pending-signup.json"), b"{}").expect("write pending");
             std::fs::write(cfg.join("device-trust.json"), b"{}").expect("write trust");
             std::fs::write(cfg.join("approval-join.json"), b"{}").expect("write join");
+            std::fs::write(cfg.join("aok.json"), b"{}").expect("write aok");
         };
 
         // 1. Local IPC Logout { forget_keys: true } removes identity, pending-signup, device-trust, approval-join.
@@ -758,6 +764,7 @@ mod tests {
             "pending-signup.json",
             "device-trust.json",
             "approval-join.json",
+            "aok.json",
         ] {
             assert!(
                 !ipc_dir.join(f).exists(),
@@ -765,7 +772,7 @@ mod tests {
             );
         }
 
-        // 2. client_ops::logout_device(..., true) removes the same 4 files even when daemon is offline.
+        // 2. client_ops::logout_device(..., true) removes the same 5 files even when daemon is offline.
         let ops_dir = dir.join("ops");
         std::fs::create_dir_all(&ops_dir).expect("mkdir ops");
         seed_files(&ops_dir);
@@ -778,6 +785,7 @@ mod tests {
             "pending-signup.json",
             "device-trust.json",
             "approval-join.json",
+            "aok.json",
         ] {
             assert!(
                 !ops_dir.join(f).exists(),

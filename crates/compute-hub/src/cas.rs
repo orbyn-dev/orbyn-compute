@@ -764,14 +764,11 @@ impl CasStore {
         }
         let tmp_name = format!(".tmp-obj-{object_id}-{}", Uuid::new_v4());
         let tmp_path = dest.with_file_name(tmp_name);
+        let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
         {
             let mut file = fs::File::create(&tmp_path).await?;
             file.write_all(bytes).await?;
             file.sync_all().await?;
-        }
-        if let Err(err) = fs::rename(&tmp_path, &dest).await {
-            let _ = fs::remove_file(&tmp_path).await;
-            return Err(HubError::Io(err));
         }
 
         let disk_path = dest.to_string_lossy().into_owned();
@@ -792,6 +789,10 @@ impl CasStore {
         .bind(disk_path)
         .execute(&mut *tx)
         .await?;
+
+        // Publish the destination file only after the metadata upsert succeeds, right before commit.
+        fs::rename(&tmp_path, &dest).await.map_err(HubError::Io)?;
+        tmp_guard.disarm();
 
         tx.commit().await?;
 

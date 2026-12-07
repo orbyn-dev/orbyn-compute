@@ -23,7 +23,7 @@ use compute_core::policy::{build_wol_magic_packet, is_within_quiet_hours};
 use compute_crypto::{
     AccountObjectKey, CONTEXT_WRAP_V1, CasIntegrityError, DeviceKeys, DevicePublic, JobKey,
     MAX_CHUNK_BYTES, MAX_TREE_DEPTH, MAX_TREE_VISITS, ManifestInputFile, ObjectKind, RootCap,
-    SealedPayload, TreeObjectV3, TreeV3EntryKind, build_merkle_manifest,
+    SealedPayload, TreeObjectV3, TreeV3EntryKind, V3ChunkRef, build_merkle_manifest,
     build_tree_hierarchy_with_workspace_root, build_v3_tree_hierarchy_with_workspace_root,
     chunk_aad, compress_chunk, compute_action_key_hash, decode_and_verify_tree_object,
     decode_and_verify_v3_tree, decode_hex32, decompress_chunk, encode_hex32, flatten_tree_objects,
@@ -896,7 +896,7 @@ where
     }
 
     if !avoid_v3 && let Some(aok_key) = aok {
-        let (v3_req, v3_key, v3_stats) = prepare_and_upload_job_v3_with_stats(
+        match prepare_and_upload_job_v3_with_stats(
             job,
             submitter_keys,
             recipients,
@@ -906,14 +906,21 @@ where
             cas,
         )
         .await
-        .map_err(&map_node_err)?;
-
-        match submit_job(v3_req).await {
-            Ok(resp) => return Ok((resp, v3_key, v3_stats)),
-            Err(err) if is_no_capable(&err) => {
-                // Fall back to v2 (or v1 if v2 also hits no_capable_node).
+        {
+            Ok((v3_req, v3_key, v3_stats)) => match submit_job(v3_req).await {
+                Ok(resp) => return Ok((resp, v3_key, v3_stats)),
+                Err(err) if is_no_capable(&err) => {
+                    // Fall back to v2 (or v1 if v2 also hits no_capable_node).
+                }
+                Err(err) => return Err(err),
+            },
+            Err(NodeError::Server {
+                status: 404 | 405 | 501,
+                ..
+            }) => {
+                // Older Hub without /v1/objects/* routes: step down cleanly to v2.
             }
-            Err(err) => return Err(err),
+            Err(err) => return Err(map_node_err(err)),
         }
     }
 
@@ -959,10 +966,25 @@ enum CasUploadItem<'a> {
         digest: &'a CasDigest,
         tree: &'a TreeObject,
     },
+    V3Object {
+        oid_hex: String,
+        is_tree: bool,
+        sealed_bytes: Vec<u8>,
+    },
+    V3ScopedCommand {
+        cas_key: String,
+        sealed_bytes: Vec<u8>,
+    },
+}
+
+enum UploadedObjectKind {
+    Chunk,
+    Tree,
+    ScopedCommand,
 }
 
 struct UploadedObjectStats {
-    is_tree: bool,
+    kind: UploadedObjectKind,
     sealed_len: u64,
     seal_dur: Duration,
 }
@@ -993,6 +1015,24 @@ struct FetchedChunkObject {
     verify_decrypt_dur: Duration,
 }
 
+struct FetchedV3Tree {
+    oid: [u8; 32],
+    pt_digest: [u8; 32],
+    tree: TreeObjectV3,
+    encoded: Vec<u8>,
+    from_lan: bool,
+    ciphertext_bytes: u64,
+    verify_decrypt_dur: Duration,
+}
+
+struct FetchedV3Chunk {
+    pt_digest: [u8; 32],
+    plaintext: Vec<u8>,
+    from_lan: bool,
+    ciphertext_bytes: u64,
+    verify_decrypt_dur: Duration,
+}
+
 async fn upload_single_cas_item<'a>(
     account_id: &'a str,
     job_id: &'a str,
@@ -1010,7 +1050,7 @@ async fn upload_single_cas_item<'a>(
             cas.put_chunk_scoped(job_id, blake3_hex, sealed_bytes)
                 .await?;
             Ok(UploadedObjectStats {
-                is_tree: false,
+                kind: UploadedObjectKind::Chunk,
                 sealed_len,
                 seal_dur,
             })
@@ -1031,9 +1071,37 @@ async fn upload_single_cas_item<'a>(
             cas.put_chunk_scoped(job_id, &digest.blake3_hex, sealed_bytes)
                 .await?;
             Ok(UploadedObjectStats {
-                is_tree: true,
+                kind: UploadedObjectKind::Tree,
                 sealed_len,
                 seal_dur,
+            })
+        }
+        CasUploadItem::V3Object {
+            oid_hex,
+            is_tree,
+            sealed_bytes,
+        } => {
+            let sealed_len = u64::try_from(sealed_bytes.len()).unwrap_or(u64::MAX);
+            cas.put_object(&oid_hex, sealed_bytes).await?;
+            Ok(UploadedObjectStats {
+                kind: if is_tree {
+                    UploadedObjectKind::Tree
+                } else {
+                    UploadedObjectKind::Chunk
+                },
+                sealed_len,
+                seal_dur: Duration::ZERO,
+            })
+        }
+        CasUploadItem::V3ScopedCommand {
+            cas_key,
+            sealed_bytes,
+        } => {
+            cas.put_chunk_scoped(job_id, &cas_key, sealed_bytes).await?;
+            Ok(UploadedObjectStats {
+                kind: UploadedObjectKind::ScopedCommand,
+                sealed_len: 0,
+                seal_dur: Duration::ZERO,
             })
         }
     }
@@ -1072,10 +1140,14 @@ async fn upload_cas_items_bounded<'a>(
     while let Some(item_stats) = stream.try_next().await? {
         stats.seal_dur += item_stats.seal_dur;
         stats.bytes_uploaded = stats.bytes_uploaded.saturating_add(item_stats.sealed_len);
-        if item_stats.is_tree {
-            stats.trees_uploaded = stats.trees_uploaded.saturating_add(1);
-        } else {
-            stats.chunks_uploaded = stats.chunks_uploaded.saturating_add(1);
+        match item_stats.kind {
+            UploadedObjectKind::Chunk => {
+                stats.chunks_uploaded = stats.chunks_uploaded.saturating_add(1);
+            }
+            UploadedObjectKind::Tree => {
+                stats.trees_uploaded = stats.trees_uploaded.saturating_add(1);
+            }
+            UploadedObjectKind::ScopedCommand => {}
         }
     }
     stats.upload_wall_dur = wall_start.elapsed();
@@ -1312,6 +1384,8 @@ async fn prepare_and_upload_job_with_stats_and_concurrency(
 
 /// Builds, encrypts (under `aok`), and uploads a v3 account-scoped workspace tree & chunks,
 /// while keeping per-shard command specs job-scoped in `/v1/cas` sealed under `JobKey`.
+///
+/// Missing objects are uploaded concurrently up to [`cas_upload_concurrency()`].
 pub async fn prepare_and_upload_job_v3_with_stats(
     job: &JobSpec,
     submitter_keys: &DeviceKeys,
@@ -1321,35 +1395,58 @@ pub async fn prepare_and_upload_job_v3_with_stats(
     aok: &AccountObjectKey,
     cas: &dyn CasTransport,
 ) -> Result<(SubmitJobRequest, JobKey, SubmitSyncStats), NodeError> {
+    prepare_and_upload_job_v3_with_stats_and_concurrency(
+        job,
+        submitter_keys,
+        recipients,
+        workspace_files,
+        shard_commands,
+        aok,
+        cas,
+        cas_upload_concurrency(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare_and_upload_job_v3_with_stats_and_concurrency(
+    job: &JobSpec,
+    submitter_keys: &DeviceKeys,
+    recipients: &[(String, DevicePublic)],
+    workspace_files: &[ManifestInputFile<'_>],
+    shard_commands: &HashMap<String, EncryptedShardCommand>,
+    aok: &AccountObjectKey,
+    cas: &dyn CasTransport,
+    upload_concurrency: usize,
+) -> Result<(SubmitJobRequest, JobKey, SubmitSyncStats), NodeError> {
     let total_start = Instant::now();
     let files_scanned = u64::try_from(workspace_files.len()).unwrap_or(u64::MAX);
     let bytes_scanned = workspace_files
         .iter()
         .fold(0u64, |acc, f| acc.saturating_add(f.data.len() as u64));
 
-    let hash_seal_start = Instant::now();
-    let subkeys = aok.derive_subkeys(&job.account_id)?;
-    let (built, _) = build_v3_tree_hierarchy_with_workspace_root(
-        &job.account_id,
-        &subkeys,
-        workspace_files,
-        &[],
-        false,
-        MAX_CHUNK_BYTES,
-    )?;
-
     let mut job_with_manifest = job.clone();
     let needs_workspace_root = job_with_manifest
         .shards
         .iter()
         .any(|s| s.use_action_cache && s.action_key_hash.is_empty());
-    if needs_workspace_root {
-        let root_pt_hex = encode_hex32(&built.root_cap.root_pt_digest);
+
+    let hash_seal_start = Instant::now();
+    let subkeys = aok.derive_subkeys(&job.account_id)?;
+    let (built, workspace_root) = build_v3_tree_hierarchy_with_workspace_root(
+        &job.account_id,
+        &subkeys,
+        workspace_files,
+        &[],
+        needs_workspace_root,
+        MAX_CHUNK_BYTES,
+    )?;
+    if let Some(ws_root) = workspace_root {
         populate_action_key_hashes(
             &mut job_with_manifest.shards,
             &job_with_manifest.edges,
             shard_commands,
-            &root_pt_hex,
+            &ws_root,
         )?;
     }
 
@@ -1419,10 +1516,7 @@ pub async fn prepare_and_upload_job_v3_with_stats(
 
     let chunks_total = u64::try_from(built.chunks.len()).unwrap_or(u64::MAX);
     let trees_total = u64::try_from(built.trees.len()).unwrap_or(u64::MAX);
-    let mut chunks_missing = 0u64;
     let mut chunks_skipped = 0u64;
-    let mut trees_uploaded = 0u64;
-    let mut bytes_uploaded = 0u64;
     let mut upload_dur = Duration::ZERO;
 
     let mut chunk_entries: Vec<(String, &compute_crypto::SealedObject)> = built
@@ -1455,39 +1549,49 @@ pub async fn prepare_and_upload_job_v3_with_stats(
         list.into_iter().collect()
     };
 
+    let mut upload_items: Vec<CasUploadItem<'_>> =
+        Vec::with_capacity(missing.len() + sealed_cmds.len());
     for (oid_hex, chunk) in &chunk_entries {
         if missing.contains(oid_hex) {
-            let sealed_bytes = chunk.payload.to_bytes();
-            let sealed_len = u64::try_from(sealed_bytes.len()).unwrap_or(u64::MAX);
-            let put_start = Instant::now();
-            cas.put_object(oid_hex, sealed_bytes).await?;
-            upload_dur += put_start.elapsed();
-            chunks_missing = chunks_missing.saturating_add(1);
-            bytes_uploaded = bytes_uploaded.saturating_add(sealed_len);
+            upload_items.push(CasUploadItem::V3Object {
+                oid_hex: oid_hex.clone(),
+                is_tree: false,
+                sealed_bytes: chunk.payload.to_bytes(),
+            });
         } else {
             chunks_skipped = chunks_skipped.saturating_add(1);
         }
     }
-
     for (oid_hex, tree) in &tree_entries {
         if missing.contains(oid_hex) {
-            let sealed_bytes = tree.payload.to_bytes();
-            let sealed_len = u64::try_from(sealed_bytes.len()).unwrap_or(u64::MAX);
-            let put_start = Instant::now();
-            cas.put_object(oid_hex, sealed_bytes).await?;
-            upload_dur += put_start.elapsed();
-            trees_uploaded = trees_uploaded.saturating_add(1);
-            bytes_uploaded = bytes_uploaded.saturating_add(sealed_len);
+            upload_items.push(CasUploadItem::V3Object {
+                oid_hex: oid_hex.clone(),
+                is_tree: true,
+                sealed_bytes: tree.payload.to_bytes(),
+            });
         }
     }
-
     // Shard commands stay job-scoped in /v1/cas sealed under JobKey (never in account_objects).
-    for (cmd_key_hex, sealed_cmd_bytes) in sealed_cmds {
-        let put_start = Instant::now();
-        cas.put_chunk_scoped(&job_with_manifest.job_id, &cmd_key_hex, sealed_cmd_bytes)
-            .await?;
-        upload_dur += put_start.elapsed();
+    for (cas_key, sealed_bytes) in sealed_cmds {
+        upload_items.push(CasUploadItem::V3ScopedCommand {
+            cas_key,
+            sealed_bytes,
+        });
     }
+
+    let batch = upload_cas_items_bounded(
+        &job_with_manifest.account_id,
+        &job_with_manifest.job_id,
+        &job_key,
+        cas,
+        upload_items,
+        upload_concurrency,
+    )
+    .await?;
+    upload_dur += batch.upload_wall_dur;
+    let chunks_missing = batch.chunks_uploaded;
+    let trees_uploaded = batch.trees_uploaded;
+    let bytes_uploaded = batch.bytes_uploaded;
 
     let manifest_ref = ManifestRef {
         version: MANIFEST_VERSION_V3,
@@ -1863,7 +1967,6 @@ impl WorkerRuntime {
     /// (never scanning [`CasStore`] or exposing v3 `pt_digest`s / leaf chunks).
     pub fn warm_ring_digests(&self) -> Vec<String> {
         self.warm_ring.snapshot_sorted()
-    }
     }
 
     /// Returns true if the worker is currently preempted by local politeness or battery policy.
@@ -2851,7 +2954,8 @@ impl WorkerRuntime {
                             &sealed_manifest,
                         )?;
                         mat_acc.record_verify_decrypt(dec_start.elapsed());
-                        if (sealed_manifest_bytes.len() as u64) <= policy.ceiling.max_storage_bytes {
+                        if (sealed_manifest_bytes.len() as u64) <= policy.ceiling.max_storage_bytes
+                        {
                             let write_start = Instant::now();
                             let _ = self.cache.put_unverified_blob(
                                 &manifest_digest.blake3_hex,
@@ -3335,55 +3439,15 @@ impl WorkerRuntime {
     /// Prefetches uncached chunks with bounded concurrency (`cas_fetch_concurrency()`), then writes
     /// verified files to `target_dir`. `MaterializeSyncStats::fetch_ms` records the wall-clock
     /// duration of the concurrent prefetch batch.
-    #[allow(clippy::too_many_arguments)]
-    async fn fetch_and_open_v3_object(
+    async fn fetch_remote_v3_hub_object(
         &self,
         account_id: &str,
         kind: ObjectKind,
         object_id: &[u8; 32],
         dek: &[u8; 32],
         pt_digest: &[u8; 32],
-        max_storage_bytes: u64,
-        pinned_hashes: &mut Vec<String>,
-        stats: &mut MaterializeStatsAccumulator,
-    ) -> Result<Vec<u8>, NodeError> {
-        let pt_hex = encode_hex32(pt_digest);
+    ) -> Result<(Vec<u8>, u64, Duration), NodeError> {
         let oid_hex = encode_hex32(object_id);
-        self.cache.pin(&pt_hex)?;
-        pinned_hashes.push(pt_hex.clone());
-
-        if self.cache.contains(&pt_hex) {
-            let (bytes, _read_dur, verify_dur) = self.cache.get_verified_timed(&pt_hex)?;
-            match kind {
-                ObjectKind::Tree => stats.record_tree_local_hit(verify_dur),
-                ObjectKind::Chunk => stats.record_local_hit(verify_dur),
-            }
-            return Ok(bytes);
-        }
-
-        if let Some(lan_fetch) = self.try_fetch_lan_object_with_stats(&pt_hex, false).await {
-            match kind {
-                ObjectKind::Tree => stats.record_tree_lan_hit(
-                    lan_fetch.ciphertext_bytes,
-                    lan_fetch.fetch_dur,
-                    lan_fetch.verify_decrypt_dur,
-                ),
-                ObjectKind::Chunk => stats.record_lan_hit(
-                    lan_fetch.ciphertext_bytes,
-                    lan_fetch.fetch_dur,
-                    lan_fetch.verify_decrypt_dur,
-                ),
-            }
-            if (lan_fetch.plaintext.len() as u64) <= max_storage_bytes {
-                let write_start = Instant::now();
-                self.cache
-                    .put_verified(&pt_hex, &lan_fetch.plaintext, max_storage_bytes)?;
-                stats.record_write(write_start.elapsed());
-            }
-            return Ok(lan_fetch.plaintext);
-        }
-
-        let fetch_start = Instant::now();
         let sealed_bytes = match self.cas_transport.get_object(&oid_hex).await {
             Ok(bytes) => bytes,
             Err(NodeError::Server { status: 404, .. }) => {
@@ -3394,25 +3458,95 @@ impl WorkerRuntime {
             }
             Err(err) => return Err(err),
         };
-        let fetch_dur = fetch_start.elapsed();
         let ciphertext_bytes = u64::try_from(sealed_bytes.len()).unwrap_or(u64::MAX);
 
         let dec_start = Instant::now();
         let sealed = SealedPayload::from_bytes(&sealed_bytes)?;
         let plaintext = open_object(account_id, kind, object_id, dek, pt_digest, &sealed)?;
         let dec_dur = dec_start.elapsed();
-        match kind {
-            ObjectKind::Tree => stats.record_tree_hub_fetch(ciphertext_bytes, fetch_dur, dec_dur),
-            ObjectKind::Chunk => stats.record_hub_fetch(ciphertext_bytes, fetch_dur, dec_dur),
+        Ok((plaintext, ciphertext_bytes, dec_dur))
+    }
+
+    async fn fetch_remote_v3_tree(
+        &self,
+        account_id: &str,
+        oid: [u8; 32],
+        dek: [u8; 32],
+        pt_digest: [u8; 32],
+    ) -> Result<FetchedV3Tree, NodeError> {
+        let pt_hex = encode_hex32(&pt_digest);
+        if let Some(lan_tier) = self.build_lan_peer_tier(false)
+            && let Some((lan_fetch, (tree, dec_dur))) = lan_tier
+                .fetch_verified_with_stats(&pt_hex, |fetched| {
+                    let dec_start = Instant::now();
+                    let tree = decode_and_verify_v3_tree(&fetched.plaintext, &pt_digest)?;
+                    Ok((tree, dec_start.elapsed()))
+                })
+                .await
+        {
+            return Ok(FetchedV3Tree {
+                oid,
+                pt_digest,
+                tree,
+                encoded: lan_fetch.plaintext,
+                from_lan: true,
+                ciphertext_bytes: lan_fetch.ciphertext_bytes,
+                verify_decrypt_dur: lan_fetch.verify_decrypt_dur + dec_dur,
+            });
         }
 
-        if (plaintext.len() as u64) <= max_storage_bytes {
-            let write_start = Instant::now();
-            self.cache
-                .put_verified(&pt_hex, &plaintext, max_storage_bytes)?;
-            stats.record_write(write_start.elapsed());
+        let (encoded, ciphertext_bytes, base_dec_dur) = self
+            .fetch_remote_v3_hub_object(account_id, ObjectKind::Tree, &oid, &dek, &pt_digest)
+            .await?;
+        let dec_start = Instant::now();
+        let tree = decode_and_verify_v3_tree(&encoded, &pt_digest)?;
+        let verify_decrypt_dur = base_dec_dur + dec_start.elapsed();
+        Ok(FetchedV3Tree {
+            oid,
+            pt_digest,
+            tree,
+            encoded,
+            from_lan: false,
+            ciphertext_bytes,
+            verify_decrypt_dur,
+        })
+    }
+
+    async fn fetch_remote_v3_chunk(
+        &self,
+        account_id: &str,
+        chunk: V3ChunkRef,
+    ) -> Result<FetchedV3Chunk, NodeError> {
+        let pt_hex = encode_hex32(&chunk.pt_digest);
+        if let Some(lan_tier) = self.build_lan_peer_tier(false)
+            && let Some((permit, lan_fetch)) = lan_tier.fetch_with_permit(&pt_hex).await
+        {
+            permit.record_success();
+            return Ok(FetchedV3Chunk {
+                pt_digest: chunk.pt_digest,
+                plaintext: lan_fetch.plaintext,
+                from_lan: true,
+                ciphertext_bytes: lan_fetch.ciphertext_bytes,
+                verify_decrypt_dur: lan_fetch.verify_decrypt_dur,
+            });
         }
-        Ok(plaintext)
+
+        let (plaintext, ciphertext_bytes, verify_decrypt_dur) = self
+            .fetch_remote_v3_hub_object(
+                account_id,
+                ObjectKind::Chunk,
+                &chunk.object_id,
+                &chunk.dek,
+                &chunk.pt_digest,
+            )
+            .await?;
+        Ok(FetchedV3Chunk {
+            pt_digest: chunk.pt_digest,
+            plaintext,
+            from_lan: false,
+            ciphertext_bytes,
+            verify_decrypt_dur,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3454,26 +3588,20 @@ impl WorkerRuntime {
             oid: [u8; 32],
             dek: [u8; 32],
             pt_digest: [u8; 32],
-            depth: usize,
         }
 
-        let mut tree_cache: HashMap<[u8; 32], TreeObjectV3> = HashMap::new();
-        let mut pending: Vec<PendingV3Tree> = vec![PendingV3Tree {
+        let concurrency = cas_fetch_concurrency();
+        let mut tree_cache: HashMap<[u8; 32], (TreeObjectV3, [u8; 32])> = HashMap::new();
+        let mut current_level: Vec<PendingV3Tree> = vec![PendingV3Tree {
             oid: root_cap.root_object_id,
             dek: root_cap.root_dek,
             pt_digest: root_cap.root_pt_digest,
-            depth: 0,
         }];
+        let mut depth: usize = 0;
         let mut nodes_visited: usize = 0;
         let mut walked_tree_object_ids: Vec<String> = Vec::new();
 
-        while let Some(PendingV3Tree {
-            oid,
-            dek,
-            pt_digest,
-            depth,
-        }) = pending.pop()
-        {
+        while !current_level.is_empty() {
             if depth > MAX_TREE_DEPTH {
                 return Err(CasIntegrityError::TreeLimitExceeded {
                     limit_name: "max tree depth",
@@ -3481,74 +3609,221 @@ impl WorkerRuntime {
                 }
                 .into());
             }
-            if let Some(existing) = tree_cache.get(&oid) {
-                // Ensure duplicate references still enforce consistent plaintext digest if needed.
-                let _ = existing;
-                continue;
-            }
-            nodes_visited = nodes_visited.saturating_add(1);
-            if nodes_visited > MAX_TREE_VISITS {
-                return Err(CasIntegrityError::TreeLimitExceeded {
-                    limit_name: "max tree visits",
-                    limit: MAX_TREE_VISITS,
+
+            let mut next_level: Vec<PendingV3Tree> = Vec::new();
+            let mut next_level_seen: HashMap<[u8; 32], [u8; 32]> = HashMap::new();
+            let mut level_seen: HashMap<[u8; 32], [u8; 32]> = HashMap::new();
+            let mut to_fetch_remote: Vec<PendingV3Tree> = Vec::new();
+
+            let mut enqueue_children = |tree: &TreeObjectV3| -> Result<(), NodeError> {
+                for entry in &tree.entries {
+                    if matches!(
+                        entry.kind,
+                        TreeV3EntryKind::Dir | TreeV3EntryKind::InlineShard
+                    ) {
+                        if let Some(&seen_pt) = next_level_seen.get(&entry.object_id) {
+                            if seen_pt != entry.pt_digest {
+                                return Err(CasIntegrityError::DigestMismatch {
+                                    expected: encode_hex32(&seen_pt),
+                                    actual: encode_hex32(&entry.pt_digest),
+                                }
+                                .into());
+                            }
+                            continue;
+                        }
+                        next_level_seen.insert(entry.object_id, entry.pt_digest);
+                        next_level.push(PendingV3Tree {
+                            oid: entry.object_id,
+                            dek: entry.dek,
+                            pt_digest: entry.pt_digest,
+                        });
+                    }
                 }
-                .into());
+                Ok(())
+            };
+
+            for item in current_level {
+                if let Some((_, cached_pt)) = tree_cache.get(&item.oid) {
+                    if *cached_pt != item.pt_digest {
+                        return Err(CasIntegrityError::DigestMismatch {
+                            expected: encode_hex32(cached_pt),
+                            actual: encode_hex32(&item.pt_digest),
+                        }
+                        .into());
+                    }
+                    continue;
+                }
+                if let Some(&seen_pt) = level_seen.get(&item.oid) {
+                    if seen_pt != item.pt_digest {
+                        return Err(CasIntegrityError::DigestMismatch {
+                            expected: encode_hex32(&seen_pt),
+                            actual: encode_hex32(&item.pt_digest),
+                        }
+                        .into());
+                    }
+                    continue;
+                }
+
+                nodes_visited = nodes_visited.saturating_add(1);
+                if nodes_visited > MAX_TREE_VISITS {
+                    return Err(CasIntegrityError::TreeLimitExceeded {
+                        limit_name: "max tree visits",
+                        limit: MAX_TREE_VISITS,
+                    }
+                    .into());
+                }
+                level_seen.insert(item.oid, item.pt_digest);
+
+                let pt_hex = encode_hex32(&item.pt_digest);
+                self.cache.pin(&pt_hex)?;
+                pinned_hashes.push(pt_hex.clone());
+
+                if self.cache.contains(&pt_hex) {
+                    let (encoded, _read_dur, verify_dur) =
+                        self.cache.get_verified_timed(&pt_hex)?;
+                    let dec_start = Instant::now();
+                    let tree = match decode_and_verify_v3_tree(&encoded, &item.pt_digest) {
+                        Ok(tree) => {
+                            stats.record_tree_local_hit(verify_dur + dec_start.elapsed());
+                            self.cache_tier_metrics
+                                .record_local_hit(encoded.len() as u64);
+                            tree
+                        }
+                        Err(err) => {
+                            let _ = self.cache.remove_blob(&pt_hex);
+                            return Err(err.into());
+                        }
+                    };
+                    walked_tree_object_ids.push(encode_hex32(&item.oid));
+                    enqueue_children(&tree)?;
+                    tree_cache.insert(item.oid, (tree, item.pt_digest));
+                } else {
+                    to_fetch_remote.push(item);
+                }
             }
 
-            let encoded = self
-                .fetch_and_open_v3_object(
-                    account_id,
-                    ObjectKind::Tree,
-                    &oid,
-                    &dek,
-                    &pt_digest,
-                    max_storage_bytes,
-                    pinned_hashes,
-                    stats,
-                )
-                .await?;
-            let dec_start = Instant::now();
-            let tree = decode_and_verify_v3_tree(&encoded, &pt_digest)?;
-            stats.record_verify_decrypt(dec_start.elapsed());
+            if !to_fetch_remote.is_empty() {
+                let fetch_batch_start = Instant::now();
+                let mut stream = futures_util::stream::iter(to_fetch_remote)
+                    .map(|item| {
+                        Ok::<_, NodeError>(self.fetch_remote_v3_tree(
+                            account_id,
+                            item.oid,
+                            item.dek,
+                            item.pt_digest,
+                        ))
+                    })
+                    .try_buffer_unordered(concurrency);
 
-            walked_tree_object_ids.push(encode_hex32(&oid));
-            for entry in &tree.entries {
-                if matches!(
-                    entry.kind,
-                    TreeV3EntryKind::Dir | TreeV3EntryKind::InlineShard
-                ) {
-                    pending.push(PendingV3Tree {
-                        oid: entry.object_id,
-                        dek: entry.dek,
-                        pt_digest: entry.pt_digest,
-                        depth: depth + 1,
-                    });
+                while let Some(fetched) = stream.try_next().await? {
+                    if fetched.from_lan {
+                        stats.record_tree_lan_hit(
+                            fetched.ciphertext_bytes,
+                            Duration::ZERO,
+                            fetched.verify_decrypt_dur,
+                        );
+                        self.cache_tier_metrics
+                            .record_lan_hit(fetched.ciphertext_bytes);
+                    } else {
+                        stats.record_tree_hub_fetch(
+                            fetched.ciphertext_bytes,
+                            Duration::ZERO,
+                            fetched.verify_decrypt_dur,
+                        );
+                        self.cache_tier_metrics
+                            .record_hub_fetch(fetched.ciphertext_bytes);
+                    }
+                    if (fetched.encoded.len() as u64) <= max_storage_bytes {
+                        let pt_hex = encode_hex32(&fetched.pt_digest);
+                        let write_start = Instant::now();
+                        self.cache
+                            .put_verified(&pt_hex, &fetched.encoded, max_storage_bytes)?;
+                        stats.record_write(write_start.elapsed());
+                    }
+                    walked_tree_object_ids.push(encode_hex32(&fetched.oid));
+                    enqueue_children(&fetched.tree)?;
+                    tree_cache.insert(fetched.oid, (fetched.tree, fetched.pt_digest));
                 }
+                stats.record_fetch_dur(fetch_batch_start.elapsed());
             }
-            tree_cache.insert(oid, tree);
+
+            current_level = next_level;
+            depth = depth.saturating_add(1);
         }
 
         // Report ONLY v3 tree object_ids in heartbeat warm_cas_digests (never pt_digests or chunks).
         self.warm_ring.record(walked_tree_object_ids);
 
-        let (flattened, merkle) = flatten_v3_tree_objects(&root_cap, &tree_cache)?;
+        let tree_map: HashMap<[u8; 32], TreeObjectV3> =
+            tree_cache.into_iter().map(|(k, (t, _))| (k, t)).collect();
+        let (flattened, merkle) = flatten_v3_tree_objects(&root_cap, &tree_map)?;
         verify_merkle_manifest(&merkle)?;
 
+        let mut missing_chunks: Vec<V3ChunkRef> = Vec::new();
+        let mut missing_seen: HashSet<[u8; 32]> = HashSet::new();
+        for file in &flattened {
+            for chunk in &file.chunks {
+                let pt_hex = encode_hex32(&chunk.pt_digest);
+                self.cache.pin(&pt_hex)?;
+                pinned_hashes.push(pt_hex.clone());
+                if !self.cache.contains(&pt_hex) && missing_seen.insert(chunk.pt_digest) {
+                    missing_chunks.push(chunk.clone());
+                }
+            }
+        }
+
+        let mut oversized_chunks: HashMap<[u8; 32], Vec<u8>> = HashMap::new();
+        if !missing_chunks.is_empty() {
+            let fetch_batch_start = Instant::now();
+            let mut stream = futures_util::stream::iter(missing_chunks)
+                .map(|chunk| Ok::<_, NodeError>(self.fetch_remote_v3_chunk(account_id, chunk)))
+                .try_buffer_unordered(concurrency);
+
+            while let Some(fetched) = stream.try_next().await? {
+                if fetched.from_lan {
+                    stats.record_lan_hit(
+                        fetched.ciphertext_bytes,
+                        Duration::ZERO,
+                        fetched.verify_decrypt_dur,
+                    );
+                    self.cache_tier_metrics
+                        .record_lan_hit(fetched.ciphertext_bytes);
+                } else {
+                    stats.record_hub_fetch(
+                        fetched.ciphertext_bytes,
+                        Duration::ZERO,
+                        fetched.verify_decrypt_dur,
+                    );
+                    self.cache_tier_metrics
+                        .record_hub_fetch(fetched.ciphertext_bytes);
+                }
+                if (fetched.plaintext.len() as u64) <= max_storage_bytes {
+                    let pt_hex = encode_hex32(&fetched.pt_digest);
+                    let write_start = Instant::now();
+                    self.cache
+                        .put_verified(&pt_hex, &fetched.plaintext, max_storage_bytes)?;
+                    stats.record_write(write_start.elapsed());
+                } else {
+                    oversized_chunks.insert(fetched.pt_digest, fetched.plaintext);
+                }
+            }
+            stats.record_fetch_dur(fetch_batch_start.elapsed());
+        }
+
+        let mut prefetched_pts = missing_seen;
         for (file, merkle_entry) in flattened.iter().zip(merkle.entries.iter()) {
             let mut chunk_bufs: Vec<Vec<u8>> = Vec::with_capacity(file.chunks.len());
             for chunk in &file.chunks {
-                let pt = self
-                    .fetch_and_open_v3_object(
-                        account_id,
-                        ObjectKind::Chunk,
-                        &chunk.object_id,
-                        &chunk.dek,
-                        &chunk.pt_digest,
-                        max_storage_bytes,
-                        pinned_hashes,
-                        stats,
-                    )
-                    .await?;
+                if let Some(pt) = oversized_chunks.remove(&chunk.pt_digest) {
+                    chunk_bufs.push(pt);
+                    continue;
+                }
+                let pt_hex = encode_hex32(&chunk.pt_digest);
+                let (pt, _read_dur, verify_dur) = self.cache.get_verified_timed(&pt_hex)?;
+                if !prefetched_pts.remove(&chunk.pt_digest) {
+                    stats.record_local_hit(verify_dur);
+                    self.cache_tier_metrics.record_local_hit(pt.len() as u64);
+                }
                 chunk_bufs.push(pt);
             }
             let write_start = Instant::now();
@@ -3575,6 +3850,7 @@ impl WorkerRuntime {
         let cmd_bytes = decompress_chunk(&compressed_cmd)?;
         let cmd: EncryptedShardCommand = serde_json::from_slice(&cmd_bytes)?;
         stats.bytes_fetched_hub = stats.bytes_fetched_hub.saturating_add(ciphertext_bytes);
+        self.cache_tier_metrics.record_hub_fetch(ciphertext_bytes);
         stats.fetch_dur += fetch_dur;
         stats.verify_decrypt_dur += dec_start.elapsed();
         Ok(cmd)
@@ -8976,5 +9252,290 @@ mod tests {
             final_req.job.effective_manifest_version(),
             MANIFEST_VERSION_V2
         );
+
+        // N3: Older Hub returning HTTP 404 on /v1/objects/missing also steps down to v2.
+        struct LegacyHubCas(MemoryCas);
+        impl CasTransport for LegacyHubCas {
+            fn missing_chunks<'a>(
+                &'a self,
+                digests: Vec<String>,
+            ) -> BoxFuture<'a, Result<Vec<String>, NodeError>> {
+                self.0.missing_chunks(digests)
+            }
+            fn put_chunk<'a>(
+                &'a self,
+                blake3_hex: &'a str,
+                ciphertext: Vec<u8>,
+            ) -> BoxFuture<'a, Result<(), NodeError>> {
+                self.0.put_chunk(blake3_hex, ciphertext)
+            }
+            fn get_chunk<'a>(
+                &'a self,
+                blake3_hex: &'a str,
+            ) -> BoxFuture<'a, Result<Vec<u8>, NodeError>> {
+                self.0.get_chunk(blake3_hex)
+            }
+            fn missing_objects<'a>(
+                &'a self,
+                _object_ids: Vec<String>,
+            ) -> BoxFuture<'a, Result<Vec<String>, NodeError>> {
+                Box::pin(async {
+                    Err(NodeError::Server {
+                        status: 404,
+                        code: "not_found".into(),
+                        message: "legacy hub without /v1/objects".into(),
+                    })
+                })
+            }
+        }
+        let legacy_cas = LegacyHubCas(MemoryCas::default());
+        let (legacy_req, _legacy_key, _legacy_stats) = prepare_and_submit_with_version_fallback(
+            &job,
+            &sub_keys,
+            &recipients,
+            &files,
+            &cmds,
+            Some(&aok),
+            &legacy_cas,
+            || async {
+                Ok(NodeListResponse {
+                    nodes: vec![RegisteredNode {
+                        device_id: "node-1".into(),
+                        status: NodeStatus::Ready,
+                        capabilities: compute_contracts::NodeCapabilities {
+                            supported_manifest_versions: vec![1, 2, 3],
+                            ..compute_contracts::NodeCapabilities::default()
+                        },
+                        budget: NodeBudget {
+                            sharing_enabled: true,
+                            ..NodeBudget::default()
+                        },
+                        ..RegisteredNode::default()
+                    }],
+                })
+            },
+            |req| async move { Ok(req) },
+            is_no_capable_node_error,
+            std::convert::identity,
+        )
+        .await
+        .expect("404 on /v1/objects falls back to v2");
+        assert_eq!(
+            legacy_req.job.effective_manifest_version(),
+            MANIFEST_VERSION_V2
+        );
+    }
+
+    #[tokio::test]
+    async fn v3_action_key_hash_is_invariant_under_aok_rotation() {
+        let cas = MemoryCas::default();
+        let sub_keys = DeviceKeys::generate().expect("sub keys");
+        let worker_keys = DeviceKeys::generate().expect("worker keys");
+        let recipients = vec![("node-1".to_string(), worker_keys.public())];
+        let aok1 = AccountObjectKey::generate().expect("aok1");
+        let aok2 = AccountObjectKey::generate().expect("aok2");
+
+        let ws_files = [
+            ManifestInputFile {
+                path: "src/lib.rs",
+                executable: false,
+                data: b"pub fn answer() -> u32 { 42 }\n",
+            },
+            ManifestInputFile {
+                path: "Cargo.toml",
+                executable: false,
+                data: b"[package]\nname = \"demo\"\n",
+            },
+        ];
+        let shard = ShardSpec {
+            shard_id: "s0".into(),
+            use_action_cache: true,
+            ..ShardSpec::default()
+        };
+        let cmds = HashMap::from([(
+            "s0".to_string(),
+            EncryptedShardCommand {
+                image: Some("rust:1.85".into()),
+                command: vec!["cargo".into(), "test".into()],
+                env: Vec::new(),
+            },
+        )]);
+
+        let job1 = JobSpec {
+            job_id: "job-rot-1".into(),
+            account_id: "acct-rot".into(),
+            submitter_device_id: "sub-1".into(),
+            shards: vec![shard.clone()],
+            ..JobSpec::default()
+        };
+        let job2 = JobSpec {
+            job_id: "job-rot-2".into(),
+            ..job1.clone()
+        };
+
+        let (req1, _, _) = prepare_and_upload_job_v3_with_stats(
+            &job1,
+            &sub_keys,
+            &recipients,
+            &ws_files,
+            &cmds,
+            &aok1,
+            &cas,
+        )
+        .await
+        .expect("upload 1");
+        let (req2, _, _) = prepare_and_upload_job_v3_with_stats(
+            &job2,
+            &sub_keys,
+            &recipients,
+            &ws_files,
+            &cmds,
+            &aok2,
+            &cas,
+        )
+        .await
+        .expect("upload 2");
+
+        assert_ne!(
+            req1.manifest.as_ref().expect("m1").root_tree.blake3_hex,
+            req2.manifest.as_ref().expect("m2").root_tree.blake3_hex,
+            "different AOKs must produce distinct root object_ids"
+        );
+        assert!(!req1.job.shards[0].action_key_hash.is_empty());
+        assert_eq!(
+            req1.job.shards[0].action_key_hash, req2.job.shards[0].action_key_hash,
+            "M2: action_key_hash must remain identical across AOK rotation"
+        );
+    }
+
+    #[tokio::test]
+    async fn v3_rejects_duplicate_object_id_with_mismatched_pt_digest() {
+        use compute_crypto::{TreeV3Entry, encode_v3_tree};
+
+        let dir = std::env::temp_dir().join(format!("orbyn-v3-dup-pt-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let cas = Arc::new(MemoryCas::default());
+        let sub_keys = DeviceKeys::generate().expect("sub keys");
+        let worker_keys = DeviceKeys::generate().expect("worker keys");
+        let aok = AccountObjectKey::generate().expect("aok");
+        let subkeys = aok.derive_subkeys("acct-dup").expect("subkeys");
+
+        let child_tree = TreeObjectV3 {
+            entries: Vec::new(),
+            ..TreeObjectV3::default()
+        };
+        let child_encoded = encode_v3_tree(&child_tree).expect("enc child");
+        let sealed_child = subkeys
+            .seal_object("acct-dup", ObjectKind::Tree, &child_encoded)
+            .expect("seal child");
+        cas.put_object(
+            &encode_hex32(&sealed_child.object_id),
+            sealed_child.payload.to_bytes(),
+        )
+        .await
+        .expect("put child");
+
+        let parent_tree = TreeObjectV3 {
+            entries: vec![
+                TreeV3Entry {
+                    name: "a".into(),
+                    kind: TreeV3EntryKind::Dir,
+                    executable: false,
+                    size: 0,
+                    pt_digest: sealed_child.pt_digest,
+                    object_id: sealed_child.object_id,
+                    dek: sealed_child.dek,
+                    chunks: Vec::new(),
+                },
+                TreeV3Entry {
+                    name: "b".into(),
+                    kind: TreeV3EntryKind::Dir,
+                    executable: false,
+                    size: 0,
+                    pt_digest: [0xABu8; 32],
+                    object_id: sealed_child.object_id,
+                    dek: sealed_child.dek,
+                    chunks: Vec::new(),
+                },
+            ],
+            ..TreeObjectV3::default()
+        };
+        let parent_encoded = encode_v3_tree(&parent_tree).expect("enc parent");
+        let sealed_parent = subkeys
+            .seal_object("acct-dup", ObjectKind::Tree, &parent_encoded)
+            .expect("seal parent");
+        let sealed_parent_bytes = sealed_parent.payload.to_bytes();
+        cas.put_object(
+            &encode_hex32(&sealed_parent.object_id),
+            sealed_parent_bytes.clone(),
+        )
+        .await
+        .expect("put parent");
+
+        let job_key = JobKey::generate().expect("job key");
+        let root_cap = RootCap {
+            root_object_id: sealed_parent.object_id,
+            root_dek: sealed_parent.dek,
+            root_pt_digest: sealed_parent.pt_digest,
+            total_bytes: 0,
+        };
+        let sealed_cap =
+            seal_root_cap(&job_key, "acct-dup", "job-dup", &root_cap).expect("seal cap");
+        let mref = ManifestRef {
+            version: MANIFEST_VERSION_V3,
+            root_tree: CasDigest {
+                blake3_hex: encode_hex32(&sealed_parent.object_id),
+                size_bytes: sealed_parent_bytes.len() as u64,
+            },
+            sealed_root_cap: Some(B64.encode(sealed_cap.to_bytes())),
+        };
+
+        let cache = CasStore::open(dir.join("cas")).expect("cas");
+        let policy_mgr = PolicyManager::load_or_init(
+            dir.join("policy.toml"),
+            &dir.join("cas").to_string_lossy(),
+        )
+        .expect("policy");
+        let runtime = WorkerRuntime::new(
+            test_identity(&worker_keys, "https://compute.orbyn.dev"),
+            policy_mgr,
+            cache,
+            cas,
+            Arc::new(StaticPeerResolver::from_public_keys([(
+                "sub-1".into(),
+                sub_keys.public(),
+            )])),
+            Arc::new(FakeRunner::new(FakeRunPlan::default())),
+            WorkerConfig::default(),
+            dir.join("work"),
+        );
+
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).expect("mkdir ws");
+        let mut pins = Vec::new();
+        let mut acc = MaterializeStatsAccumulator::new();
+        let err = runtime
+            .resolve_and_stage_v3_manifest(
+                "acct-dup",
+                "job-dup",
+                "shard-0",
+                &job_key,
+                &mref,
+                &ws,
+                10 * 1024 * 1024,
+                &mut pins,
+                &mut acc,
+            )
+            .await
+            .expect_err("duplicate object_id with conflicting pt_digest must be rejected");
+        assert!(
+            matches!(
+                err,
+                NodeError::Cas(CasIntegrityError::DigestMismatch { .. })
+            ),
+            "expected DigestMismatch, got {err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

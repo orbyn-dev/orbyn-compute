@@ -141,6 +141,9 @@ struct StoredAokEntry {
     #[serde(default)]
     #[zeroize(skip)]
     wrapped_for_devices: Vec<String>,
+    #[serde(default)]
+    #[zeroize(skip)]
+    rotation: Option<EngineKeyRotation>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -157,6 +160,7 @@ struct AokFile {
 pub struct PersistedAok {
     pub aok: AccountObjectKey,
     pub wrapped_for_devices: Vec<String>,
+    pub rotation: Option<EngineKeyRotation>,
 }
 
 impl fmt::Debug for PersistedAok {
@@ -164,6 +168,7 @@ impl fmt::Debug for PersistedAok {
         f.debug_struct("PersistedAok")
             .field("aok", &self.aok)
             .field("wrapped_for_devices", &self.wrapped_for_devices)
+            .field("has_rotation", &self.rotation.is_some())
             .finish()
     }
 }
@@ -210,6 +215,7 @@ impl AokStore {
         Ok(Some(PersistedAok {
             aok: AccountObjectKey::from_parts(key_id, secret),
             wrapped_for_devices: parsed.active.wrapped_for_devices.clone(),
+            rotation: parsed.active.rotation.clone(),
         }))
     }
 
@@ -218,6 +224,7 @@ impl AokStore {
         account_id: &str,
         aok: &AccountObjectKey,
         mut wrapped_for_devices: Vec<String>,
+        rotation: Option<&EngineKeyRotation>,
     ) -> Result<(), NodeError> {
         wrapped_for_devices.sort();
         wrapped_for_devices.dedup();
@@ -229,6 +236,7 @@ impl AokStore {
                 key_id_b64: aok.key_id_b64(),
                 secret_b64: secret_b64.to_string(),
                 wrapped_for_devices,
+                rotation: rotation.cloned(),
             },
         };
         let json = Zeroizing::new(serde_json::to_vec_pretty(&file)?);
@@ -313,6 +321,13 @@ pub fn filter_eligible_aok_recipients(
     Ok((verified_pubs, eligible))
 }
 
+struct CanonicalAokSelection {
+    aok: AccountObjectKey,
+    wrapped_for: Vec<String>,
+    rotation: Option<EngineKeyRotation>,
+    superseded: HashSet<[u8; 16]>,
+}
+
 fn select_canonical_aok(
     account_id: &str,
     account_uuid: &[u8; 16],
@@ -321,8 +336,9 @@ fn select_canonical_aok(
     envelopes: &[EngineKeyEnvelope],
     hub_head: Option<&ComputeAokHead>,
     local: Option<&PersistedAok>,
-) -> Option<(AccountObjectKey, Vec<String>)> {
+) -> Option<CanonicalAokSelection> {
     let mut opened_keys: HashMap<[u8; 16], (AccountObjectKey, String)> = HashMap::new();
+    let mut verified_rotations: HashMap<[u8; 16], EngineKeyRotation> = HashMap::new();
     let mut superseded: HashSet<[u8; 16]> = HashSet::new();
 
     for env in envelopes {
@@ -367,33 +383,55 @@ fn select_canonical_aok(
             .is_ok()
         {
             superseded.insert(prev_id);
+            verified_rotations
+                .entry(key_id)
+                .or_insert_with(|| rot.clone());
         }
     }
 
     let _ = account_id;
-    let mut candidates: Vec<([u8; 16], AccountObjectKey, String, Vec<String>)> = opened_keys
+    struct AokCandidate {
+        key_id: [u8; 16],
+        aok: AccountObjectKey,
+        created_at: String,
+        wrapped_for: Vec<String>,
+        rotation: Option<EngineKeyRotation>,
+    }
+
+    let mut candidates: Vec<AokCandidate> = opened_keys
         .into_iter()
         .filter(|(id, _)| !superseded.contains(id))
         .map(|(id, (aok, created_at))| {
-            let wrapped = local
-                .filter(|l| l.aok.key_id() == &id)
+            let matching_local = local.filter(|l| l.aok.key_id() == &id);
+            let wrapped_for = matching_local
                 .map(|l| l.wrapped_for_devices.clone())
                 .unwrap_or_default();
-            (id, aok, created_at, wrapped)
+            let rotation = verified_rotations
+                .remove(&id)
+                .or_else(|| matching_local.and_then(|l| l.rotation.clone()));
+            AokCandidate {
+                key_id: id,
+                aok,
+                created_at,
+                wrapped_for,
+                rotation,
+            }
         })
         .collect();
 
     if let Some(local_aok) = local {
         let local_id = *local_aok.aok.key_id();
-        if !superseded.contains(&local_id)
-            && !candidates.iter().any(|(id, _, _, _)| id == &local_id)
-        {
-            candidates.push((
-                local_id,
-                local_aok.aok.clone(),
-                String::new(),
-                local_aok.wrapped_for_devices.clone(),
-            ));
+        if !superseded.contains(&local_id) && !candidates.iter().any(|c| c.key_id == local_id) {
+            let rotation = verified_rotations
+                .remove(&local_id)
+                .or_else(|| local_aok.rotation.clone());
+            candidates.push(AokCandidate {
+                key_id: local_id,
+                aok: local_aok.aok.clone(),
+                created_at: String::new(),
+                wrapped_for: local_aok.wrapped_for_devices.clone(),
+                rotation,
+            });
         }
     }
 
@@ -406,21 +444,108 @@ fn select_canonical_aok(
     if let Some(head) = hub_head
         && let Some(head_id) = decode_key_id(&head.key_id_b64)
         && !superseded.contains(&head_id)
-        && let Some((_, aok, _, wrapped)) = candidates.iter().find(|(id, _, _, _)| id == &head_id)
+        && let Some(c) = candidates.iter().find(|c| c.key_id == head_id)
     {
-        return Some((aok.clone(), wrapped.clone()));
+        return Some(CanonicalAokSelection {
+            aok: c.aok.clone(),
+            wrapped_for: c.wrapped_for.clone(),
+            rotation: c.rotation.clone(),
+            superseded,
+        });
     }
 
-    candidates.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-    let (_, aok, _, wrapped) = candidates.remove(0);
-    Some((aok, wrapped))
+    candidates.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| a.key_id.cmp(&b.key_id))
+    });
+    let chosen = candidates.remove(0);
+    Some(CanonicalAokSelection {
+        aok: chosen.aok,
+        wrapped_for: chosen.wrapped_for,
+        rotation: chosen.rotation,
+        superseded,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn perform_aok_rotation(
+    store: &AokStore,
+    identity: &StoredDeviceIdentity,
+    my_keys: &DeviceKeys,
+    account_uuid: &[u8; 16],
+    prev: Option<&AccountObjectKey>,
+    expected_head_key_id: Option<&str>,
+    eligible_recipients: &[(String, DevicePublic)],
+    engine: &dyn EngineKeychainClient,
+    hub: &dyn AokHubClient,
+) -> Result<AccountObjectKey, NodeError> {
+    let new_aok = AccountObjectKey::generate()?;
+    let rotation = prev.map(|old_aok| {
+        let sig = sign_zone_key_rotation(
+            my_keys,
+            account_uuid,
+            COMPUTE_OBJECTS_ZONE,
+            new_aok.key_id(),
+            old_aok.key_id(),
+        );
+        EngineKeyRotation {
+            previous_key_id: old_aok.key_id_b64(),
+            signer_device_id: identity.device_id.clone(),
+            signature: B64.encode(sig),
+        }
+    });
+
+    let mut envelopes = Vec::with_capacity(eligible_recipients.len());
+    let mut wrapped_for = Vec::with_capacity(eligible_recipients.len());
+    for (dev_id, dev_pub) in eligible_recipients {
+        let sealed = seal_zone_key_envelope(
+            my_keys,
+            dev_pub,
+            account_uuid,
+            COMPUTE_OBJECTS_ZONE,
+            &new_aok,
+        )?;
+        envelopes.push(EngineNewKeyEnvelope {
+            recipient_device_id: dev_id.clone(),
+            zone: COMPUTE_OBJECTS_ZONE.to_owned(),
+            key_id: new_aok.key_id_b64(),
+            envelope: B64.encode(sealed),
+            rotation: rotation.clone(),
+        });
+        wrapped_for.push(dev_id.clone());
+    }
+
+    if !envelopes.is_empty() {
+        engine
+            .put_keychain_envelopes(&identity.session_token, envelopes)
+            .await?;
+    }
+
+    let head_req = UpdateAokHeadRequest {
+        key_id_b64: new_aok.key_id_b64(),
+        prev_key_id_b64: expected_head_key_id
+            .map(str::to_owned)
+            .or_else(|| prev.map(|p| p.key_id_b64())),
+    };
+    hub.put_aok_head(&head_req).await?;
+    store.save(
+        &identity.account_id,
+        &new_aok,
+        wrapped_for,
+        rotation.as_ref(),
+    )?;
+    Ok(new_aok)
 }
 
 /// Ensures the calling submitter (`Client` or `Both`) has an active AOK in `aok.json`,
 /// publishes its signed submitter claim, adopts any valid Engine keychain rotation/envelope,
-/// and wraps the active AOK for any newly eligible trusted submitter peers.
+/// auto-rotates when a previously wrapped device is revoked/removed, and wraps the active AOK
+/// for any newly eligible trusted submitter peers.
 ///
-/// Returns `Ok(None)` immediately when `role == DeviceRole::Node` (workers never hold AOK).
+/// Returns `Ok(None)` immediately when `role == DeviceRole::Node` (workers never hold AOK),
+/// or when a concurrent bootstrap loses `compute_aok_head` `409` before the winner's envelope
+/// is visible (caller falls back to v2 for that submission).
 pub async fn sync_and_ensure_aok(
     config_dir: &Path,
     identity: &StoredDeviceIdentity,
@@ -461,52 +586,110 @@ pub async fn sync_and_ensure_aok(
     )?;
 
     let local = store.load(&identity.account_id)?;
-    let (active_aok, mut wrapped_for) = match select_canonical_aok(
-        &identity.account_id,
-        &account_uuid,
-        &my_keys,
-        &verified_pubs,
-        &envelopes,
-        hub_head.as_ref(),
-        local.as_ref(),
-    ) {
-        Some(pair) => pair,
-        None => {
-            let fresh = AccountObjectKey::generate()?;
-            let init_req = UpdateAokHeadRequest {
-                key_id_b64: fresh.key_id_b64(),
-                prev_key_id_b64: None,
-            };
-            match hub.put_aok_head(&init_req).await {
-                Ok(_) => (fresh, Vec::new()),
-                Err(NodeError::Server { status: 409, .. }) => {
-                    envelopes = engine
-                        .get_keychain_envelopes(&identity.session_token, COMPUTE_OBJECTS_ZONE)
-                        .await?;
-                    let refreshed_head = hub.get_aok_head().await?;
-                    select_canonical_aok(
-                        &identity.account_id,
-                        &account_uuid,
-                        &my_keys,
-                        &verified_pubs,
-                        &envelopes,
-                        refreshed_head.as_ref(),
-                        None,
-                    )
-                    .unwrap_or((fresh, Vec::new()))
+    let (active_aok, mut wrapped_for, active_rotation, superseded, mut effective_hub_head) =
+        match select_canonical_aok(
+            &identity.account_id,
+            &account_uuid,
+            &my_keys,
+            &verified_pubs,
+            &envelopes,
+            hub_head.as_ref(),
+            local.as_ref(),
+        ) {
+            Some(sel) => (
+                sel.aok,
+                sel.wrapped_for,
+                sel.rotation,
+                sel.superseded,
+                hub_head,
+            ),
+            None => {
+                let fresh = AccountObjectKey::generate()?;
+                let init_req = UpdateAokHeadRequest {
+                    key_id_b64: fresh.key_id_b64(),
+                    prev_key_id_b64: None,
+                };
+                match hub.put_aok_head(&init_req).await {
+                    Ok(created_head) => {
+                        (fresh, Vec::new(), None, HashSet::new(), Some(created_head))
+                    }
+                    Err(NodeError::Server { status: 409, .. }) => {
+                        envelopes = engine
+                            .get_keychain_envelopes(&identity.session_token, COMPUTE_OBJECTS_ZONE)
+                            .await?;
+                        let refreshed_head = hub.get_aok_head().await?;
+                        match select_canonical_aok(
+                            &identity.account_id,
+                            &account_uuid,
+                            &my_keys,
+                            &verified_pubs,
+                            &envelopes,
+                            refreshed_head.as_ref(),
+                            None,
+                        ) {
+                            Some(winner) => (
+                                winner.aok,
+                                winner.wrapped_for,
+                                winner.rotation,
+                                winner.superseded,
+                                refreshed_head,
+                            ),
+                            None => {
+                                // Lost bootstrap race and winner envelope isn't visible yet: discard
+                                // `fresh` without persisting or wrapping it; fall back to v2 once.
+                                return Ok(None);
+                            }
+                        }
+                    }
+                    Err(err) => return Err(err),
                 }
-                Err(err) => return Err(err),
             }
-        }
-    };
+        };
 
-    if hub_head.is_none() {
-        let _ = hub
+    let active_key_id_b64 = active_aok.key_id_b64();
+    if effective_hub_head.is_none() {
+        if let Ok(created) = hub
             .put_aok_head(&UpdateAokHeadRequest {
-                key_id_b64: active_aok.key_id_b64(),
+                key_id_b64: active_key_id_b64.clone(),
                 prev_key_id_b64: None,
             })
-            .await;
+            .await
+        {
+            effective_hub_head = Some(created);
+        }
+    } else if let Some(ref stale_head) = effective_hub_head
+        && stale_head.key_id_b64 != active_key_id_b64
+        && decode_key_id(&stale_head.key_id_b64).is_some_and(|id| superseded.contains(&id))
+        && let Ok(healed) = hub
+            .put_aok_head(&UpdateAokHeadRequest {
+                key_id_b64: active_key_id_b64.clone(),
+                prev_key_id_b64: Some(stale_head.key_id_b64.clone()),
+            })
+            .await
+    {
+        effective_hub_head = Some(healed);
+    }
+
+    // M1: Any device previously wrapped for this AOK that is no longer in `verified_pubs`
+    // (revoked, removed, or untrusted) triggers immediate automatic rotation to a fresh AOK.
+    if wrapped_for
+        .iter()
+        .any(|dev_id| !verified_pubs.contains_key(dev_id.as_str()))
+    {
+        let expected_head = effective_hub_head.as_ref().map(|h| h.key_id_b64.as_str());
+        let rotated = perform_aok_rotation(
+            &store,
+            identity,
+            &my_keys,
+            &account_uuid,
+            Some(&active_aok),
+            expected_head,
+            &eligible_recipients,
+            engine,
+            hub,
+        )
+        .await?;
+        return Ok(Some(rotated));
     }
 
     let already_wrapped: HashSet<String> = wrapped_for.iter().cloned().collect();
@@ -525,9 +708,9 @@ pub async fn sync_and_ensure_aok(
         new_envelopes.push(EngineNewKeyEnvelope {
             recipient_device_id: dev_id.clone(),
             zone: COMPUTE_OBJECTS_ZONE.to_owned(),
-            key_id: active_aok.key_id_b64(),
+            key_id: active_key_id_b64.clone(),
             envelope: B64.encode(sealed),
-            rotation: None,
+            rotation: active_rotation.clone(),
         });
         wrapped_for.push(dev_id.clone());
     }
@@ -539,7 +722,12 @@ pub async fn sync_and_ensure_aok(
             .await?;
     }
 
-    store.save(&identity.account_id, &active_aok, wrapped_for)?;
+    store.save(
+        &identity.account_id,
+        &active_aok,
+        wrapped_for,
+        active_rotation.as_ref(),
+    )?;
     Ok(Some(active_aok))
 }
 
@@ -563,9 +751,9 @@ pub async fn rotate_aok(
     let account_uuid = parse_uuid_bytes(&identity.account_id)?;
     let store = AokStore::for_config_dir(config_dir);
 
-    let new_aok = AccountObjectKey::generate()?;
     let device_list = engine.list_device_list(&identity.session_token).await?;
     let claims = hub.list_submitter_claims().await?;
+    let hub_head = hub.get_aok_head().await?;
     let (_, eligible_recipients) = filter_eligible_aok_recipients(
         config_dir,
         &identity.account_id,
@@ -575,54 +763,18 @@ pub async fn rotate_aok(
         &claims,
     )?;
 
-    let rotation = prev.as_ref().map(|old_aok| {
-        let sig = sign_zone_key_rotation(
-            &my_keys,
-            &account_uuid,
-            COMPUTE_OBJECTS_ZONE,
-            new_aok.key_id(),
-            old_aok.key_id(),
-        );
-        EngineKeyRotation {
-            previous_key_id: old_aok.key_id_b64(),
-            signer_device_id: identity.device_id.clone(),
-            signature: B64.encode(sig),
-        }
-    });
-
-    let mut envelopes = Vec::with_capacity(eligible_recipients.len());
-    let mut wrapped_for = Vec::with_capacity(eligible_recipients.len());
-    for (dev_id, dev_pub) in &eligible_recipients {
-        let sealed = seal_zone_key_envelope(
-            &my_keys,
-            dev_pub,
-            &account_uuid,
-            COMPUTE_OBJECTS_ZONE,
-            &new_aok,
-        )?;
-        envelopes.push(EngineNewKeyEnvelope {
-            recipient_device_id: dev_id.clone(),
-            zone: COMPUTE_OBJECTS_ZONE.to_owned(),
-            key_id: new_aok.key_id_b64(),
-            envelope: B64.encode(sealed),
-            rotation: rotation.clone(),
-        });
-        wrapped_for.push(dev_id.clone());
-    }
-
-    if !envelopes.is_empty() {
-        engine
-            .put_keychain_envelopes(&identity.session_token, envelopes)
-            .await?;
-    }
-
-    let head_req = UpdateAokHeadRequest {
-        key_id_b64: new_aok.key_id_b64(),
-        prev_key_id_b64: prev.as_ref().map(|p| p.key_id_b64()),
-    };
-    hub.put_aok_head(&head_req).await?;
-    store.save(&identity.account_id, &new_aok, wrapped_for)?;
-    Ok(new_aok)
+    perform_aok_rotation(
+        &store,
+        identity,
+        &my_keys,
+        &account_uuid,
+        prev.as_ref(),
+        hub_head.as_ref().map(|h| h.key_id_b64.as_str()),
+        &eligible_recipients,
+        engine,
+        hub,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -1010,7 +1162,8 @@ mod tests {
         assert_ne!(aok1, aok2);
 
         // Even if hub's advisory compute_aok_head is rolled back to point at stale aok1,
-        // Device B's signed KeyRotation chain on Engine ALWAYS wins over compute_aok_head!
+        // Device B's signed KeyRotation chain on Engine ALWAYS wins over compute_aok_head AND
+        // CAS-heals compute_aok_head forward to aok2!
         *hub.head.lock().expect("lock") = Some(ComputeAokHead {
             key_id_b64: aok1.key_id_b64(),
             prev_key_id_b64: None,
@@ -1037,5 +1190,202 @@ mod tests {
                 .expect("sync b")
                 .expect("b_selected");
         assert_eq!(b_selected, aok2);
+        assert_eq!(
+            hub.head
+                .lock()
+                .expect("lock")
+                .as_ref()
+                .map(|h| h.key_id_b64.as_str()),
+            Some(aok2.key_id_b64().as_str()),
+            "M5: stale compute_aok_head should be CAS-healed forward to aok2"
+        );
+        // N2: Persisted rotation on B is retained in aok.json and forwarded when C joins.
+        let b_persisted = AokStore::for_config_dir(tmp_b.path())
+            .load(acct)
+            .expect("load b")
+            .expect("persisted b");
+        assert!(b_persisted.rotation.is_some());
+    }
+
+    #[tokio::test]
+    async fn revocation_triggers_auto_rotation_and_bootstrap_409_loser_returns_none() {
+        let acct = "550e8400-e29b-41d4-a716-446655440000";
+        let dev_a_id = "550e8400-e29b-41d4-a716-446655440001";
+        let dev_b_id = "550e8400-e29b-41d4-a716-446655440002";
+        let dev_c_id = "550e8400-e29b-41d4-a716-446655440003";
+
+        let keys_a = DeviceKeys::generate().expect("a");
+        let keys_b = DeviceKeys::generate().expect("b");
+        let keys_c = DeviceKeys::generate().expect("c");
+
+        let dev_a = EngineDevice {
+            id: dev_a_id.into(),
+            name: "a".into(),
+            platform: "linux".into(),
+            app: Some("compute".into()),
+            state: "trusted".into(),
+            signing_key: B64.encode(keys_a.public().signing),
+            agreement_key: B64.encode(keys_a.public().agreement),
+            created_at: String::new(),
+            approved_by: None,
+            approval_signature: None,
+            approval_id: None,
+            approval_created_at: None,
+            approval_endorsement_hash: None,
+            current: true,
+        };
+        let dev_b =
+            make_approved_device(acct, dev_a_id, &keys_a, dev_b_id, &keys_b, Some("compute"));
+        let dev_c =
+            make_approved_device(acct, dev_a_id, &keys_a, dev_c_id, &keys_c, Some("compute"));
+
+        // M5a: Another peer already initialized compute_aok_head, but its envelope isn't visible
+        // yet -> loser gets 409 and returns Ok(None) without persisting aok.json or posting envelopes.
+        let loser_tmp = TempDir::new().expect("loser tmp");
+        let id_loser = identity_for(acct, dev_a_id, &keys_a);
+        let winner_key = AccountObjectKey::generate().expect("winner");
+        let loser_engine = MockEngine {
+            device_list: Mutex::new(EngineDeviceList {
+                devices: vec![dev_a.clone(), dev_b.clone()],
+                removals: Vec::new(),
+            }),
+            envelopes: Mutex::new(Vec::new()),
+            put_calls: Mutex::new(0),
+        };
+        let loser_hub = MockHub {
+            claims: Mutex::new(vec![sign_submitter_claim(&keys_b, acct, dev_b_id, 100)]),
+            head: Mutex::new(Some(ComputeAokHead {
+                key_id_b64: winner_key.key_id_b64(),
+                prev_key_id_b64: None,
+                updated_at: "2026-12-07T00:00:00Z".into(),
+            })),
+        };
+        let loser_res = sync_and_ensure_aok(
+            loser_tmp.path(),
+            &id_loser,
+            DeviceRole::Client,
+            &loser_engine,
+            &loser_hub,
+        )
+        .await
+        .expect("409 loser returns Ok(None)");
+        assert_eq!(loser_res, None);
+        assert!(!AokStore::for_config_dir(loser_tmp.path()).path().exists());
+        assert_eq!(*loser_engine.put_calls.lock().expect("lock"), 0);
+
+        // M1: Device A wraps aok1 for B & C; when B is later removed/revoked, A automatically
+        // rotates to aok2, wraps aok2 ONLY for C with rotation proof, and updates compute_aok_head.
+        let tmp_a = TempDir::new().expect("tmp_a");
+        let engine = MockEngine {
+            device_list: Mutex::new(EngineDeviceList {
+                devices: vec![dev_a.clone(), dev_b.clone(), dev_c.clone()],
+                removals: Vec::new(),
+            }),
+            envelopes: Mutex::new(Vec::new()),
+            put_calls: Mutex::new(0),
+        };
+        let hub = MockHub {
+            claims: Mutex::new(vec![
+                sign_submitter_claim(&keys_b, acct, dev_b_id, 100),
+                sign_submitter_claim(&keys_c, acct, dev_c_id, 100),
+            ]),
+            head: Mutex::new(None),
+        };
+
+        let aok1 = sync_and_ensure_aok(tmp_a.path(), &id_loser, DeviceRole::Client, &engine, &hub)
+            .await
+            .expect("initial sync")
+            .expect("aok1");
+        let persisted1 = AokStore::for_config_dir(tmp_a.path())
+            .load(acct)
+            .expect("load 1")
+            .expect("present 1");
+        assert_eq!(
+            persisted1.wrapped_for_devices,
+            vec![dev_b_id.to_owned(), dev_c_id.to_owned()]
+        );
+
+        // Revoke device B via signed DeviceRemoval.
+        let acct_bytes = parse_uuid_bytes(acct).expect("uuid");
+        let b_bytes = parse_uuid_bytes(dev_b_id).expect("b");
+        let removal_msg =
+            crate::approval::protocol::removal_message(&acct_bytes, &b_bytes, &keys_b.public(), 1);
+        let removal = DeviceRemoval {
+            device_id: dev_b_id.into(),
+            signing_key: B64.encode(keys_b.public().signing),
+            agreement_key: B64.encode(keys_b.public().agreement),
+            removed_by: dev_a_id.into(),
+            sequence: 1,
+            signature: B64.encode(keys_a.sign(
+                crate::approval::protocol::DEVICE_REMOVAL_CONTEXT,
+                &removal_msg,
+            )),
+        };
+        {
+            let mut dl = engine.device_list.lock().expect("lock");
+            dl.removals.push(removal);
+        }
+        engine.envelopes.lock().expect("lock").clear();
+
+        let aok2 = sync_and_ensure_aok(tmp_a.path(), &id_loser, DeviceRole::Client, &engine, &hub)
+            .await
+            .expect("revocation auto-rotate")
+            .expect("aok2");
+        assert_ne!(aok1, aok2);
+        let persisted2 = AokStore::for_config_dir(tmp_a.path())
+            .load(acct)
+            .expect("load 2")
+            .expect("present 2");
+        assert_eq!(persisted2.aok, aok2);
+        assert_eq!(persisted2.wrapped_for_devices, vec![dev_c_id.to_owned()]);
+        assert_eq!(
+            persisted2
+                .rotation
+                .as_ref()
+                .map(|r| r.previous_key_id.as_str()),
+            Some(aok1.key_id_b64().as_str())
+        );
+        assert_eq!(
+            hub.head
+                .lock()
+                .expect("lock")
+                .as_ref()
+                .map(|h| h.key_id_b64.as_str()),
+            Some(aok2.key_id_b64().as_str())
+        );
+        let post_envs = engine.envelopes.lock().expect("lock").clone();
+        assert_eq!(post_envs.len(), 1, "only C should receive rotated aok2");
+        assert_eq!(post_envs[0].key_id, aok2.key_id_b64());
+        assert!(post_envs[0].rotation.is_some());
+
+        // N2: When a new device D joins later and A wraps aok2 for D, the persisted rotation proof is forwarded!
+        let dev_d_id = "550e8400-e29b-41d4-a716-446655440004";
+        let keys_d = DeviceKeys::generate().expect("d");
+        let dev_d =
+            make_approved_device(acct, dev_a_id, &keys_a, dev_d_id, &keys_d, Some("compute"));
+        engine.device_list.lock().expect("lock").devices.push(dev_d);
+        hub.claims
+            .lock()
+            .expect("lock")
+            .push(sign_submitter_claim(&keys_d, acct, dev_d_id, 101));
+        engine.envelopes.lock().expect("lock").clear();
+
+        let aok2_again =
+            sync_and_ensure_aok(tmp_a.path(), &id_loser, DeviceRole::Client, &engine, &hub)
+                .await
+                .expect("wrap for d")
+                .expect("aok2_again");
+        assert_eq!(aok2_again, aok2);
+        let d_envs = engine.envelopes.lock().expect("lock").clone();
+        assert_eq!(d_envs.len(), 1);
+        assert_eq!(d_envs[0].key_id, aok2.key_id_b64());
+        assert_eq!(
+            d_envs[0]
+                .rotation
+                .as_ref()
+                .map(|r| r.previous_key_id.as_str()),
+            Some(aok1.key_id_b64().as_str()),
+            "N2: persisted rotation proof must be forwarded when wrapping for newly joined peer"
+        );
     }
 }

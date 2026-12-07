@@ -550,15 +550,17 @@ pub async fn submit_encrypted_shards(
     let engine = HttpEngineClient::new(&identity.engine_url)?;
     let hub = HubHttpClient::new(&identity.hub_url, &identity.session_token)?;
     let peer_cache_path = config_dir.join("known-peers.json");
-    submit_encrypted_shards_with_clients(
+    let (resp, job_key, _stats) = submit_encrypted_shards_with_aok_and_stats(
         &identity,
         &engine,
+        Some(&engine),
         &hub,
         &peer_cache_path,
         &key_dir,
         params,
     )
-    .await
+    .await?;
+    Ok((resp, job_key))
 }
 
 /// Validates and expands a user-supplied path (`~` or `~/...`), rejecting NUL bytes and rooted
@@ -750,9 +752,10 @@ pub async fn submit_encrypted_job(
         shard_commands: cmds,
     };
 
-    let (submit_resp, _) = submit_encrypted_shards_with_clients(
+    let (submit_resp, _, _) = submit_encrypted_shards_with_aok_and_stats(
         &identity,
         &engine,
+        Some(&engine),
         &hub,
         &peer_cache_path,
         &key_dir,
@@ -1342,7 +1345,8 @@ pub async fn logout_device(
         run_blocking_io("clear device identity", move || {
             FileKeyStore::new(keystore_path).clear()?;
             FilePendingSignupStore::new(pending_path).clear()?;
-            crate::approval::clear_approval_state(&approval_dir)
+            crate::approval::clear_approval_state(&approval_dir)?;
+            AokStore::for_config_dir(&approval_dir).delete()
         })
         .await?;
     }

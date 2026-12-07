@@ -942,13 +942,50 @@ impl V3DirBuilderNode {
     }
 }
 
+fn compute_v3_plaintext_root_digest(node: &V3DirBuilderNode) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"orbyn/v3-ws-pt-root/v1\0");
+    let mut entries: Vec<(&str, bool)> = Vec::with_capacity(node.files.len() + node.dirs.len());
+    entries.extend(node.files.keys().map(|name| (name.as_str(), false)));
+    entries.extend(node.dirs.keys().map(|name| (name.as_str(), true)));
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+
+    let count = u64::try_from(entries.len()).unwrap_or(u64::MAX);
+    hasher.update(&count.to_le_bytes());
+    for (name, is_dir) in entries {
+        let name_bytes = name.as_bytes();
+        let name_len = u64::try_from(name_bytes.len()).unwrap_or(u64::MAX);
+        if is_dir {
+            hasher.update(&[2u8]);
+            hasher.update(&name_len.to_le_bytes());
+            hasher.update(name_bytes);
+            let child_digest = compute_v3_plaintext_root_digest(&node.dirs[name]);
+            hasher.update(&child_digest);
+        } else {
+            let file = &node.files[name];
+            hasher.update(&[1u8]);
+            hasher.update(&[u8::from(file.executable)]);
+            hasher.update(&name_len.to_le_bytes());
+            hasher.update(name_bytes);
+            hasher.update(&file.size.to_le_bytes());
+            hasher.update(&file.pt_digest);
+            let chunk_count = u64::try_from(file.chunks.len()).unwrap_or(u64::MAX);
+            hasher.update(&chunk_count.to_le_bytes());
+            for chunk in &file.chunks {
+                hasher.update(&chunk.size.to_le_bytes());
+                hasher.update(&chunk.pt_digest);
+            }
+        }
+    }
+    *hasher.finalize().as_bytes()
+}
+
 struct V3BuildCtx<'a> {
     account_id: &'a str,
     subkeys: &'a AccountObjectSubkeys,
     fanout: usize,
     seen_tree_ids: HashSet<[u8; 32]>,
     trees_out: Vec<SealedObject>,
-    collect_trees: bool,
 }
 
 impl<'a> V3BuildCtx<'a> {
@@ -971,7 +1008,7 @@ impl<'a> V3BuildCtx<'a> {
             dek: sealed.dek,
             chunks: Vec::new(),
         };
-        if self.collect_trees && self.seen_tree_ids.insert(sealed.object_id) {
+        if self.seen_tree_ids.insert(sealed.object_id) {
             self.trees_out.push(sealed);
         }
         Ok((entry_stub, sealed_len))
@@ -1200,20 +1237,8 @@ pub fn build_v3_tree_hierarchy_with_workspace_root_and_fanout(
         &mut chunks,
     )?;
 
-    let workspace_root_pt_hex = if compute_workspace_root {
-        let mut dry_ctx = V3BuildCtx {
-            account_id,
-            subkeys,
-            fanout,
-            seen_tree_ids: HashSet::new(),
-            trees_out: Vec::new(),
-            collect_trees: false,
-        };
-        let (ws_root, _, _) = dry_ctx.finalize_dir(&root_node, 0)?;
-        Some(encode_hex32(&ws_root.pt_digest))
-    } else {
-        None
-    };
+    let workspace_root_pt_hex =
+        compute_workspace_root.then(|| encode_hex32(&compute_v3_plaintext_root_digest(&root_node)));
 
     if !extra_files.is_empty() {
         insert_v3_files(
@@ -1234,7 +1259,6 @@ pub fn build_v3_tree_hierarchy_with_workspace_root_and_fanout(
         fanout,
         seen_tree_ids: HashSet::new(),
         trees_out: Vec::new(),
-        collect_trees: true,
     };
     let (root_stub, root_sealed_bytes, root_children) = ctx.finalize_dir(&root_node, 0)?;
     let mut top_level_subtree_object_ids = Vec::with_capacity(16);
@@ -1322,6 +1346,7 @@ pub fn flatten_v3_tree_objects(
 ) -> Result<(Vec<FlattenedV3File>, MerkleManifest), CasIntegrityError> {
     struct FlattenState<'a> {
         trees: &'a HashMap<[u8; 32], TreeObjectV3>,
+        seen_pt: HashMap<[u8; 32], [u8; 32]>,
         visits: usize,
         files: Vec<FlattenedV3File>,
         merkle_entries: Vec<MerkleEntry>,
@@ -1336,7 +1361,6 @@ pub fn flatten_v3_tree_objects(
         dir_folded: &mut HashMap<String, String>,
         state: &mut FlattenState<'_>,
     ) -> Result<u64, CasIntegrityError> {
-        let _ = expected_pt;
         state.visits = state.visits.saturating_add(1);
         if state.visits > MAX_TREE_VISITS {
             return Err(CasIntegrityError::TreeLimitExceeded {
@@ -1354,7 +1378,20 @@ pub fn flatten_v3_tree_objects(
             .trees
             .get(object_id)
             .ok_or(CasIntegrityError::InvalidManifestEncoding)?;
-        verify_v3_tree_object(tree)?;
+        let actual_pt = if let Some(cached_pt) = state.seen_pt.get(object_id) {
+            *cached_pt
+        } else {
+            let encoded = encode_v3_tree(tree)?;
+            let pt = *blake3::hash(&encoded).as_bytes();
+            state.seen_pt.insert(*object_id, pt);
+            pt
+        };
+        if !constant_time_eq(&actual_pt, expected_pt) {
+            return Err(CasIntegrityError::DigestMismatch {
+                expected: encode_hex32(expected_pt),
+                actual: encode_hex32(&actual_pt),
+            });
+        }
 
         let mut dir_total: u64 = 0;
         for entry in &tree.entries {
@@ -1460,6 +1497,7 @@ pub fn flatten_v3_tree_objects(
 
     let mut state = FlattenState {
         trees,
+        seen_pt: HashMap::new(),
         visits: 0,
         files: Vec::new(),
         merkle_entries: Vec::new(),
@@ -1907,70 +1945,67 @@ mod tests {
         let shard2_id = [12u8; 32];
         let root_id = [10u8; 32];
         let mut trees = HashMap::new();
-        trees.insert(
-            shard1_id,
-            TreeObjectV3 {
-                version: V3_TREE_FORMAT_VERSION,
-                entries: vec![TreeV3Entry {
-                    name: "Makefile".into(),
-                    kind: TreeV3EntryKind::File,
+        let shard1_tree = TreeObjectV3 {
+            version: V3_TREE_FORMAT_VERSION,
+            entries: vec![TreeV3Entry {
+                name: "Makefile".into(),
+                kind: TreeV3EntryKind::File,
+                executable: false,
+                size: 0,
+                pt_digest: *blake3::hash(b"").as_bytes(),
+                object_id: [0u8; 32],
+                dek: [0u8; 32],
+                chunks: Vec::new(),
+            }],
+        };
+        let shard1_pt = *blake3::hash(&encode_v3_tree(&shard1_tree).expect("enc1")).as_bytes();
+        trees.insert(shard1_id, shard1_tree);
+        let shard2_tree = TreeObjectV3 {
+            version: V3_TREE_FORMAT_VERSION,
+            entries: vec![TreeV3Entry {
+                name: "makefile".into(),
+                kind: TreeV3EntryKind::File,
+                executable: false,
+                size: 0,
+                pt_digest: *blake3::hash(b"").as_bytes(),
+                object_id: [0u8; 32],
+                dek: [0u8; 32],
+                chunks: Vec::new(),
+            }],
+        };
+        let shard2_pt = *blake3::hash(&encode_v3_tree(&shard2_tree).expect("enc2")).as_bytes();
+        trees.insert(shard2_id, shard2_tree);
+        let root_tree = TreeObjectV3 {
+            version: V3_TREE_FORMAT_VERSION,
+            entries: vec![
+                TreeV3Entry {
+                    name: String::new(),
+                    kind: TreeV3EntryKind::InlineShard,
                     executable: false,
                     size: 0,
-                    pt_digest: *blake3::hash(b"").as_bytes(),
-                    object_id: [0u8; 32],
+                    pt_digest: shard1_pt,
+                    object_id: shard1_id,
                     dek: [0u8; 32],
                     chunks: Vec::new(),
-                }],
-            },
-        );
-        trees.insert(
-            shard2_id,
-            TreeObjectV3 {
-                version: V3_TREE_FORMAT_VERSION,
-                entries: vec![TreeV3Entry {
-                    name: "makefile".into(),
-                    kind: TreeV3EntryKind::File,
+                },
+                TreeV3Entry {
+                    name: String::new(),
+                    kind: TreeV3EntryKind::InlineShard,
                     executable: false,
                     size: 0,
-                    pt_digest: *blake3::hash(b"").as_bytes(),
-                    object_id: [0u8; 32],
+                    pt_digest: shard2_pt,
+                    object_id: shard2_id,
                     dek: [0u8; 32],
                     chunks: Vec::new(),
-                }],
-            },
-        );
-        trees.insert(
-            root_id,
-            TreeObjectV3 {
-                version: V3_TREE_FORMAT_VERSION,
-                entries: vec![
-                    TreeV3Entry {
-                        name: String::new(),
-                        kind: TreeV3EntryKind::InlineShard,
-                        executable: false,
-                        size: 0,
-                        pt_digest: [0u8; 32],
-                        object_id: shard1_id,
-                        dek: [0u8; 32],
-                        chunks: Vec::new(),
-                    },
-                    TreeV3Entry {
-                        name: String::new(),
-                        kind: TreeV3EntryKind::InlineShard,
-                        executable: false,
-                        size: 0,
-                        pt_digest: [0u8; 32],
-                        object_id: shard2_id,
-                        dek: [0u8; 32],
-                        chunks: Vec::new(),
-                    },
-                ],
-            },
-        );
+                },
+            ],
+        };
+        let root_pt = *blake3::hash(&encode_v3_tree(&root_tree).expect("enc root")).as_bytes();
+        trees.insert(root_id, root_tree);
         let cap = RootCap {
             root_object_id: root_id,
             root_dek: [0u8; 32],
-            root_pt_digest: [0u8; 32],
+            root_pt_digest: root_pt,
             total_bytes: 0,
         };
         assert!(matches!(
@@ -1980,7 +2015,8 @@ mod tests {
 
         // 2. Empty-dir 24-level diamond DAG bomb hits MAX_TREE_VISITS before exponential blowup.
         let mut dag = HashMap::new();
-        for level in 0u8..=24 {
+        let mut child_pt = [0u8; 32];
+        for level in (0u8..=24).rev() {
             let mut id = [0u8; 32];
             id[0] = level;
             let entries = if level == 24 {
@@ -1994,7 +2030,7 @@ mod tests {
                         kind: TreeV3EntryKind::Dir,
                         executable: false,
                         size: 0,
-                        pt_digest: [0u8; 32],
+                        pt_digest: child_pt,
                         object_id: child,
                         dek: [0u8; 32],
                         chunks: Vec::new(),
@@ -2004,25 +2040,24 @@ mod tests {
                         kind: TreeV3EntryKind::Dir,
                         executable: false,
                         size: 0,
-                        pt_digest: [0u8; 32],
+                        pt_digest: child_pt,
                         object_id: child,
                         dek: [0u8; 32],
                         chunks: Vec::new(),
                     },
                 ]
             };
-            dag.insert(
-                id,
-                TreeObjectV3 {
-                    version: V3_TREE_FORMAT_VERSION,
-                    entries,
-                },
-            );
+            let tree = TreeObjectV3 {
+                version: V3_TREE_FORMAT_VERSION,
+                entries,
+            };
+            child_pt = *blake3::hash(&encode_v3_tree(&tree).expect("enc dag")).as_bytes();
+            dag.insert(id, tree);
         }
         let dag_cap = RootCap {
             root_object_id: [0u8; 32],
             root_dek: [0u8; 32],
-            root_pt_digest: [0u8; 32],
+            root_pt_digest: child_pt,
             total_bytes: 0,
         };
         assert!(matches!(
@@ -2031,6 +2066,53 @@ mod tests {
                 limit_name: "max tree visits",
                 ..
             })
+        ));
+
+        // 3. Duplicate object_id reference with mismatched pt_digest is rejected cleanly.
+        let leaf_tree = TreeObjectV3 {
+            version: V3_TREE_FORMAT_VERSION,
+            entries: Vec::new(),
+        };
+        let leaf_pt = *blake3::hash(&encode_v3_tree(&leaf_tree).expect("enc leaf")).as_bytes();
+        let leaf_id = [42u8; 32];
+        let parent_tree = TreeObjectV3 {
+            version: V3_TREE_FORMAT_VERSION,
+            entries: vec![
+                TreeV3Entry {
+                    name: "dir_a".into(),
+                    kind: TreeV3EntryKind::Dir,
+                    executable: false,
+                    size: 0,
+                    pt_digest: leaf_pt,
+                    object_id: leaf_id,
+                    dek: [0u8; 32],
+                    chunks: Vec::new(),
+                },
+                TreeV3Entry {
+                    name: "dir_b".into(),
+                    kind: TreeV3EntryKind::Dir,
+                    executable: false,
+                    size: 0,
+                    pt_digest: [0x99u8; 32],
+                    object_id: leaf_id,
+                    dek: [0u8; 32],
+                    chunks: Vec::new(),
+                },
+            ],
+        };
+        let parent_pt =
+            *blake3::hash(&encode_v3_tree(&parent_tree).expect("enc parent")).as_bytes();
+        let parent_id = [41u8; 32];
+        let dup_trees = HashMap::from([(leaf_id, leaf_tree), (parent_id, parent_tree)]);
+        let dup_cap = RootCap {
+            root_object_id: parent_id,
+            root_dek: [0u8; 32],
+            root_pt_digest: parent_pt,
+            total_bytes: 0,
+        };
+        assert!(matches!(
+            flatten_v3_tree_objects(&dup_cap, &dup_trees),
+            Err(CasIntegrityError::DigestMismatch { .. })
         ));
     }
 

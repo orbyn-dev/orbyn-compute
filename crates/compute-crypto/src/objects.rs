@@ -1344,22 +1344,37 @@ pub fn flatten_v3_tree_objects(
     root_cap: &RootCap,
     trees: &HashMap<[u8; 32], TreeObjectV3>,
 ) -> Result<(Vec<FlattenedV3File>, MerkleManifest), CasIntegrityError> {
-    struct FlattenState<'a> {
+    flatten_v3_tree_objects_filtered(root_cap, trees, |_| true)
+}
+
+/// Flattens an in-memory map of verified [`TreeObjectV3`]s rooted at `root_cap`, descending only
+/// into named subdirectories where `should_descend_dir(dir_rel)` returns `true` (used by sparse
+/// checkouts). Always descends into `InlineShard` siblings representing the same directory.
+pub fn flatten_v3_tree_objects_filtered<F>(
+    root_cap: &RootCap,
+    trees: &HashMap<[u8; 32], TreeObjectV3>,
+    should_descend_dir: F,
+) -> Result<(Vec<FlattenedV3File>, MerkleManifest), CasIntegrityError>
+where
+    F: Fn(&str) -> bool,
+{
+    struct FlattenState<'a, F> {
         trees: &'a HashMap<[u8; 32], TreeObjectV3>,
+        should_descend_dir: F,
         seen_pt: HashMap<[u8; 32], [u8; 32]>,
         visits: usize,
         files: Vec<FlattenedV3File>,
         merkle_entries: Vec<MerkleEntry>,
     }
 
-    fn walk(
+    fn walk<F: Fn(&str) -> bool>(
         prefix: &str,
         object_id: &[u8; 32],
         expected_pt: &[u8; 32],
         expected_size: Option<u64>,
         depth: usize,
         dir_folded: &mut HashMap<String, String>,
-        state: &mut FlattenState<'_>,
+        state: &mut FlattenState<'_, F>,
     ) -> Result<u64, CasIntegrityError> {
         state.visits = state.visits.saturating_add(1);
         if state.visits > MAX_TREE_VISITS {
@@ -1468,16 +1483,20 @@ pub fn flatten_v3_tree_objects(
                     } else {
                         format!("{prefix}/{}", entry.name)
                     };
-                    let mut child_folded = HashMap::new();
-                    let child_total = walk(
-                        &rel,
-                        &entry.object_id,
-                        &entry.pt_digest,
-                        Some(entry.size),
-                        depth + 1,
-                        &mut child_folded,
-                        state,
-                    )?;
+                    let child_total = if (state.should_descend_dir)(&rel) {
+                        let mut child_folded = HashMap::new();
+                        walk(
+                            &rel,
+                            &entry.object_id,
+                            &entry.pt_digest,
+                            Some(entry.size),
+                            depth + 1,
+                            &mut child_folded,
+                            state,
+                        )?
+                    } else {
+                        entry.size
+                    };
                     dir_total = dir_total
                         .checked_add(child_total)
                         .ok_or(CasIntegrityError::IntegerOverflow)?;
@@ -1497,13 +1516,14 @@ pub fn flatten_v3_tree_objects(
 
     let mut state = FlattenState {
         trees,
+        should_descend_dir,
         seen_pt: HashMap::new(),
         visits: 0,
         files: Vec::new(),
         merkle_entries: Vec::new(),
     };
     let mut root_folded = HashMap::new();
-    let total_bytes = walk(
+    let _ = walk(
         "",
         &root_cap.root_object_id,
         &root_cap.root_pt_digest,
@@ -1514,6 +1534,12 @@ pub fn flatten_v3_tree_objects(
     )?;
     state.files.sort_by(|a, b| a.path.cmp(&b.path));
     state.merkle_entries.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut total_bytes: u64 = 0;
+    for entry in &state.merkle_entries {
+        total_bytes = total_bytes
+            .checked_add(entry.size_bytes)
+            .ok_or(CasIntegrityError::IntegerOverflow)?;
+    }
 
     let mut root_hasher = blake3::Hasher::new();
     root_hasher.update(MERKLE_ROOT_DOMAIN);

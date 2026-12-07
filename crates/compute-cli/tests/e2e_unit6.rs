@@ -428,6 +428,7 @@ async fn e2e_idle_only_preemption_and_requeue_to_dedicated_peer() {
             image: None,
             command: vec!["sleep".into(), "60".into()],
             env: Vec::new(),
+            ..EncryptedShardCommand::default()
         },
     )]);
     let recipients = vec![
@@ -687,6 +688,7 @@ async fn e2e_lan_direct_chunk_transfer_and_offline_fallback_without_hub() {
             image: None,
             command: cmd,
             env: Vec::new(),
+            ..EncryptedShardCommand::default()
         },
     )]);
     let inputs = [ManifestInputFile {
@@ -1004,6 +1006,7 @@ async fn e2e_scoped_worker_lifecycle_least_privilege_and_revocation() {
             image: None,
             command: vec!["echo".into(), "hi".into()],
             env: Vec::new(),
+            ..EncryptedShardCommand::default()
         },
     )]);
     let scoped_views = trusted_hub

@@ -334,6 +334,7 @@ pub fn build_affected_job_spec(
                 image: Some(image),
                 command: target.command.clone(),
                 env: Vec::new(),
+                ..EncryptedShardCommand::default()
             },
         );
     }

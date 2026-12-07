@@ -20,6 +20,7 @@ use compute_contracts::{
 };
 use compute_core::dag::DagPlan;
 use compute_core::policy::{normalize_mac_address, validate_quiet_hours};
+use compute_core::sparse::normalize_sparse_paths;
 use compute_core::workflows::{find_workload_preset, workload_presets};
 use compute_crypto::{DeviceKeys, DevicePublic, ManifestInputFile, sign_scoped_worker_cert};
 use compute_node::aok::{AokStore, rotate_aok};
@@ -777,6 +778,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
             let placement = args.placement();
             let mut constraints = constraints_from_placement(&placement);
+            let sparse_paths = normalize_sparse_paths(&args.sparse)?;
             if let Some(p) = preset {
                 if p.requires_gpu {
                     constraints.gpu_required = true;
@@ -805,6 +807,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                         image: effective_image,
                         command,
                         env: Vec::new(),
+                        sparse_paths,
                     },
                 )]);
                 run_offline_lan_job(
@@ -837,6 +840,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     image: effective_image,
                     command,
                     env: Vec::new(),
+                    sparse_paths,
                 },
             )]);
             submit_cli_job(
@@ -859,6 +863,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             .await?;
         }
         Commands::Test(args) => {
+            let sparse_paths = normalize_sparse_paths(&args.sparse)?;
             if args.affected {
                 if let Some(raw_img) = args.image.as_deref() {
                     validate_container_image(raw_img.trim())?;
@@ -916,13 +921,18 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     return Ok(ExitCode::SUCCESS);
                 }
 
-                let (job, cmds) = compute_node::affected::build_affected_job_spec(
+                let (job, mut cmds) = compute_node::affected::build_affected_job_spec(
                     String::new(),
                     String::new(),
                     String::new(),
                     &result.affected_targets,
                     &cfg,
                 );
+                if !sparse_paths.is_empty() {
+                    for cmd in cmds.values_mut() {
+                        cmd.sparse_paths = sparse_paths.clone();
+                    }
+                }
                 let (resp, job_key, hub, sync_stats) = submit_encrypted_job_with_local_config(
                     &keystore_path,
                     &policy_path,
@@ -1023,6 +1033,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                         image: Some(s.image),
                         command: s.command,
                         env: Vec::new(),
+                        sparse_paths: sparse_paths.clone(),
                     },
                 );
             }
@@ -1103,6 +1114,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                         image: Some(image.clone()),
                         command: args.command.clone(),
                         env: Vec::new(),
+                        ..EncryptedShardCommand::default()
                     },
                 )]);
                 let submit_fut = submit_encrypted_job_with_local_config(
@@ -1816,6 +1828,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                                 image: Some(image),
                                 command: cmd,
                                 env: Vec::new(),
+                                ..EncryptedShardCommand::default()
                             },
                         )]);
                         let (resp, _job_key, hub, _stats) = submit_encrypted_job_with_local_config(
@@ -2084,6 +2097,7 @@ fn build_shards_from_spec(
                 image: item.image.or_else(|| default_image.map(str::to_owned)),
                 command: item.command,
                 env: env_pairs,
+                ..EncryptedShardCommand::default()
             },
         );
         shards.push(ShardSpec {
@@ -2121,6 +2135,7 @@ fn build_shards_from_flags(
                 image: default_image.map(str::to_owned),
                 command,
                 env: Vec::new(),
+                ..EncryptedShardCommand::default()
             },
         );
         shards.push(ShardSpec {

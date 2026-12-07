@@ -13,6 +13,7 @@ use compute_contracts::{
     LocalIpcResponse, RetryPolicy, SandboxKind, ShardConstraints, ShardEdge, ShardSpec,
     SubmitJobResponse, SubmitSyncStats, SyncStats,
 };
+use compute_core::sparse::normalize_sparse_paths;
 use compute_core::workflows::{
     CargoDiscovery, ShardedTestPlan, TestDiscoveryInput, TestFramework, TestTarget,
     package_json_uses_vitest, parse_cargo_toml_summary, plan_sharded_test_run,
@@ -482,6 +483,14 @@ pub async fn submit_encrypted_shards_with_aok_and_stats(
         })
         .collect();
 
+    let mut shard_commands = params.shard_commands;
+    for cmd in shard_commands.values_mut() {
+        if !cmd.sparse_paths.is_empty() {
+            cmd.sparse_paths = normalize_sparse_paths(&cmd.sparse_paths)
+                .map_err(|e| NodeError::InvalidInput(e.to_string()))?;
+        }
+    }
+
     let job_id = format!("job_{}", Uuid::now_v7());
     let job = JobSpec {
         job_id,
@@ -503,7 +512,7 @@ pub async fn submit_encrypted_shards_with_aok_and_stats(
         &keys,
         &recipients,
         &input_refs,
-        &params.shard_commands,
+        &shard_commands,
         aok.as_ref(),
         hub,
         || hub.list_nodes(),
@@ -736,6 +745,7 @@ pub async fn submit_encrypted_job(
             image,
             command,
             env: Vec::new(),
+            ..EncryptedShardCommand::default()
         },
     )]);
 

@@ -549,6 +549,7 @@ async fn lpt_fanout_fast_and_slow_nodes_work_steal_dynamically() {
                 image: None,
                 command: vec!["echo".into(), (*id).to_owned()],
                 env: Vec::new(),
+                ..EncryptedShardCommand::default()
             },
         );
     }
@@ -652,6 +653,7 @@ async fn mid_shard_worker_kill_requeues_without_duplicate_commit() {
             image: None,
             command: vec!["echo".into(), "work".into()],
             env: Vec::new(),
+            ..EncryptedShardCommand::default()
         },
     )]);
 
@@ -886,6 +888,7 @@ async fn cross_node_dag_transfers_parent_outputs_without_reuploading_internals()
                 image: None,
                 command: vec!["step-a".into()],
                 env: Vec::new(),
+                ..EncryptedShardCommand::default()
             },
         ),
         (
@@ -894,6 +897,7 @@ async fn cross_node_dag_transfers_parent_outputs_without_reuploading_internals()
                 image: None,
                 command: vec!["step-b".into()],
                 env: Vec::new(),
+                ..EncryptedShardCommand::default()
             },
         ),
         (
@@ -902,6 +906,7 @@ async fn cross_node_dag_transfers_parent_outputs_without_reuploading_internals()
                 image: None,
                 command: vec!["step-c".into()],
                 env: Vec::new(),
+                ..EncryptedShardCommand::default()
             },
         ),
     ]);
@@ -1080,6 +1085,7 @@ async fn dag_failure_policies_fail_fast_vs_continue_on_error() {
                 image: None,
                 command: vec!["slow".into()],
                 env: Vec::new(),
+                ..EncryptedShardCommand::default()
             },
         ),
         (
@@ -1088,6 +1094,7 @@ async fn dag_failure_policies_fail_fast_vs_continue_on_error() {
                 image: None,
                 command: vec!["fail".into()],
                 env: Vec::new(),
+                ..EncryptedShardCommand::default()
             },
         ),
         (
@@ -1096,6 +1103,7 @@ async fn dag_failure_policies_fail_fast_vs_continue_on_error() {
                 image: None,
                 command: vec!["never".into()],
                 env: Vec::new(),
+                ..EncryptedShardCommand::default()
             },
         ),
     ]);
@@ -1190,6 +1198,7 @@ async fn dag_failure_policies_fail_fast_vs_continue_on_error() {
                 image: None,
                 command: vec!["fail-a".into()],
                 env: Vec::new(),
+                ..EncryptedShardCommand::default()
             },
         ),
         (
@@ -1198,6 +1207,7 @@ async fn dag_failure_policies_fail_fast_vs_continue_on_error() {
                 image: None,
                 command: vec!["ok-b".into()],
                 env: Vec::new(),
+                ..EncryptedShardCommand::default()
             },
         ),
         (
@@ -1206,6 +1216,7 @@ async fn dag_failure_policies_fail_fast_vs_continue_on_error() {
                 image: None,
                 command: vec!["child-a".into()],
                 env: Vec::new(),
+                ..EncryptedShardCommand::default()
             },
         ),
         (
@@ -1214,6 +1225,7 @@ async fn dag_failure_policies_fail_fast_vs_continue_on_error() {
                 image: None,
                 command: vec!["child-b".into()],
                 env: Vec::new(),
+                ..EncryptedShardCommand::default()
             },
         ),
     ]);
@@ -1318,6 +1330,7 @@ async fn warm_cache_affinity_routes_child_to_parent_node_even_when_slower() {
                 image: None,
                 command: vec!["produce".into()],
                 env: Vec::new(),
+                ..EncryptedShardCommand::default()
             },
         ),
         (
@@ -1326,6 +1339,7 @@ async fn warm_cache_affinity_routes_child_to_parent_node_even_when_slower() {
                 image: None,
                 command: vec!["consume".into()],
                 env: Vec::new(),
+                ..EncryptedShardCommand::default()
             },
         ),
     ]);
@@ -1463,6 +1477,7 @@ async fn action_cache_hits_preserve_e2e_decryption_and_list_jobs() {
                     image: None,
                     command: vec!["build-a".into()],
                     env: Vec::new(),
+                    ..EncryptedShardCommand::default()
                 },
             ),
             (
@@ -1471,6 +1486,7 @@ async fn action_cache_hits_preserve_e2e_decryption_and_list_jobs() {
                     image: None,
                     command: vec!["build-b".into()],
                     env: Vec::new(),
+                    ..EncryptedShardCommand::default()
                 },
             ),
         ]);
@@ -1520,6 +1536,7 @@ async fn action_cache_hits_preserve_e2e_decryption_and_list_jobs() {
             image: None,
             command: vec!["build-c".into()],
             env: Vec::new(),
+            ..EncryptedShardCommand::default()
         },
     );
 
@@ -1613,6 +1630,7 @@ async fn action_cache_hits_preserve_e2e_decryption_and_list_jobs() {
             image: None,
             command: vec!["build-a".into()],
             env: Vec::new(),
+            ..EncryptedShardCommand::default()
         },
     )]);
     let (job_3_id, _) = submit_e2e_job(

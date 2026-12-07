@@ -433,6 +433,7 @@ async fn e2e_client_submits_encrypted_job_and_node_completes_with_sealed_logs_an
             image: Some("alpine:3.20".into()),
             command: vec!["echo".into(), "secret-command".into()],
             env: vec![("SECRET_ENV".into(), "top-secret".into())],
+            ..EncryptedShardCommand::default()
         },
     )]);
     let files = [ManifestInputFile {
@@ -583,6 +584,7 @@ async fn e2e_real_docker_container_executes_sealed_workspace_and_returns_artifac
                 "cat input.txt && echo '' && echo container-ok && cp input.txt output.txt && printf ':verified' >> output.txt".into(),
             ],
             env: vec![],
+            ..EncryptedShardCommand::default()
         },
     )]);
     let files = [ManifestInputFile {

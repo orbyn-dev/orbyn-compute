@@ -9,6 +9,7 @@ pub mod error;
 pub mod ipc;
 pub mod lan;
 pub mod mcp_setup;
+pub mod object_store;
 pub mod platform;
 pub mod policy;
 pub mod politeness;

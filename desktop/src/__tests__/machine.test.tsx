@@ -380,7 +380,7 @@ describe("MachineView role guards, ceiling clamping, and local IPC", () => {
     );
 
     expect(screen.getByText(/1 core \(60%\)/)).toBeInTheDocument();
-    expect(screen.getByText(/Up to 1 core allowed by local ceiling\./)).toBeInTheDocument();
+    expect(screen.getByText("Max 1 core")).toBeInTheDocument();
     const storageReadout = screen.getByText("20 / 20 GiB");
     expect(storageReadout).toHaveClass("mono", "slider-val");
     expect(container.querySelectorAll(".slider-val")).toHaveLength(5);

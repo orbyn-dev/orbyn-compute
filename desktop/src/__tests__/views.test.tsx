@@ -40,7 +40,7 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
 
     render(<App bridgeApi={bridgeApi} />);
 
-    expect(await screen.findByText(/Local daemon IPC is unreachable/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Daemon IPC unreachable/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Reconnect" })).toBeInTheDocument();
   });
 
@@ -48,7 +48,7 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     const signedOut = makeDaemonStatus({ auth: { logged_in: false } });
     const bridgeOut = makeMockBridge(signedOut);
     const { rerender } = render(<FleetView daemon={signedOut} bridgeApi={bridgeOut} />);
-    expect(screen.getByText(/Sign in to view your compute fleet/i)).toBeInTheDocument();
+    expect(screen.getByText(/Sign in to view fleet/i)).toBeInTheDocument();
     expect(bridgeOut.listFleetNodes).not.toHaveBeenCalled();
 
     const online = makeDaemonStatus();
@@ -198,7 +198,7 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     const signedOut = makeDaemonStatus({ auth: { logged_in: false } });
     const bridgeOut = makeMockBridge(signedOut);
     const { rerender } = render(<JobsView daemon={signedOut} bridgeApi={bridgeOut} />);
-    expect(screen.getByText(/Sign in to inspect jobs and E2E logs/i)).toBeInTheDocument();
+    expect(screen.getByText(/Sign in to view jobs/i)).toBeInTheDocument();
 
     const online = makeDaemonStatus();
     const bridgeOnline = makeMockBridge(online);
@@ -902,13 +902,13 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
 
     const { unmount } = render(<FleetView daemon={online} bridgeApi={bridgeEmpty} />);
     expect(
-      await screen.findByRole("heading", { level: 3, name: "No nodes registered yet" }),
+      await screen.findByRole("heading", { level: 3, name: "No nodes registered" }),
     ).toBeInTheDocument();
     unmount();
 
     render(<JobsView daemon={online} bridgeApi={bridgeEmpty} />);
     expect(
-      await screen.findByRole("heading", { level: 3, name: "No local job keys found" }),
+      await screen.findByRole("heading", { level: 3, name: "No local jobs" }),
     ).toBeInTheDocument();
   });
 
@@ -1449,7 +1449,7 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     // Clicking binary/large artifact hides text preview and shows fallback note.
     await userEvent.click(within(artifactsList).getByRole("button", { name: /out\/archive\.tar\.gz/i }));
     expect(screen.queryByLabelText("Artifact preview")).not.toBeInTheDocument();
-    expect(screen.getByText(/Preview unavailable for binary or > 16 KiB artifacts/i)).toBeInTheDocument();
+    expect(screen.getByText(/Binary or > 16 KiB/i)).toBeInTheDocument();
 
     // Download All uses specified destination directory and shows verified summary.
     await userEvent.type(
@@ -2388,9 +2388,9 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
       expect(within(palette).queryByRole("option", { name: /This Machine/i })).not.toBeInTheDocument();
       fireEvent.keyDown(palette, { key: "Escape" });
 
-      await userEvent.click(screen.getByRole("button", { name: "Connect to Compute Hub" }));
+      await userEvent.click(screen.getByRole("button", { name: "Connect" }));
       expect(await screen.findByText("Connect Web Dashboard")).toBeInTheDocument();
-      expect(screen.getAllByText(/Session stays in memory only/i).length).toBeGreaterThanOrEqual(1);
+      expect(screen.getAllByText(/stays in memory only/i).length).toBeGreaterThanOrEqual(1);
       const tokenInput = screen.getByLabelText("Session Bearer Token");
       expect(tokenInput).toHaveAttribute("autocomplete", "off");
       expect(tokenInput).toHaveAttribute("spellcheck", "false");
@@ -2414,9 +2414,8 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
 
       // MCP tab shows Desktop-only note without local client write rows.
       await userEvent.click(screen.getByRole("button", { name: "MCP & Agents" }));
-      expect(
-        await screen.findByText(/One-click local agent config is available in the Desktop app/i),
-      ).toBeInTheDocument();
+      expect(await screen.findByText(/One-click MCP setup/i)).toBeInTheDocument();
+      expect(screen.getByText("Desktop only")).toBeInTheDocument();
 
       // Fleet hides Shell button in web mode.
       await userEvent.click(screen.getByRole("button", { name: /^Fleet$/i }));
@@ -2437,9 +2436,7 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
         expect.anything(),
       );
       expect(screen.queryByRole("button", { name: /Run Job/i })).not.toBeInTheDocument();
-      expect(
-        screen.getByText(/E2E logs and artifacts decrypt locally in the Desktop app or CLI/i),
-      ).toBeInTheDocument();
+      expect(screen.getByText(/Decrypts locally in Desktop or CLI/i)).toBeInTheDocument();
       await userEvent.click(screen.getByRole("button", { name: "Cancel Job" }));
       await waitFor(() =>
         expect(mockFetch).toHaveBeenCalledWith(

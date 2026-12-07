@@ -780,8 +780,8 @@ export function App({
               </span>
               <span className="msg">
                 {browserPreview
-                  ? "Local daemon IPC is unreachable in browser preview. Showing offline client snapshot; launch the Tauri desktop app or run "
-                  : "Local daemon IPC is unreachable. Showing local policy & cache snapshot; start with "}
+                  ? "Browser preview · launch Desktop or run "
+                  : "Daemon IPC unreachable · run "}
                 <span className="mono">orbyn-compute node start</span>.
               </span>
               <div className="acts">

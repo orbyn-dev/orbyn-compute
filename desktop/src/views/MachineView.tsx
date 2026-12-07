@@ -444,18 +444,13 @@ export function MachineView({
     <>
       <div className="ph">
         <h1>This Machine</h1>
-        <span className="sub">
-          {daemon.node_name ? `${daemon.node_name} · ` : ""}
-          {daemon.capabilities.os}/{daemon.capabilities.arch} · {daemon.capabilities.cpu_cores}{" "}
-          detected cores · {formatBytes(daemon.capabilities.total_memory_bytes)} RAM
+        <span className={`pillx ${tone === "neutral" ? "" : tone}`}>
+          {daemon.running ? statusLabel(daemon.status) : "Daemon Offline"}
         </span>
+        {daemon.capabilities.in_quiet_hours && (
+          <span className="pillx amber">Quiet</span>
+        )}
         <div className="acts">
-          <span className={`pillx ${tone === "neutral" ? "" : tone}`}>
-            {daemon.running ? statusLabel(daemon.status) : "Daemon Offline"}
-          </span>
-          {daemon.capabilities.in_quiet_hours && (
-            <span className="pillx amber">Quiet</span>
-          )}
           <button
             type="button"
             className="ghost"
@@ -513,9 +508,8 @@ export function MachineView({
               Client-only role
             </span>
             <span className="msg">
-              This machine is configured as <b>Client</b>. Remote job execution is disabled locally;
-              run <span className="mono">orbyn-compute node init --role both</span> on this host to
-              allow sharing.
+              Client role · run <span className="mono">orbyn-compute node init --role both</span>{" "}
+              to share.
             </span>
           </div>
         )}
@@ -527,8 +521,8 @@ export function MachineView({
               Disk pressure
             </span>
             <span className="msg">
-              Host free space ({formatBytes(daemon.cache.host_free_bytes)}) is below the minimum
-              guard ({formatBytes(daemon.cache.min_free_disk_bytes)}). New leases are paused.
+              Free space ({formatBytes(daemon.cache.host_free_bytes)}) below{" "}
+              {formatBytes(daemon.cache.min_free_disk_bytes)} guard · leases paused.
             </span>
           </div>
         )}
@@ -536,15 +530,10 @@ export function MachineView({
         <div className="blk">
           <div className="bh">
             <b>Node Name</b>
-            <span>Human-friendly label synced to Fleet and CLI</span>
           </div>
           <div className="srow">
             <div className="lab2">
               <b>Display Name</b>
-              <small>
-                Persisted locally in <span className="mono">node-policy.toml</span> and published on
-                each Hub heartbeat.
-              </small>
             </div>
             <div className="ctrl">
               <form className="rename-form" onSubmit={(e) => void handleRenameNode(e)}>
@@ -582,7 +571,6 @@ export function MachineView({
         <div className="blk">
           <div className="bh">
             <b>Live Telemetry</b>
-            <span>Sampled locally every 2s</span>
           </div>
           <div className="grid4" aria-label="Live telemetry">
             <div className="tele-card">
@@ -699,18 +687,14 @@ export function MachineView({
         <div className="blk">
           <div className="bh">
             <b>Role &amp; Sharing</b>
-            <span>Local-only policy · {roleLabel(daemon.role)}</span>
+            <span>{roleLabel(daemon.role)}</span>
           </div>
           <div className="srow">
             <div className="lab2">
               <b>Share local compute</b>
-              <small>
-                {isClient
-                  ? "Blocked while local role is Client."
-                  : daemon.running
-                    ? "Accept encrypted shard leases up to the active budget below."
-                    : "Start the local daemon to toggle sharing."}
-              </small>
+              {(isClient || !daemon.running) && (
+                <small>{isClient ? "Blocked for Client role." : "Daemon offline."}</small>
+              )}
             </div>
             <div className="ctrl">
               <span className="mono t3">{daemon.sharing_enabled ? "On" : "Off"}</span>
@@ -754,8 +738,8 @@ export function MachineView({
             <div className="lab2">
               <b>Local Hard Ceiling</b>
               <small>
-                Enforced by <span className="mono">node-policy.toml</span>. Editable only via local
-                CLI (<span className="mono">orbyn-compute node limits set --ceiling</span>).
+                <span className="mono">node-policy.toml</span> · CLI{" "}
+                <span className="mono">--ceiling</span> only
               </small>
             </div>
             <div className="ctrl mono t2">
@@ -770,15 +754,13 @@ export function MachineView({
         <div className="blk">
           <div className="bh">
             <b>Active Resource Budget</b>
-            <span>Capped at local ceiling</span>
           </div>
 
           <div className="srow">
             <div className="lab2">
               <b>CPU Cores</b>
               <small>
-                Up to {ceilingCpuMax} {ceilingCpuMax === 1 ? "core" : "cores"} allowed by local
-                ceiling.
+                Max {ceilingCpuMax} {ceilingCpuMax === 1 ? "core" : "cores"}
               </small>
             </div>
             <div className="ctrl" style={{ width: "260px" }}>
@@ -808,7 +790,7 @@ export function MachineView({
           <div className="srow">
             <div className="lab2">
               <b>CPU Share (%)</b>
-              <small>Ceiling cap: {ceilingCpuPctMax}%.</small>
+              <small>Max {ceilingCpuPctMax}%</small>
             </div>
             <div className="ctrl" style={{ width: "260px" }}>
               <input
@@ -839,7 +821,7 @@ export function MachineView({
           <div className="srow">
             <div className="lab2">
               <b>Memory Cap</b>
-              <small>Ceiling cap: {formatBytes(ceiling.max_memory_bytes)}.</small>
+              <small>Max {formatBytes(ceiling.max_memory_bytes)}</small>
             </div>
             <div className="ctrl" style={{ width: "260px" }}>
               <input
@@ -871,7 +853,7 @@ export function MachineView({
           <div className="srow">
             <div className="lab2">
               <b>Storage Cache Quota</b>
-              <small>Ceiling cap: {formatBytes(ceiling.max_storage_bytes)}.</small>
+              <small>Max {formatBytes(ceiling.max_storage_bytes)}</small>
             </div>
             <div className="ctrl" style={{ width: "260px" }}>
               <input
@@ -904,8 +886,7 @@ export function MachineView({
             <div className="lab2">
               <b>Max Concurrent Leases</b>
               <small>
-                Up to {ceilingLeasesMax} concurrent {ceilingLeasesMax === 1 ? "lease" : "leases"}{" "}
-                allowed by local ceiling.
+                Max {ceilingLeasesMax} {ceilingLeasesMax === 1 ? "lease" : "leases"}
               </small>
             </div>
             <div className="ctrl" style={{ width: "260px" }}>
@@ -936,7 +917,6 @@ export function MachineView({
           <div className="srow">
             <div className="lab2">
               <b>Politeness Mode</b>
-              <small>Allowed modes are restricted by your local ceiling.</small>
             </div>
             <div className="ctrl">
               <div className="segx" role="group" aria-label="Politeness mode">
@@ -961,11 +941,7 @@ export function MachineView({
           <div className="srow">
             <div className="lab2">
               <b>Sandbox Isolation</b>
-              <small>
-                {processAllowed
-                  ? "Process sandbox opted in by local ceiling."
-                  : "Locked to Container by local ceiling."}
-              </small>
+              {!processAllowed && <small>Container only</small>}
             </div>
             <div className="ctrl">
               <div className="segx" role="group" aria-label="Sandbox isolation">
@@ -1005,7 +981,7 @@ export function MachineView({
               Reset
             </button>
             <span className="inline-note">
-              Max timeout: {formatDurationSecs(ceiling.max_job_timeout_secs)} · Container runtime:{" "}
+              Timeout {formatDurationSecs(ceiling.max_job_timeout_secs)} · Containers{" "}
               {daemon.capabilities.has_container_runtime ? "Available" : "Unavailable"}
             </span>
           </div>
@@ -1014,15 +990,11 @@ export function MachineView({
         <div className="blk">
           <div className="bh">
             <b>Quiet Hours &amp; Wake-on-LAN</b>
-            <span>Pause compute overnight and advertise an Ethernet MAC for LAN wakeups</span>
           </div>
           <form className="card" onSubmit={(e) => void handleSaveScheduleAndWol(e)}>
             <div className="srow" style={{ borderTop: 0, paddingTop: 0 }}>
               <div className="lab2">
                 <b>Enable quiet hours</b>
-                <small>
-                  Automatically pause new shared shard leases during the local wall-clock window.
-                </small>
               </div>
               <div className="ctrl">
                 <span className="mono t3">{quietEnabled ? "On" : "Off"}</span>
@@ -1098,9 +1070,6 @@ export function MachineView({
               <button type="submit" className="btn" disabled={isRevoked || scheduleBusy}>
                 {scheduleBusy ? "Saving..." : "Save Schedule & WoL"}
               </button>
-              <span className="inline-note">
-                Persisted locally in <span className="mono">node-policy.toml</span>.
-              </span>
             </div>
           </form>
         </div>
@@ -1162,7 +1131,7 @@ export function MachineView({
             </div>
             {daemon.active_leases.length === 0 ? (
               <p className="t3" style={{ fontSize: "12.5px" }}>
-                No active shard leases running on this machine.
+                No active leases
               </p>
             ) : (
               <div className="tbl">

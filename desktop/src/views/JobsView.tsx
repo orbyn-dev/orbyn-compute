@@ -594,9 +594,6 @@ export function JobsView({
     <>
       <div className="ph">
         <h1>Jobs &amp; Logs</h1>
-        <span className="sub">
-          {loggedIn ? `${jobs.length} tracked job${jobs.length === 1 ? "" : "s"}` : "Signed out"}
-        </span>
         <div className="acts">
           {loggedIn && (
             <form
@@ -641,24 +638,10 @@ export function JobsView({
 
       {!loggedIn ? (
         <div className="empty">
-          <h3>
-            {webMode
-              ? "Connect to Compute Hub to manage account jobs"
-              : "Sign in to inspect jobs and E2E logs"}
-          </h3>
-          <p>
-            {webMode ? (
-              "Inspect queue state, reprioritize queued jobs, or cancel running workloads remotely. E2E logs and artifacts always decrypt locally in Desktop or CLI."
-            ) : (
-              <>
-                Authenticate with <span className="mono">orbyn-compute login</span> to query job state
-                from the Hub and decrypt log streams using local job keys.
-              </>
-            )}
-          </p>
-          {webMode && onConnectHub && (
+          <h3>{webMode ? "Connect to manage jobs" : "Sign in to view jobs"}</h3>
+          {onConnectHub && (
             <button type="button" className="btn" onClick={onConnectHub}>
-              Connect to Compute Hub
+              {webMode ? "Connect" : "Sign In"}
             </button>
           )}
         </div>
@@ -715,23 +698,8 @@ export function JobsView({
 
           {jobs.length === 0 && !error ? (
             <div className="empty">
-              <h3>{webMode ? "No account jobs found" : "No local job keys found"}</h3>
-              <p>
-                {webMode ? (
-                  <>
-                    Jobs submitted from the Desktop app or{" "}
-                    <span className="mono">orbyn-compute run</span> will appear here for queue,
-                    priority, and cancellation management.
-                  </>
-                ) : (
-                  <>
-                    Jobs submitted from this machine via{" "}
-                    <span className="mono">orbyn-compute run</span> or MCP store a local{" "}
-                    <span className="mono">JobKey</span> so only your devices can decrypt their
-                    logs.
-                  </>
-                )}
-              </p>
+              <h3>{webMode ? "No account jobs" : "No local jobs"}</h3>
+              <p className="mono">orbyn-compute run</p>
             </div>
           ) : (
             <div className="split">
@@ -905,8 +873,7 @@ export function JobsView({
                           End-to-end encrypted
                         </span>
                         <span className="msg">
-                          E2E logs and artifacts decrypt locally in the Desktop app or CLI — job keys
-                          never enter the browser.
+                          Decrypts locally in Desktop or CLI.
                         </span>
                       </div>
                     ) : (
@@ -977,9 +944,7 @@ export function JobsView({
 
                           {!artifactsError && artifacts.length === 0 ? (
                             <div className="term t3">
-                              {artifactsLoading
-                                ? "Decrypting artifact manifest..."
-                                : "No output artifacts emitted yet."}
+                              {artifactsLoading ? "Loading artifacts..." : "No artifacts"}
                             </div>
                           ) : (
                             <>
@@ -1018,8 +983,7 @@ export function JobsView({
                                   </pre>
                                 ) : (
                                   <div className="term t3">
-                                    Preview unavailable for binary or &gt; 16 KiB artifacts — use{" "}
-                                    <b>Download All</b> to extract locally.
+                                    Binary or &gt; 16 KiB — download to view.
                                   </div>
                                 ))}
                             </>
@@ -1062,9 +1026,7 @@ export function JobsView({
                             </div>
                           ) : logs.length === 0 ? (
                             <pre className="term t3">
-                              {logsLoading
-                                ? "Decrypting sealed log frames..."
-                                : "No log frames emitted yet."}
+                              {logsLoading ? "Decrypting logs..." : "No logs"}
                             </pre>
                           ) : (
                             <pre className="term" aria-label="Decrypted logs">
@@ -1079,7 +1041,7 @@ export function JobsView({
                   </>
                 ) : (
                   <div className="empty">
-                    <p>Select a job to inspect its shards and decrypted logs.</p>
+                    <p>Select a job</p>
                   </div>
                 )}
               </div>
@@ -1106,9 +1068,6 @@ export function JobsView({
             <div className="modal-head">
               <div>
                 <h2>Run Encrypted Job</h2>
-                <p className="t3">
-                  Inputs and outputs stay E2E encrypted; submitted through the account queue.
-                </p>
               </div>
               <button
                 type="button"

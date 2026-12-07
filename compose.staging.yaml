@@ -4,7 +4,7 @@
 #
 # Settings come from .env.staging, never from this file. Ports are published on 127.0.0.1 only.
 # compute-hub reaches orbyn-engine over the private `engine-internal` Docker network
-# (`ORBYN_ENGINE_INTERNAL_URL`, e.g. http://server:8082), which is never exposed through cloudflared.
+# (`ORBYN_ENGINE_INTERNAL_URL`, e.g. http://server:8081), which is never exposed through cloudflared.
 #
 # Profiles (off by default):
 #   tunnel  the Cloudflare tunnel; needs CLOUDFLARE_TUNNEL_TOKEN
@@ -44,7 +44,7 @@ services:
       disable: true
     environment:
       COMPUTE_DATABASE_URL: postgres://orbyn:${POSTGRES_PASSWORD:-}@postgres:5432/orbyn_compute
-      ORBYN_ENGINE_INTERNAL_URL: ${ORBYN_ENGINE_INTERNAL_URL:-http://server:8082}
+      ORBYN_ENGINE_INTERNAL_URL: ${ORBYN_ENGINE_INTERNAL_URL:-http://server:8081}
     depends_on:
       postgres:
         condition: service_healthy
@@ -59,20 +59,21 @@ services:
     environment:
       COMPUTE_DATABASE_URL: postgres://orbyn:${POSTGRES_PASSWORD:-}@postgres:5432/orbyn_compute
       COMPUTE_BIND: 0.0.0.0:8080
-      ORBYN_ENGINE_INTERNAL_URL: ${ORBYN_ENGINE_INTERNAL_URL:-http://server:8082}
+      ORBYN_ENGINE_INTERNAL_URL: ${ORBYN_ENGINE_INTERNAL_URL:-http://server:8081}
       ORBYN_ENGINE_INTERNAL_TOKEN: ${ORBYN_ENGINE_INTERNAL_TOKEN:-}
       COMPUTE_CLIENT_IP_HEADER: cf-connecting-ip
       COMPUTE_ALLOWED_ORIGINS: ${COMPUTE_ALLOWED_ORIGINS:-https://compute-staging.orbyn.dev}
-      COMPUTE_CAS_DIR: /var/lib/orbyn-compute-hub/cas
+      COMPUTE_CAS_DIR: /var/lib/orbyn-compute/cas
       COMPUTE_CAS_MAX_BYTES: ${COMPUTE_CAS_MAX_BYTES:-53687091200}
       COMPUTE_CAS_TTL_SECS: ${COMPUTE_CAS_TTL_SECS:-604800}
+      COMPUTE_WEB_DIST_DIR: ${COMPUTE_WEB_DIST_DIR:-/srv/orbyn-compute/web}
       RUST_LOG: info
     volumes:
-      - cas:/var/lib/orbyn-compute-hub/cas
+      - cas:/var/lib/orbyn-compute/cas
     ports:
-      - "127.0.0.1:${HUB_PORT:-18082}:8080"
+      - "127.0.0.1:${HUB_PORT:-19090}:8080"
     healthcheck:
-      test: ["CMD-SHELL", "orbyn-compute hub health http://127.0.0.1:8080 || exit 1"]
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health || exit 1"]
       interval: 10s
       timeout: 3s
       retries: 5

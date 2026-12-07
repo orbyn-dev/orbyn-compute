@@ -12,6 +12,7 @@ Status: Units 1–15 implemented on `main` (unreleased; pre-v1).
 
 ## Documentation
 
+- [Deployment Guide](docs/deployment.md) — Staging (`compose.staging.yaml`), production (`compute.orbyn.dev`), local Docker Compose, Cloudflare Tunnel wiring, env vars, and verification runbook.
 - [docs/architecture.md](docs/architecture.md) — Engineering design contract (crate boundaries, E2E `XChaCha20-Poly1305` encryption, scheduling, leases, fencing, CLI/MCP, Desktop/Web modes, and deployment).
 - [docs/design-handoff.md](docs/design-handoff.md) — Source-anchored UI, component, token, breakpoint, and icon handoff spec for syncing `orbyn-designs` and updating `desktop/src-tauri/icons/`.
 - [crates/README.md](crates/README.md) — Crate dependency hierarchy and workspace crate responsibilities ([`compute-hub`](crates/compute-hub/README.md), [`compute-mcp`](crates/compute-mcp/README.md)).

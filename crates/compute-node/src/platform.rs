@@ -10,7 +10,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use compute_contracts::{
-    MANIFEST_VERSION_V1, MANIFEST_VERSION_V2, NodeBudget, NodeCapabilities, TelemetrySample,
+    MANIFEST_VERSION_V1, MANIFEST_VERSION_V2, MANIFEST_VERSION_V3, NodeBudget, NodeCapabilities,
+    TelemetrySample,
 };
 use sysinfo::{Disks, System};
 
@@ -467,7 +468,11 @@ pub fn probe_capabilities(
         in_quiet_hours: false,
         wol_mac_address: None,
         allow_shell: false,
-        supported_manifest_versions: vec![MANIFEST_VERSION_V1, MANIFEST_VERSION_V2],
+        supported_manifest_versions: vec![
+            MANIFEST_VERSION_V1,
+            MANIFEST_VERSION_V2,
+            MANIFEST_VERSION_V3,
+        ],
         cache_tier_stats: None,
     }
 }

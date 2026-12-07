@@ -314,12 +314,14 @@ pub(crate) fn extract_orbyn_scoped(headers: &axum::http::HeaderMap) -> Option<&s
         })
 }
 
-/// Axum extractor strictly for `/v1/cas/*` routes accepting either a full `Bearer` session
-/// or an Ed25519-signed `Authorization: OrbynScoped` scoped worker header.
+/// Axum extractor strictly for `/v1/cas/*` and `/v1/objects/*` routes accepting either a full
+/// `Bearer` session (`is_scoped = false`) or an Ed25519-signed `Authorization: OrbynScoped`
+/// scoped worker header (`is_scoped = true`).
 #[allow(dead_code)]
 pub(crate) struct CasAuth {
     pub(crate) account_id: String,
     pub(crate) device_id: String,
+    pub(crate) is_scoped: bool,
 }
 
 impl FromRequestParts<HubState> for CasAuth {
@@ -341,6 +343,7 @@ impl FromRequestParts<HubState> for CasAuth {
             return Ok(Self {
                 account_id: session.account_id,
                 device_id: session.device_id,
+                is_scoped: false,
             });
         }
 
@@ -398,6 +401,7 @@ impl FromRequestParts<HubState> for CasAuth {
         Ok(Self {
             account_id: auth.account_id,
             device_id: auth.worker_device_id,
+            is_scoped: true,
         })
     }
 }

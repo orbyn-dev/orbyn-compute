@@ -12,6 +12,6 @@ import type { ShardSpec } from "./ShardSpec";
  */
 export type JobSpec = { job_id: string, account_id: string, submitter_device_id: string, kind: JobKind, priority: JobPriority, retry_policy: RetryPolicy, failure_policy: FailurePolicy, queue_timeout_secs: number, manifest_digest?: CasDigest, 
 /**
- * Manifest format version required by this job (`1` = inline v1, `2` = CAS [`crate::TreeObject`] root).
+ * Manifest format version required by this job (`1` = inline v1, `2` = v2 CAS tree, `3` = v3 account-scoped objects).
  */
 manifest_version?: number, wrapped_key_recipients: Array<string>, idempotency_key?: string, shards: Array<ShardSpec>, edges: Array<ShardEdge>, };

@@ -10,15 +10,17 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::approval::wire::EngineDeviceList;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use compute_contracts::{
-    ApiError, CasMissingRequest, CasMissingResponse, CreatePairingCodeRequest,
+    ApiError, CasMissingRequest, CasMissingResponse, ComputeAokHead, CreatePairingCodeRequest,
     CreatePairingCodeResponse, JobListResponse, JobPriority, JobStatusResponse, LogsPageResponse,
-    NodeBudget, NodeControlAction, NodeListResponse, QueueStatusResponse, RedeemPairingCodeRequest,
-    RedeemPairingCodeResponse, RegisterScopedWorkerRequest, RemoteBudgetUpdateRequest,
-    RemoteNodeControlRequest, ScopedWorkerCert, ScopedWorkerView, SubmitJobRequest,
-    SubmitJobResponse, UpdateJobPriorityRequest, WakeNodeResponse,
+    NodeBudget, NodeControlAction, NodeListResponse, ObjectMissingRequest, ObjectMissingResponse,
+    QueueStatusResponse, RedeemPairingCodeRequest, RedeemPairingCodeResponse,
+    RegisterScopedWorkerRequest, RemoteBudgetUpdateRequest, RemoteNodeControlRequest,
+    ScopedWorkerCert, ScopedWorkerView, SignedSubmitterClaim, SubmitJobRequest, SubmitJobResponse,
+    SubmitterClaimsResponse, UpdateAokHeadRequest, UpdateJobPriorityRequest, WakeNodeResponse,
 };
 use compute_crypto::{DeviceKeys, JobKey, sign_scoped_http_auth};
 use opaque_argon2::{Algorithm, Argon2, Params, Version};
@@ -1347,6 +1349,158 @@ pub trait CasTransport: Send + Sync {
     ) -> BoxFuture<'a, Result<Vec<u8>, NodeError>> {
         self.get_chunk(blake3_hex)
     }
+
+    /// Account-scoped v3 object presence check (`POST /v1/objects/missing`).
+    fn missing_objects<'a>(
+        &'a self,
+        _object_ids: Vec<String>,
+    ) -> BoxFuture<'a, Result<Vec<String>, NodeError>> {
+        Box::pin(async {
+            Err(NodeError::InvalidInput(
+                "v3 account objects are unsupported by this transport".into(),
+            ))
+        })
+    }
+
+    /// Account-scoped v3 object upload (`PUT /v1/objects/{object_id}`).
+    fn put_object<'a>(
+        &'a self,
+        _object_id: &'a str,
+        _ciphertext: Vec<u8>,
+    ) -> BoxFuture<'a, Result<(), NodeError>> {
+        Box::pin(async {
+            Err(NodeError::InvalidInput(
+                "v3 account objects are unsupported by this transport".into(),
+            ))
+        })
+    }
+
+    /// Account-scoped v3 object fetch (`GET /v1/objects/{object_id}`).
+    fn get_object<'a>(&'a self, _object_id: &'a str) -> BoxFuture<'a, Result<Vec<u8>, NodeError>> {
+        Box::pin(async {
+            Err(NodeError::InvalidInput(
+                "v3 account objects are unsupported by this transport".into(),
+            ))
+        })
+    }
+}
+
+/// Wire DTOs matching `orbyn-engine`'s `POST`/`GET /v1/keychain/envelopes`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineKeyRotation {
+    pub previous_key_id: String,
+    pub signer_device_id: String,
+    pub signature: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineNewKeyEnvelope {
+    pub recipient_device_id: String,
+    pub zone: String,
+    pub key_id: String,
+    pub envelope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<EngineKeyRotation>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnginePutKeyEnvelopes {
+    pub envelopes: Vec<EngineNewKeyEnvelope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_envelopes: Option<Vec<serde_json::Value>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineKeyEnvelope {
+    pub sender_device_id: String,
+    pub zone: String,
+    pub key_id: String,
+    pub envelope: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub rotation: Option<EngineKeyRotation>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineKeyEnvelopeList {
+    pub envelopes: Vec<EngineKeyEnvelope>,
+}
+
+impl HttpEngineClient {
+    /// Fetches `GET /v1/devices` including `removals` for TrustState verification.
+    pub async fn list_device_list(
+        &self,
+        bearer_token: &str,
+    ) -> Result<EngineDeviceList, NodeError> {
+        let resp = self
+            .client
+            .get(format!("{}/v1/devices", self.base))
+            .bearer_auth(bearer_token)
+            .send()
+            .await
+            .map_err(|e| NodeError::Transport(e.to_string()))?;
+        let (status, body) = read_bounded_response(resp).await?;
+        if !(200..300).contains(&status) {
+            return Err(map_server_error(status, &body));
+        }
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    /// Fetches `GET /v1/keychain/envelopes` filtered locally to `zone`.
+    pub async fn get_keychain_envelopes(
+        &self,
+        bearer_token: &str,
+        zone: &str,
+    ) -> Result<Vec<EngineKeyEnvelope>, NodeError> {
+        let resp = self
+            .client
+            .get(format!("{}/v1/keychain/envelopes", self.base))
+            .bearer_auth(bearer_token)
+            .send()
+            .await
+            .map_err(|e| NodeError::Transport(e.to_string()))?;
+        let (status, body) = read_bounded_response(resp).await?;
+        if !(200..300).contains(&status) {
+            return Err(map_server_error(status, &body));
+        }
+        let list: EngineKeyEnvelopeList = serde_json::from_slice(&body)?;
+        Ok(list
+            .envelopes
+            .into_iter()
+            .filter(|e| e.zone == zone)
+            .collect())
+    }
+
+    /// Uploads device-wrapped envelopes (`POST /v1/keychain/envelopes`); skips network call if `envelopes` is empty.
+    pub async fn put_keychain_envelopes(
+        &self,
+        bearer_token: &str,
+        envelopes: Vec<EngineNewKeyEnvelope>,
+    ) -> Result<(), NodeError> {
+        if envelopes.is_empty() {
+            return Ok(());
+        }
+        let body = EnginePutKeyEnvelopes {
+            envelopes,
+            service_envelopes: None,
+        };
+        let payload = serde_json::to_vec(&body)?;
+        let resp = self
+            .client
+            .post(format!("{}/v1/keychain/envelopes", self.base))
+            .bearer_auth(bearer_token)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(payload)
+            .send()
+            .await
+            .map_err(|e| NodeError::Transport(e.to_string()))?;
+        let (status, body) = read_bounded_response(resp).await?;
+        if !(200..300).contains(&status) {
+            return Err(map_server_error(status, &body));
+        }
+        Ok(())
+    }
 }
 
 /// HTTP client for Compute Hub API routes (`/v1/jobs`, `/v1/cas`, `/v1/nodes`).
@@ -1724,6 +1878,142 @@ impl HubHttpClient {
         }
         Ok(all_missing)
     }
+
+    pub async fn put_submitter_claim(&self, claim: &SignedSubmitterClaim) -> Result<(), NodeError> {
+        let payload = serde_json::to_vec(claim)?;
+        let resp = self
+            .client
+            .put(format!("{}/v1/submitter-claim", self.base))
+            .bearer_auth(self.bearer_token.as_str())
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(payload)
+            .send()
+            .await
+            .map_err(|e| NodeError::Transport(e.to_string()))?;
+        let (status, body) = read_bounded_response(resp).await?;
+        if !(200..300).contains(&status) {
+            return Err(map_server_error(status, &body));
+        }
+        Ok(())
+    }
+
+    pub async fn delete_submitter_claim(&self) -> Result<(), NodeError> {
+        let resp = self
+            .client
+            .delete(format!("{}/v1/submitter-claim", self.base))
+            .bearer_auth(self.bearer_token.as_str())
+            .send()
+            .await
+            .map_err(|e| NodeError::Transport(e.to_string()))?;
+        let (status, body) = read_bounded_response(resp).await?;
+        if !(200..300).contains(&status) && status != 404 {
+            return Err(map_server_error(status, &body));
+        }
+        Ok(())
+    }
+
+    pub async fn list_submitter_claims(&self) -> Result<Vec<SignedSubmitterClaim>, NodeError> {
+        let resp: SubmitterClaimsResponse = self.get_json("/v1/submitter-claims").await?;
+        Ok(resp.claims)
+    }
+
+    pub async fn get_aok_head(&self) -> Result<Option<ComputeAokHead>, NodeError> {
+        let resp = self
+            .client
+            .get(format!("{}/v1/aok-head", self.base))
+            .bearer_auth(self.bearer_token.as_str())
+            .send()
+            .await
+            .map_err(|e| NodeError::Transport(e.to_string()))?;
+        let (status, body) = read_bounded_response(resp).await?;
+        if status == 404 {
+            return Ok(None);
+        }
+        if !(200..300).contains(&status) {
+            return Err(map_server_error(status, &body));
+        }
+        Ok(Some(serde_json::from_slice(&body)?))
+    }
+
+    pub async fn put_aok_head(
+        &self,
+        req: &UpdateAokHeadRequest,
+    ) -> Result<ComputeAokHead, NodeError> {
+        let payload = serde_json::to_vec(req)?;
+        let resp = self
+            .client
+            .put(format!("{}/v1/aok-head", self.base))
+            .bearer_auth(self.bearer_token.as_str())
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(payload)
+            .send()
+            .await
+            .map_err(|e| NodeError::Transport(e.to_string()))?;
+        let (status, body) = read_bounded_response(resp).await?;
+        if !(200..300).contains(&status) {
+            return Err(map_server_error(status, &body));
+        }
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    async fn send_objects_missing_batched(
+        &self,
+        mut object_ids: Vec<String>,
+    ) -> Result<Vec<String>, NodeError> {
+        if object_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        object_ids.sort();
+        object_ids.dedup();
+        let mut all_missing = Vec::new();
+        for batch in object_ids.chunks(MAX_CAS_MISSING_BATCH) {
+            let resp: ObjectMissingResponse = self
+                .post_json(
+                    "/v1/objects/missing",
+                    &ObjectMissingRequest {
+                        object_ids: batch.to_vec(),
+                    },
+                )
+                .await?;
+            all_missing.extend(resp.missing);
+        }
+        Ok(all_missing)
+    }
+
+    async fn put_object_bytes(
+        &self,
+        object_id: &str,
+        ciphertext: Vec<u8>,
+    ) -> Result<(), NodeError> {
+        let resp = self
+            .client
+            .put(format!("{}/v1/objects/{object_id}", self.base))
+            .bearer_auth(self.bearer_token.as_str())
+            .body(ciphertext)
+            .send()
+            .await
+            .map_err(|e| NodeError::Transport(e.to_string()))?;
+        let (status, body) = read_bounded_response(resp).await?;
+        if !(200..300).contains(&status) {
+            return Err(map_server_error(status, &body));
+        }
+        Ok(())
+    }
+
+    async fn get_object_bytes(&self, object_id: &str) -> Result<Vec<u8>, NodeError> {
+        let resp = self
+            .client
+            .get(format!("{}/v1/objects/{object_id}", self.base))
+            .bearer_auth(self.bearer_token.as_str())
+            .send()
+            .await
+            .map_err(|e| NodeError::Transport(e.to_string()))?;
+        let (status, body) = read_bounded_response(resp).await?;
+        if !(200..300).contains(&status) {
+            return Err(map_server_error(status, &body));
+        }
+        Ok(body)
+    }
 }
 
 impl CasTransport for HubHttpClient {
@@ -1772,6 +2062,25 @@ impl CasTransport for HubHttpClient {
         blake3_hex: &'a str,
     ) -> BoxFuture<'a, Result<Vec<u8>, NodeError>> {
         Box::pin(async move { self.get_cas_bytes(Some(scope), blake3_hex).await })
+    }
+
+    fn missing_objects<'a>(
+        &'a self,
+        object_ids: Vec<String>,
+    ) -> BoxFuture<'a, Result<Vec<String>, NodeError>> {
+        Box::pin(async move { self.send_objects_missing_batched(object_ids).await })
+    }
+
+    fn put_object<'a>(
+        &'a self,
+        object_id: &'a str,
+        ciphertext: Vec<u8>,
+    ) -> BoxFuture<'a, Result<(), NodeError>> {
+        Box::pin(async move { self.put_object_bytes(object_id, ciphertext).await })
+    }
+
+    fn get_object<'a>(&'a self, object_id: &'a str) -> BoxFuture<'a, Result<Vec<u8>, NodeError>> {
+        Box::pin(async move { self.get_object_bytes(object_id).await })
     }
 }
 
@@ -1957,6 +2266,77 @@ impl CasTransport for ScopedHubCasClient {
         blake3_hex: &'a str,
     ) -> BoxFuture<'a, Result<Vec<u8>, NodeError>> {
         Box::pin(async move { self.send_get_cas(Some(scope), blake3_hex).await })
+    }
+
+    fn missing_objects<'a>(
+        &'a self,
+        mut object_ids: Vec<String>,
+    ) -> BoxFuture<'a, Result<Vec<String>, NodeError>> {
+        Box::pin(async move {
+            object_ids.sort();
+            object_ids.dedup();
+            let path = "/v1/objects/missing";
+            let auth = self.auth_header_value("POST", path)?;
+            let payload = serde_json::to_vec(&ObjectMissingRequest { object_ids })?;
+            let resp = self
+                .client
+                .post(format!("{}{path}", self.base))
+                .header(reqwest::header::AUTHORIZATION, auth)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(payload)
+                .send()
+                .await
+                .map_err(|e| NodeError::Transport(e.to_string()))?;
+            let (status, body) = read_bounded_response(resp).await?;
+            if !(200..300).contains(&status) {
+                return Err(map_server_error(status, &body));
+            }
+            let parsed: ObjectMissingResponse = serde_json::from_slice(&body)?;
+            Ok(parsed.missing)
+        })
+    }
+
+    fn put_object<'a>(
+        &'a self,
+        object_id: &'a str,
+        ciphertext: Vec<u8>,
+    ) -> BoxFuture<'a, Result<(), NodeError>> {
+        Box::pin(async move {
+            let path = format!("/v1/objects/{object_id}");
+            let auth = self.auth_header_value("PUT", &path)?;
+            let resp = self
+                .client
+                .put(format!("{}{path}", self.base))
+                .header(reqwest::header::AUTHORIZATION, auth)
+                .body(ciphertext)
+                .send()
+                .await
+                .map_err(|e| NodeError::Transport(e.to_string()))?;
+            let (status, body) = read_bounded_response(resp).await?;
+            if !(200..300).contains(&status) {
+                return Err(map_server_error(status, &body));
+            }
+            Ok(())
+        })
+    }
+
+    fn get_object<'a>(&'a self, object_id: &'a str) -> BoxFuture<'a, Result<Vec<u8>, NodeError>> {
+        Box::pin(async move {
+            let path = format!("/v1/objects/{object_id}");
+            let auth = self.auth_header_value("GET", &path)?;
+            let resp = self
+                .client
+                .get(format!("{}{path}", self.base))
+                .header(reqwest::header::AUTHORIZATION, auth)
+                .send()
+                .await
+                .map_err(|e| NodeError::Transport(e.to_string()))?;
+            let (status, body) = read_bounded_response(resp).await?;
+            if !(200..300).contains(&status) {
+                return Err(map_server_error(status, &body));
+            }
+            Ok(body)
+        })
     }
 }
 

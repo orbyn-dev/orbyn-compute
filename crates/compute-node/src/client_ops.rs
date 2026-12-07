@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use compute_contracts::{
-    FailurePolicy, JobKind, JobPriority, JobSpec, JobStatusResponse, LocalIpcRequest,
+    DeviceRole, FailurePolicy, JobKind, JobPriority, JobSpec, JobStatusResponse, LocalIpcRequest,
     LocalIpcResponse, RetryPolicy, SandboxKind, ShardConstraints, ShardEdge, ShardSpec,
     SubmitJobResponse, SubmitSyncStats, SyncStats,
 };
@@ -17,11 +17,12 @@ use compute_core::workflows::{
     CargoDiscovery, ShardedTestPlan, TestDiscoveryInput, TestFramework, TestTarget,
     package_json_uses_vitest, parse_cargo_toml_summary, plan_sharded_test_run,
 };
-use compute_crypto::{JobKey, ManifestInputFile};
+use compute_crypto::{AccountObjectKey, JobKey, ManifestInputFile};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+use crate::aok::{AokStore, EngineKeychainClient, sync_and_ensure_aok};
 use crate::client::{
     CasTransport, EngineAuthClient, FileJobKeyStore, FileKeyStore, FilePeerCache,
     FilePendingSignupStore, HttpEngineClient, HubHttpClient, KeyStore, PendingSignupIdentity,
@@ -33,8 +34,8 @@ use crate::policy::{load_policy, validate_node_name};
 use crate::worker::{
     DownloadedShardArtifacts, EncryptedShardCommand, EnginePeerResolver, PeerKeyResolver,
     download_and_verify_artifacts_with_keys, duration_ms, fetch_and_verify_entry_chunks,
-    is_no_capable_node_error, prepare_and_submit_with_v1_fallback, resolve_shard_output_manifest,
-    trusted_recipients_from_devices, verified_scoped_recipients,
+    is_no_capable_node_error, prepare_and_submit_with_version_fallback,
+    resolve_shard_output_manifest, trusted_recipients_from_devices, verified_scoped_recipients,
 };
 
 pub const MAX_ID_LEN: usize = 128;
@@ -370,8 +371,63 @@ pub async fn submit_encrypted_shards_with_clients_and_stats(
     key_dir: &Path,
     params: SubmitEncryptedShardsParams<'_>,
 ) -> Result<(SubmitJobResponse, JobKey, SyncStats), NodeError> {
+    submit_encrypted_shards_with_aok_and_stats(
+        identity,
+        engine,
+        None,
+        hub,
+        peer_cache_path,
+        key_dir,
+        params,
+    )
+    .await
+}
+
+/// Variant of [`submit_encrypted_shards_with_clients_and_stats`] that optionally syncs the
+/// account's `compute.objects` AOK via `engine_keychain` and enables v3 account-scoped uploads.
+pub async fn submit_encrypted_shards_with_aok_and_stats(
+    identity: &StoredDeviceIdentity,
+    engine: &dyn EngineAuthClient,
+    engine_keychain: Option<&dyn EngineKeychainClient>,
+    hub: &HubHttpClient,
+    peer_cache_path: &Path,
+    key_dir: &Path,
+    params: SubmitEncryptedShardsParams<'_>,
+) -> Result<(SubmitJobResponse, JobKey, SyncStats), NodeError> {
     let total_start = Instant::now();
     let keys = identity.decode_keys()?;
+    let config_dir = peer_cache_path.parent().unwrap_or_else(|| Path::new("."));
+    let policy_path = config_dir.join("node-policy.toml");
+    let role = if policy_path.exists() {
+        load_policy(&policy_path)
+            .map(|p| p.role)
+            .unwrap_or(DeviceRole::Client)
+    } else {
+        DeviceRole::Client
+    };
+
+    let aok: Option<AccountObjectKey> = if role == DeviceRole::Node {
+        None
+    } else if let Some(kc) = engine_keychain {
+        match sync_and_ensure_aok(config_dir, identity, role, kc, hub).await {
+            Ok(opt) => opt,
+            Err(NodeError::Server {
+                status: 404 | 405 | 501,
+                ..
+            }) => {
+                tracing::warn!("engine keychain unavailable; falling back to v2 manifest");
+                None
+            }
+            Err(err) => return Err(err),
+        }
+    } else {
+        AokStore::for_config_dir(config_dir)
+            .load(&identity.account_id)
+            .ok()
+            .flatten()
+            .map(|p| p.aok)
+    };
+
     let devices = engine.list_devices(&identity.session_token).await?;
     let peer_cache_owned = peer_cache_path.to_path_buf();
     let devices_for_cache = devices.clone();
@@ -442,12 +498,13 @@ pub async fn submit_encrypted_shards_with_clients_and_stats(
         ..JobSpec::default()
     };
 
-    let (resp, job_key, mut submit_stats) = prepare_and_submit_with_v1_fallback(
+    let (resp, job_key, mut submit_stats) = prepare_and_submit_with_version_fallback(
         &job,
         &keys,
         &recipients,
         &input_refs,
         &params.shard_commands,
+        aok.as_ref(),
         hub,
         || hub.list_nodes(),
         |req| async move { hub.submit_job(&req).await },

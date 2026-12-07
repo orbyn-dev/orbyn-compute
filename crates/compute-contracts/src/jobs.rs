@@ -267,7 +267,7 @@ pub struct JobSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub manifest_digest: Option<CasDigest>,
-    /// Manifest format version required by this job (`1` = inline v1, `2` = CAS [`crate::TreeObject`] root).
+    /// Manifest format version required by this job (`1` = inline v1, `2` = v2 CAS tree, `3` = v3 account-scoped objects).
     #[serde(
         default = "default_manifest_version",
         skip_serializing_if = "is_default_manifest_version"

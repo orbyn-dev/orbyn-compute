@@ -2,12 +2,14 @@
 
 use std::collections::{HashMap, HashSet};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use chrono::{DateTime, SecondsFormat, Utc};
 use compute_contracts::{
     DeviceRole, JobListResponse, JobPriority, JobSpec, JobState, JobStatusResponse, JobSummaryView,
-    LogsPageResponse, MANIFEST_VERSION_V1, MANIFEST_VERSION_V2, ManifestRef, NodeStatus,
-    QueueStatusResponse, SealedLogFrameView, ShardState, ShardStatusView, SubmitJobRequest,
-    SubmitJobResponse, WrappedKeyEnvelope,
+    LogsPageResponse, MANIFEST_VERSION_V1, MANIFEST_VERSION_V2, MANIFEST_VERSION_V3, ManifestRef,
+    NodeStatus, QueueStatusResponse, SealedLogFrameView, ShardState, ShardStatusView,
+    SubmitJobRequest, SubmitJobResponse, WrappedKeyEnvelope,
 };
 use compute_core::scheduler::admit_job;
 use compute_crypto::MAX_CHUNK_BYTES;
@@ -177,7 +179,7 @@ fn validate_submission_manifest(
 ) -> Result<(), HubError> {
     match manifest_ref {
         Some(mref) => {
-            if mref.version != MANIFEST_VERSION_V2 {
+            if mref.version != MANIFEST_VERSION_V2 && mref.version != MANIFEST_VERSION_V3 {
                 return Err(HubError::BadRequest(format!(
                     "unsupported manifest reference version {}",
                     mref.version
@@ -185,29 +187,48 @@ fn validate_submission_manifest(
             }
             if !sealed_manifest.is_empty() {
                 return Err(HubError::BadRequest(
-                    "v2 manifest submission must not include inline sealed_manifest".into(),
+                    "v2/v3 manifest submission must not include inline sealed_manifest".into(),
                 ));
             }
             crate::cas::validate_blake3_hex(&mref.root_tree.blake3_hex).map_err(|_| {
                 HubError::BadRequest(
-                    "v2 manifest root_tree digest must be 64 lowercase hex characters".into(),
+                    "manifest root_tree digest must be 64 lowercase hex characters".into(),
                 )
             })?;
-            if mref.root_tree.size_bytes == 0 || mref.root_tree.size_bytes > MAX_CHUNK_BYTES as u64
-            {
+            let max_root_size = if mref.version == MANIFEST_VERSION_V3 {
+                crate::cas::MAX_OBJECT_BODY_BYTES as u64
+            } else {
+                MAX_CHUNK_BYTES as u64
+            };
+            if mref.root_tree.size_bytes == 0 || mref.root_tree.size_bytes > max_root_size {
                 return Err(HubError::BadRequest(
-                    "v2 manifest root_tree size_bytes must be between 1 and MAX_CHUNK_BYTES".into(),
+                    "manifest root_tree size_bytes out of allowed range".into(),
                 ));
             }
-            if job.manifest_version != MANIFEST_VERSION_V1
-                && job.manifest_version != MANIFEST_VERSION_V2
-            {
+            if mref.version == MANIFEST_VERSION_V2 && mref.sealed_root_cap.is_some() {
+                return Err(HubError::BadRequest(
+                    "v2 manifest submission must not include sealed_root_cap".into(),
+                ));
+            }
+            if mref.version == MANIFEST_VERSION_V3 {
+                let Some(ref cap_b64) = mref.sealed_root_cap else {
+                    return Err(HubError::BadRequest(
+                        "v3 manifest submission requires sealed_root_cap".into(),
+                    ));
+                };
+                if cap_b64.trim().is_empty() || B64.decode(cap_b64.trim()).is_err() {
+                    return Err(HubError::BadRequest(
+                        "v3 manifest sealed_root_cap must be valid base64url".into(),
+                    ));
+                }
+            }
+            if job.manifest_version != MANIFEST_VERSION_V1 && job.manifest_version != mref.version {
                 return Err(HubError::BadRequest(format!(
                     "unsupported job manifest_version {}",
                     job.manifest_version
                 )));
             }
-            job.manifest_version = MANIFEST_VERSION_V2;
+            job.manifest_version = mref.version;
             if job.manifest_digest.is_none() {
                 job.manifest_digest = Some(mref.root_tree.clone());
             }
@@ -215,7 +236,7 @@ fn validate_submission_manifest(
         None => {
             if job.effective_manifest_version() != MANIFEST_VERSION_V1 {
                 return Err(HubError::BadRequest(
-                    "v2 job submission requires a manifest reference".into(),
+                    "v2/v3 job submission requires a manifest reference".into(),
                 ));
             }
             if sealed_manifest.is_empty() {

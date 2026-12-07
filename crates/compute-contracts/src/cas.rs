@@ -7,6 +7,8 @@ use ts_rs::TS;
 pub const MANIFEST_VERSION_V1: u32 = 1;
 /// Phase-1a v2 CAS-stored hierarchical [`TreeObject`] manifest format version.
 pub const MANIFEST_VERSION_V2: u32 = 2;
+/// Phase-1b v3 account-scoped encrypted object reuse manifest format version.
+pub const MANIFEST_VERSION_V3: u32 = 3;
 
 /// BLAKE3 digest and plaintext byte length of a chunk or blob.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
@@ -119,16 +121,36 @@ impl Default for TreeObject {
     }
 }
 
-/// Versioned manifest reference carried on v2 [`crate::SubmitJobRequest`]s instead of an inline
-/// [`MerkleManifest`].
+/// Versioned manifest reference carried on v2/v3 [`crate::SubmitJobRequest`]s instead of an
+/// inline [`MerkleManifest`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(default)]
 #[ts(export)]
 pub struct ManifestRef {
-    /// Manifest format version (`2` for CAS-stored [`TreeObject`] hierarchy).
+    /// Manifest format version (`2` = job-scoped CAS [`TreeObject`], `3` = account-scoped v3 objects).
     pub version: u32,
-    /// Domain-separated digest (`orbyn/compute/tree/v1`) of the root [`TreeObject`] in CAS.
+    /// Root tree digest (v2 domain-separated SHA/BLAKE3; v3 account-scoped `root_object_id`).
     pub root_tree: CasDigest,
+    /// Base64url-encoded `RootCap` sealed under the per-job `JobKey` (`Some` for v3; omitted for v2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub sealed_root_cap: Option<String>,
+}
+
+/// `POST /v1/objects/missing` request listing candidate account-scoped `object_id` hex digests.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct ObjectMissingRequest {
+    pub object_ids: Vec<String>,
+}
+
+/// `POST /v1/objects/missing` response returning `object_id` hex digests absent or expired in Hub CAS.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct ObjectMissingResponse {
+    pub missing: Vec<String>,
 }
 
 /// Submit-side workspace scan, chunking, sealing, and CAS upload telemetry.

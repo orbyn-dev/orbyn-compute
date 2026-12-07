@@ -1,5 +1,6 @@
 //! Cross-OS compute node daemon, local CAS store, sandbox runners, and Hub/Engine clients.
 
+pub mod aok;
 pub mod approval;
 pub mod cache;
 pub mod client;

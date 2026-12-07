@@ -55,7 +55,13 @@ pub async fn handle_ipc_request(req: LocalIpcRequest, state: &DaemonState) -> Lo
                 }
             };
             let docker_available = state.docker_available;
-            let warm_digests = state.cache.warm_digests();
+            let warm_digests = {
+                let worker_guard = state.worker.read().await;
+                worker_guard
+                    .as_ref()
+                    .map(|w| w.warm_ring_digests())
+                    .unwrap_or_default()
+            };
             let disk_pressure = cache.disk_pressure;
             let mut caps = match tokio::task::spawn_blocking(move || {
                 probe_capabilities(docker_available, warm_digests, disk_pressure)

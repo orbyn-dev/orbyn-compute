@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use compute_contracts::{
-    ActiveLeaseRef, CasDigest, JobSpec, LeaseGrant, RetryPolicy, ShardConstraints,
-    ShardFailureKind, ShardOutputRef, ShardSpec, ShardState, WrappedKeyEnvelope,
+    ActiveLeaseRef, CasDigest, JobSpec, LeaseGrant, MANIFEST_VERSION_V1, ManifestRef, RetryPolicy,
+    ShardConstraints, ShardFailureKind, ShardOutputRef, ShardSpec, ShardState, WrappedKeyEnvelope,
 };
 use compute_core::scheduler::node_can_ever_match;
 use sqlx::{PgPool, Postgres, Transaction};
@@ -24,6 +24,7 @@ pub struct ReadyShardCandidate {
     pub job: JobSpec,
     pub shard: ShardSpec,
     pub sealed_manifest: String,
+    pub manifest: Option<ManifestRef>,
     pub wrapped_keys: Vec<WrappedKeyEnvelope>,
     pub has_parents: bool,
 }
@@ -68,6 +69,7 @@ struct ReadyRow {
     failure_policy: String,
     queue_timeout_secs: i64,
     manifest_digest_json: Option<serde_json::Value>,
+    manifest_ref_json: Option<serde_json::Value>,
     sealed_manifest: String,
     wrapped_keys_json: serde_json::Value,
     wrapped_key_recipients: serde_json::Value,
@@ -92,8 +94,8 @@ pub async fn load_ready_candidates(
     let rows: Vec<ReadyRow> = sqlx::query_as(
         "SELECT j.id AS job_id, j.account_id, j.submitter_device_id, j.kind, j.priority,
                 j.retry_policy, j.failure_policy, j.queue_timeout_secs,
-                j.manifest_digest_json, j.sealed_manifest, j.wrapped_keys_json,
-                j.wrapped_key_recipients,
+                j.manifest_digest_json, j.manifest_ref_json, j.sealed_manifest,
+                j.wrapped_keys_json, j.wrapped_key_recipients,
                 s.shard_id, s.shard_index, s.shard_key_hash, s.constraints_json,
                 s.estimated_ms, s.max_attempts, s.use_action_cache, s.action_key_hash,
                 EXISTS(
@@ -125,6 +127,15 @@ pub async fn load_ready_candidates(
             .map(serde_json::from_value)
             .transpose()
             .map_err(|e| HubError::Internal(format!("invalid manifest_digest_json: {e}")))?;
+        let manifest: Option<ManifestRef> = row
+            .manifest_ref_json
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| HubError::Internal(format!("invalid manifest_ref_json: {e}")))?;
+        let manifest_version = manifest
+            .as_ref()
+            .map(|m| m.version)
+            .unwrap_or(MANIFEST_VERSION_V1);
         let recipients: Vec<String> = serde_json::from_value(row.wrapped_key_recipients)
             .map_err(|e| HubError::Internal(format!("invalid wrapped_key_recipients: {e}")))?;
         let job = JobSpec {
@@ -137,6 +148,7 @@ pub async fn load_ready_candidates(
             failure_policy: parse_failure_policy(&row.failure_policy)?,
             queue_timeout_secs: u64::try_from(row.queue_timeout_secs).unwrap_or(0),
             manifest_digest,
+            manifest_version,
             wrapped_key_recipients: recipients,
             idempotency_key: None,
             shards: Vec::new(),
@@ -161,6 +173,7 @@ pub async fn load_ready_candidates(
             job,
             shard,
             sealed_manifest: row.sealed_manifest,
+            manifest,
             wrapped_keys,
             has_parents: row.has_parents,
         });

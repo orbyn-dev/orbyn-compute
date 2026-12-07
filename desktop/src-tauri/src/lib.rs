@@ -2195,6 +2195,7 @@ mod tests {
             failure_policy: FailurePolicy::FailFast,
             manifest_digest: None,
             sealed_manifest: String::new(),
+            manifest: None,
             wrapped_keys: Vec::new(),
             shards: Vec::new(),
             created_at: "2026-12-06T00:00:00Z".to_string(),

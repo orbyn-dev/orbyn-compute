@@ -9,7 +9,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use compute_contracts::{CasDigest, MerkleManifest, ScopedWorkerCert};
+use compute_contracts::{CasDigest, MerkleManifest, ScopedWorkerCert, TreeObject};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
@@ -20,9 +20,12 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub use cas::{
-    CasIntegrityError, MAX_CHUNK_BYTES, ManifestInputFile, PlainChunk, build_merkle_manifest,
-    chunk_bytes, compress_chunk, decompress_chunk, validate_relative_path, verify_chunk_bytes,
-    verify_file_chunks, verify_merkle_manifest,
+    BuiltTreeManifest, CasIntegrityError, MAX_CHUNK_BYTES, ManifestInputFile, PlainChunk,
+    TREE_DIGEST_DOMAIN, build_merkle_manifest, build_tree_hierarchy, chunk_bytes, compress_chunk,
+    compute_tree_digest, compute_tree_digest_from_encoded, decode_and_verify_tree_object,
+    decompress_chunk, encode_tree_object, flatten_tree_objects, validate_relative_path,
+    validate_tree_entry_name, verify_chunk_bytes, verify_file_chunks, verify_merkle_manifest,
+    verify_tree_object,
 };
 pub use shell::{
     CONTEXT_SHELL_OPEN_V1, CONTEXT_SHELL_READY_V1, CONTEXT_SHELL_V1, ShellCipher,
@@ -37,6 +40,8 @@ pub const NONCE_LEN: usize = 24;
 pub const CONTEXT_CHUNK_V1: &str = "orbyn/compute/chunk/v1";
 /// AEAD context for encrypted workspace/artifact [`MerkleManifest`] payloads.
 pub const CONTEXT_MANIFEST_V1: &str = "orbyn/compute/manifest/v1";
+/// AEAD context for encrypted v2 [`TreeObject`] directory nodes in CAS.
+pub const CONTEXT_TREE_V1: &str = "orbyn/compute/tree/v1";
 /// AEAD context for encrypted streaming log frames.
 pub const CONTEXT_LOG_V1: &str = "orbyn/compute/log/v1";
 /// Domain-separation context for X25519 + HKDF-SHA256 + Ed25519 job key wrapping.
@@ -363,6 +368,44 @@ impl JobKey {
             .into());
         }
         Ok(manifest)
+    }
+
+    /// Compresses, canonically encodes, and seals a [`TreeObject`] under [`CONTEXT_TREE_V1`],
+    /// returning its domain-separated [`CasDigest`] and [`SealedPayload`].
+    pub fn seal_tree(
+        &self,
+        account_id: &str,
+        scope: &str,
+        tree: &TreeObject,
+    ) -> Result<(CasDigest, SealedPayload), CryptoError> {
+        let encoded = cas::encode_tree_object(tree)?;
+        let digest = cas::compute_tree_digest_from_encoded(&encoded);
+        let compressed = compress_chunk(&encoded)?;
+        let aad = chunk_aad(account_id, scope, &digest.blake3_hex);
+        let payload = self.seal(CONTEXT_TREE_V1, &aad, &compressed)?;
+        if payload.to_bytes().len() > MAX_CHUNK_BYTES {
+            return Err(CasIntegrityError::ChunkTooLarge {
+                size: payload.to_bytes().len(),
+                max: MAX_CHUNK_BYTES,
+            }
+            .into());
+        }
+        Ok((digest, payload))
+    }
+
+    /// Opens, decompresses, and verifies a [`TreeObject`] sealed under [`CONTEXT_TREE_V1`].
+    pub fn open_tree(
+        &self,
+        account_id: &str,
+        scope: &str,
+        expected_digest: &CasDigest,
+        sealed: &SealedPayload,
+    ) -> Result<(TreeObject, Vec<u8>), CryptoError> {
+        let aad = chunk_aad(account_id, scope, &expected_digest.blake3_hex);
+        let compressed = self.open(CONTEXT_TREE_V1, &aad, sealed)?;
+        let encoded = decompress_chunk(&compressed)?;
+        let tree = cas::decode_and_verify_tree_object(&encoded, expected_digest)?;
+        Ok((tree, encoded))
     }
 
     /// Seals a log frame under [`CONTEXT_LOG_V1`] bound to `(job_id, shard_id, lease_id, seq)`.
@@ -1011,6 +1054,41 @@ mod tests {
             key.open_log_frame("job-1", "s1", 7, 2, &sealed_log),
             Err(CryptoError::Open)
         );
+
+        let built = build_tree_hierarchy(
+            &[ManifestInputFile {
+                path: "src/main.rs",
+                executable: false,
+                data: &data,
+            }],
+            MAX_CHUNK_BYTES,
+        )?;
+        for (digest, tree, expected_encoded) in &built.trees {
+            let (sealed_digest, sealed_tree) = key.seal_tree("acct-1", "job-1", tree)?;
+            assert_eq!(&sealed_digest, digest);
+            let (opened_tree, opened_encoded) =
+                key.open_tree("acct-1", "job-1", digest, &sealed_tree)?;
+            assert_eq!(&opened_tree, tree);
+            assert_eq!(&opened_encoded, expected_encoded);
+
+            // Wrong scope/digest/tampered ciphertext rejected
+            assert_eq!(
+                key.open_tree("acct-1", "job-2", digest, &sealed_tree),
+                Err(CryptoError::Open)
+            );
+            let mut bad_digest = digest.clone();
+            bad_digest.blake3_hex = "0".repeat(64);
+            assert_eq!(
+                key.open_tree("acct-1", "job-1", &bad_digest, &sealed_tree),
+                Err(CryptoError::Open)
+            );
+            let mut tampered = sealed_tree;
+            tampered.ciphertext[0] ^= 0x55;
+            assert_eq!(
+                key.open_tree("acct-1", "job-1", digest, &tampered),
+                Err(CryptoError::Open)
+            );
+        }
         Ok(())
     }
 

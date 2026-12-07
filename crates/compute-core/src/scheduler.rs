@@ -93,6 +93,12 @@ pub fn node_can_ever_match(job: &JobSpec, shard: &ShardSpec, node: &RegisteredNo
     {
         return false;
     }
+    if !node
+        .capabilities
+        .supports_manifest_version(job.effective_manifest_version())
+    {
+        return false;
+    }
 
     let c = &shard.constraints;
     if let Some(pinned) = &c.pinned_node_id
@@ -938,5 +944,56 @@ mod tests {
             select_node(&job_2g, &job_2g.shards[0], &[gpu_4g, gpu_24g]).expect("warm cache wins");
         assert_eq!(picked_warm.device_id, "a-gpu-4g");
         assert!(picked_warm.warm_cache_hit);
+    }
+
+    #[test]
+    fn mixed_manifest_version_scheduling_excludes_v1_nodes_for_v2_jobs() {
+        let mut v1_legacy = ready_node("a-v1-legacy", PolitenessMode::Dedicated);
+        v1_legacy.capabilities.supported_manifest_versions = Vec::new();
+
+        let mut v1_explicit = ready_node("b-v1-explicit", PolitenessMode::Dedicated);
+        v1_explicit.capabilities.supported_manifest_versions = vec![1];
+
+        let mut v2_node = ready_node("c-v2-capable", PolitenessMode::Shared);
+        v2_node.capabilities.supported_manifest_versions = vec![1, 2];
+
+        let mut v2_job = base_job(vec!["a-v1-legacy", "b-v1-explicit", "c-v2-capable"]);
+        v2_job.manifest_version = 2;
+
+        // Only v1 nodes -> v2 job is rejected at admission.
+        assert!(matches!(
+            admit_job(&v2_job, &[v1_legacy.clone(), v1_explicit.clone()]),
+            Err(AdmissionError::NoCapableNode { .. })
+        ));
+        assert!(
+            select_node(
+                &v2_job,
+                &v2_job.shards[0],
+                &[v1_legacy.clone(), v1_explicit.clone()]
+            )
+            .is_none()
+        );
+
+        // Mixed fleet -> v2 job skips dedicated v1 nodes and picks the v2-capable node.
+        assert!(
+            admit_job(
+                &v2_job,
+                &[v1_legacy.clone(), v1_explicit.clone(), v2_node.clone()]
+            )
+            .is_ok()
+        );
+        let picked_v2 = select_node(
+            &v2_job,
+            &v2_job.shards[0],
+            &[v1_legacy.clone(), v1_explicit, v2_node.clone()],
+        )
+        .expect("selects v2 node");
+        assert_eq!(picked_v2.device_id, "c-v2-capable");
+
+        // v1 job still runs on legacy v1 nodes as well as v2 nodes.
+        let v1_job = base_job(vec!["a-v1-legacy", "c-v2-capable"]);
+        let picked_v1 =
+            select_node(&v1_job, &v1_job.shards[0], &[v1_legacy, v2_node]).expect("picks v1");
+        assert_eq!(picked_v1.device_id, "a-v1-legacy");
     }
 }

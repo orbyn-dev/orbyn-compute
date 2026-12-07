@@ -163,6 +163,7 @@ pub async fn schedule_once(state: &HubState) -> Result<u64, HubError> {
             shard: Box::new(candidate.shard),
             wrapped_key: Box::new(wrapped_key),
             sealed_manifest_b64: candidate.sealed_manifest,
+            manifest: candidate.manifest,
             parent_outputs,
         };
         if state.live_nodes.send_to(&selection.device_id, assign_msg) {

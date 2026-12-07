@@ -186,6 +186,7 @@ mod tests {
                 signature: "c2ln".into(),
             }),
             sealed_manifest_b64: "bWFuaWZlc3Q".into(),
+            manifest: None,
             parent_outputs: Vec::new(),
         };
         let server_json = serde_json::to_string(&server_msg).expect("serialize server msg");
@@ -197,6 +198,7 @@ mod tests {
             job: JobSpec::default(),
             wrapped_keys: vec![WrappedKeyEnvelope::default()],
             sealed_manifest: "bWFuaWZlc3Q".into(),
+            manifest: None,
         };
         let submit_json = serde_json::to_string(&submit).expect("serialize submit");
         let parsed_submit: SubmitJobRequest =
@@ -700,6 +702,9 @@ mod tests {
                 chunks_missing: 1,
                 chunks_skipped: 3,
                 bytes_uploaded: 1088,
+                trees_total: 2,
+                trees_uploaded: 1,
+                request_bytes: 950,
                 scan_ms: 2,
                 hash_ms: 3,
                 seal_ms: 1,
@@ -711,6 +716,10 @@ mod tests {
                 chunks_local_hit: 2,
                 chunks_lan_hit: 1,
                 chunks_hub_fetched: 1,
+                trees_needed: 2,
+                trees_local_hit: 1,
+                trees_lan_hit: 0,
+                trees_hub_fetched: 1,
                 bytes_fetched_lan: 1080,
                 bytes_fetched_hub: 1088,
                 fetch_ms: 9,
@@ -731,6 +740,102 @@ mod tests {
                 .as_object()
                 .expect("object")
                 .contains_key("sync_stats")
+        );
+    }
+
+    #[test]
+    fn phase1a_tree_and_manifest_version_compat_round_trip() {
+        // Legacy NodeCapabilities with empty supported_manifest_versions only supports v1.
+        let legacy_caps = NodeCapabilities::default();
+        assert!(legacy_caps.supports_manifest_version(MANIFEST_VERSION_V1));
+        assert!(!legacy_caps.supports_manifest_version(MANIFEST_VERSION_V2));
+        let caps_val = serde_json::to_value(&legacy_caps).expect("caps");
+        assert!(
+            !caps_val
+                .as_object()
+                .expect("object")
+                .contains_key("supported_manifest_versions")
+        );
+
+        let v2_caps = NodeCapabilities {
+            supported_manifest_versions: vec![MANIFEST_VERSION_V1, MANIFEST_VERSION_V2],
+            ..NodeCapabilities::default()
+        };
+        assert!(v2_caps.supports_manifest_version(MANIFEST_VERSION_V1));
+        assert!(v2_caps.supports_manifest_version(MANIFEST_VERSION_V2));
+
+        // Default JobSpec omits manifest_version and defaults to v1.
+        let default_job = JobSpec::default();
+        assert_eq!(
+            default_job.effective_manifest_version(),
+            MANIFEST_VERSION_V1
+        );
+        let job_val = serde_json::to_value(&default_job).expect("job");
+        assert!(
+            !job_val
+                .as_object()
+                .expect("object")
+                .contains_key("manifest_version")
+        );
+
+        // v2 SubmitJobRequest omits empty sealed_manifest and carries ManifestRef.
+        let v2_req = SubmitJobRequest {
+            job: JobSpec {
+                manifest_version: MANIFEST_VERSION_V2,
+                ..JobSpec::default()
+            },
+            wrapped_keys: vec![WrappedKeyEnvelope::default()],
+            sealed_manifest: String::new(),
+            manifest: Some(ManifestRef {
+                version: MANIFEST_VERSION_V2,
+                root_tree: CasDigest {
+                    blake3_hex: "a".repeat(64),
+                    size_bytes: 128,
+                },
+            }),
+        };
+        let v2_val = serde_json::to_value(&v2_req).expect("serialize v2 submit");
+        let v2_obj = v2_val.as_object().expect("object");
+        assert!(!v2_obj.contains_key("sealed_manifest"));
+        assert!(v2_obj.contains_key("manifest"));
+        assert_eq!(
+            serde_json::from_value::<SubmitJobRequest>(v2_val).expect("roundtrip v2 submit"),
+            v2_req
+        );
+
+        let tree = TreeObject {
+            schema_version: MANIFEST_VERSION_V2,
+            entries: vec![
+                TreeEntry {
+                    name: "Cargo.toml".into(),
+                    kind: TreeEntryKind::File,
+                    executable: false,
+                    size: 10,
+                    file_blake3_hex: Some("b".repeat(64)),
+                    chunks: vec![CasDigest {
+                        blake3_hex: "c".repeat(64),
+                        size_bytes: 10,
+                    }],
+                    tree: None,
+                },
+                TreeEntry {
+                    name: "src".into(),
+                    kind: TreeEntryKind::Dir,
+                    executable: false,
+                    size: 42,
+                    file_blake3_hex: None,
+                    chunks: Vec::new(),
+                    tree: Some(CasDigest {
+                        blake3_hex: "d".repeat(64),
+                        size_bytes: 80,
+                    }),
+                },
+            ],
+        };
+        let tree_json = serde_json::to_string(&tree).expect("ser tree");
+        assert_eq!(
+            serde_json::from_str::<TreeObject>(&tree_json).expect("de tree"),
+            tree
         );
     }
 }

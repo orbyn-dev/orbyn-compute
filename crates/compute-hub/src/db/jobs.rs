@@ -5,10 +5,12 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, SecondsFormat, Utc};
 use compute_contracts::{
     DeviceRole, JobListResponse, JobPriority, JobSpec, JobState, JobStatusResponse, JobSummaryView,
-    LogsPageResponse, NodeStatus, QueueStatusResponse, SealedLogFrameView, ShardState,
-    ShardStatusView, SubmitJobRequest, SubmitJobResponse, WrappedKeyEnvelope,
+    LogsPageResponse, MANIFEST_VERSION_V1, MANIFEST_VERSION_V2, ManifestRef, NodeStatus,
+    QueueStatusResponse, SealedLogFrameView, ShardState, ShardStatusView, SubmitJobRequest,
+    SubmitJobResponse, WrappedKeyEnvelope,
 };
 use compute_core::scheduler::admit_job;
+use compute_crypto::MAX_CHUNK_BYTES;
 use sqlx::{PgConnection, PgExecutor, PgPool};
 use uuid::Uuid;
 
@@ -33,6 +35,7 @@ struct JobRow {
     failure_policy: String,
     state: String,
     manifest_digest_json: Option<serde_json::Value>,
+    manifest_ref_json: Option<serde_json::Value>,
     sealed_manifest: String,
     wrapped_keys_json: serde_json::Value,
     created_at: DateTime<Utc>,
@@ -167,6 +170,65 @@ fn validate_submission_keys(
     Ok(())
 }
 
+fn validate_submission_manifest(
+    job: &mut JobSpec,
+    sealed_manifest: &str,
+    manifest_ref: Option<&ManifestRef>,
+) -> Result<(), HubError> {
+    match manifest_ref {
+        Some(mref) => {
+            if mref.version != MANIFEST_VERSION_V2 {
+                return Err(HubError::BadRequest(format!(
+                    "unsupported manifest reference version {}",
+                    mref.version
+                )));
+            }
+            if !sealed_manifest.is_empty() {
+                return Err(HubError::BadRequest(
+                    "v2 manifest submission must not include inline sealed_manifest".into(),
+                ));
+            }
+            crate::cas::validate_blake3_hex(&mref.root_tree.blake3_hex).map_err(|_| {
+                HubError::BadRequest(
+                    "v2 manifest root_tree digest must be 64 lowercase hex characters".into(),
+                )
+            })?;
+            if mref.root_tree.size_bytes == 0 || mref.root_tree.size_bytes > MAX_CHUNK_BYTES as u64
+            {
+                return Err(HubError::BadRequest(
+                    "v2 manifest root_tree size_bytes must be between 1 and MAX_CHUNK_BYTES".into(),
+                ));
+            }
+            if job.manifest_version != MANIFEST_VERSION_V1
+                && job.manifest_version != MANIFEST_VERSION_V2
+            {
+                return Err(HubError::BadRequest(format!(
+                    "unsupported job manifest_version {}",
+                    job.manifest_version
+                )));
+            }
+            job.manifest_version = MANIFEST_VERSION_V2;
+            if job.manifest_digest.is_none() {
+                job.manifest_digest = Some(mref.root_tree.clone());
+            }
+        }
+        None => {
+            if job.effective_manifest_version() != MANIFEST_VERSION_V1 {
+                return Err(HubError::BadRequest(
+                    "v2 job submission requires a manifest reference".into(),
+                ));
+            }
+            if sealed_manifest.is_empty() {
+                return Err(HubError::BadRequest(
+                    "v1 job submission requires inline sealed_manifest".into(),
+                ));
+            }
+            job.manifest_version = MANIFEST_VERSION_V1;
+        }
+    }
+    Ok(())
+}
+
 /// Admits and persists a new compute job with default queue cap (`64`), or replays an existing
 /// one matching `(account_id, idempotency_key)`. Returns `(response, is_new)`.
 pub async fn submit_job(
@@ -201,6 +263,7 @@ pub async fn submit_job_with_limit(
     }
 
     validate_submission_keys(&job, &req.wrapped_keys)?;
+    validate_submission_manifest(&mut job, &req.sealed_manifest, req.manifest.as_ref())?;
 
     let nodes = list_account_nodes(pool, account_id).await?;
     let decision = admit_job(&job, &nodes)?;
@@ -247,6 +310,12 @@ pub async fn submit_job_with_limit(
         .map(serde_json::to_value)
         .transpose()
         .map_err(|e| HubError::Internal(e.to_string()))?;
+    let manifest_ref_json = req
+        .manifest
+        .as_ref()
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|e| HubError::Internal(e.to_string()))?;
     let wrapped_keys_json =
         serde_json::to_value(&req.wrapped_keys).map_err(|e| HubError::Internal(e.to_string()))?;
     let recipients_json = serde_json::to_value(&job.wrapped_key_recipients)
@@ -288,10 +357,10 @@ pub async fn submit_job_with_limit(
         "INSERT INTO jobs (
              id, account_id, submitter_device_id, kind, priority, priority_rank,
              retry_policy, failure_policy, queue_timeout_secs, state,
-             manifest_digest_json, sealed_manifest, wrapped_keys_json,
+             manifest_digest_json, manifest_ref_json, sealed_manifest, wrapped_keys_json,
              wrapped_key_recipients, idempotency_key, waiting_deadline_at
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)",
     )
     .bind(&job.job_id)
     .bind(account_id)
@@ -304,6 +373,7 @@ pub async fn submit_job_with_limit(
     .bind(i64::try_from(job.queue_timeout_secs).unwrap_or(i64::MAX))
     .bind(job_state_str(decision.job_state))
     .bind(manifest_digest_json)
+    .bind(manifest_ref_json)
     .bind(&req.sealed_manifest)
     .bind(wrapped_keys_json)
     .bind(recipients_json)
@@ -462,7 +532,7 @@ pub async fn get_job_status(
 ) -> Result<JobStatusResponse, HubError> {
     let row: Option<JobRow> = sqlx::query_as(
         "SELECT id, submitter_device_id, kind, priority, retry_policy, failure_policy, state,
-                manifest_digest_json, sealed_manifest, wrapped_keys_json,
+                manifest_digest_json, manifest_ref_json, sealed_manifest, wrapped_keys_json,
                 created_at, completed_at
          FROM jobs
          WHERE id = $1 AND account_id = $2",
@@ -478,6 +548,11 @@ pub async fn get_job_status(
         .map(serde_json::from_value)
         .transpose()
         .map_err(|e| HubError::Internal(format!("invalid manifest_digest_json: {e}")))?;
+    let manifest: Option<ManifestRef> = row
+        .manifest_ref_json
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| HubError::Internal(format!("invalid manifest_ref_json: {e}")))?;
     let wrapped_keys: Vec<WrappedKeyEnvelope> = serde_json::from_value(row.wrapped_keys_json)
         .map_err(|e| HubError::Internal(format!("invalid wrapped_keys_json: {e}")))?;
     let shards = load_shard_views(pool, &row.id).await?;
@@ -492,6 +567,7 @@ pub async fn get_job_status(
         failure_policy: parse_failure_policy(&row.failure_policy)?,
         manifest_digest,
         sealed_manifest: row.sealed_manifest,
+        manifest,
         wrapped_keys,
         shards,
         created_at: row.created_at.to_rfc3339_opts(SecondsFormat::Millis, true),

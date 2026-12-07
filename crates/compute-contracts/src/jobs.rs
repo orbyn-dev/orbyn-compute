@@ -242,6 +242,14 @@ pub struct ShardEdge {
     pub child_shard_id: String,
 }
 
+fn default_manifest_version() -> u32 {
+    crate::MANIFEST_VERSION_V1
+}
+
+fn is_default_manifest_version(v: &u32) -> bool {
+    *v == crate::MANIFEST_VERSION_V1
+}
+
 /// Job submission descriptor.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(default)]
@@ -259,12 +267,29 @@ pub struct JobSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub manifest_digest: Option<CasDigest>,
+    /// Manifest format version required by this job (`1` = inline v1, `2` = CAS [`crate::TreeObject`] root).
+    #[serde(
+        default = "default_manifest_version",
+        skip_serializing_if = "is_default_manifest_version"
+    )]
+    pub manifest_version: u32,
     pub wrapped_key_recipients: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub idempotency_key: Option<String>,
     pub shards: Vec<ShardSpec>,
     pub edges: Vec<ShardEdge>,
+}
+
+impl JobSpec {
+    /// Returns the normalized manifest version (`1` when zero/unspecified).
+    pub const fn effective_manifest_version(&self) -> u32 {
+        if self.manifest_version == 0 {
+            crate::MANIFEST_VERSION_V1
+        } else {
+            self.manifest_version
+        }
+    }
 }
 
 impl Default for JobSpec {
@@ -279,6 +304,7 @@ impl Default for JobSpec {
             failure_policy: FailurePolicy::FailFast,
             queue_timeout_secs: 60,
             manifest_digest: None,
+            manifest_version: crate::MANIFEST_VERSION_V1,
             wrapped_key_recipients: Vec::new(),
             idempotency_key: None,
             shards: Vec::new(),

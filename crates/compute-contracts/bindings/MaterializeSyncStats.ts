@@ -9,6 +9,10 @@ export type MaterializeSyncStats = {
  */
 chunks_needed: number, chunks_local_hit: number, chunks_lan_hit: number, chunks_hub_fetched: number, 
 /**
+ * Total [`TreeObject`] nodes walked for v2 manifests (`local + lan + hub`; `0` for v1).
+ */
+trees_needed: number, trees_local_hit: number, trees_lan_hit: number, trees_hub_fetched: number, 
+/**
  * Ciphertext bytes fetched from LAN peers.
  */
 bytes_fetched_lan: number, 

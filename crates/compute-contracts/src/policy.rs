@@ -248,6 +248,21 @@ pub struct NodeCapabilities {
     pub wol_mac_address: Option<String>,
     #[serde(default)]
     pub allow_shell: bool,
+    /// Manifest format versions supported by this node (empty on legacy nodes -> `[1]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_manifest_versions: Vec<u32>,
+}
+
+impl NodeCapabilities {
+    /// Returns true if this node can execute jobs using `manifest_version`.
+    /// Legacy nodes omitting `supported_manifest_versions` support v1 only.
+    pub fn supports_manifest_version(&self, manifest_version: u32) -> bool {
+        if self.supported_manifest_versions.is_empty() {
+            manifest_version == crate::MANIFEST_VERSION_V1
+        } else {
+            self.supported_manifest_versions.contains(&manifest_version)
+        }
+    }
 }
 
 fn default_quiet_start() -> u8 {

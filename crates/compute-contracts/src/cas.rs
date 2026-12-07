@@ -3,6 +3,11 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+/// Legacy v1 inline flat Merkle manifest format version.
+pub const MANIFEST_VERSION_V1: u32 = 1;
+/// Phase-1a v2 CAS-stored hierarchical [`TreeObject`] manifest format version.
+pub const MANIFEST_VERSION_V2: u32 = 2;
+
 /// BLAKE3 digest and plaintext byte length of a chunk or blob.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(default)]
@@ -52,12 +57,78 @@ pub struct MerkleManifest {
 impl Default for MerkleManifest {
     fn default() -> Self {
         Self {
-            schema_version: 1,
+            schema_version: MANIFEST_VERSION_V1,
             root_blake3_hex: String::new(),
             total_bytes: 0,
             entries: Vec::new(),
         }
     }
+}
+
+/// Entry kind inside a content-addressed [`TreeObject`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum TreeEntryKind {
+    #[default]
+    File,
+    Dir,
+}
+
+/// Single entry inside a directory [`TreeObject`], strictly sorted lexicographically by `name`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct TreeEntry {
+    /// Single path segment (no `/`, `\`, `:`, NUL, empty, `.`, or `..`).
+    pub name: String,
+    pub kind: TreeEntryKind,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub executable: bool,
+    /// Plaintext byte length (file size for `File`; recursive descendant sum for `Dir`).
+    #[ts(type = "number")]
+    pub size: u64,
+    /// Whole-file BLAKE3 hex digest when `kind == File` (omitted for `Dir`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub file_blake3_hex: Option<String>,
+    /// Ordered <= 8 MiB chunk digests when `kind == File` (empty for `Dir`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chunks: Vec<CasDigest>,
+    /// Domain-separated subdirectory [`TreeObject`] digest (`orbyn/compute/tree/v1`) when `kind == Dir`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub tree: Option<CasDigest>,
+}
+
+/// Content-addressed directory tree object (v2 manifest node), sealed and stored in CAS.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct TreeObject {
+    pub schema_version: u32,
+    pub entries: Vec<TreeEntry>,
+}
+
+impl Default for TreeObject {
+    fn default() -> Self {
+        Self {
+            schema_version: MANIFEST_VERSION_V2,
+            entries: Vec::new(),
+        }
+    }
+}
+
+/// Versioned manifest reference carried on v2 [`crate::SubmitJobRequest`]s instead of an inline
+/// [`MerkleManifest`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct ManifestRef {
+    /// Manifest format version (`2` for CAS-stored [`TreeObject`] hierarchy).
+    pub version: u32,
+    /// Domain-separated digest (`orbyn/compute/tree/v1`) of the root [`TreeObject`] in CAS.
+    pub root_tree: CasDigest,
 }
 
 /// Submit-side workspace scan, chunking, sealing, and CAS upload telemetry.
@@ -81,9 +152,18 @@ pub struct SubmitSyncStats {
     /// Unique chunks already present in CAS and skipped (`chunks_total - chunks_missing`).
     #[ts(type = "number")]
     pub chunks_skipped: u64,
-    /// Total sealed chunk ciphertext bytes uploaded to CAS.
+    /// Total sealed chunk + tree ciphertext bytes uploaded to CAS.
     #[ts(type = "number")]
     pub bytes_uploaded: u64,
+    /// Total unique [`TreeObject`] nodes built for the v2 manifest (`0` for v1).
+    #[ts(type = "number")]
+    pub trees_total: u64,
+    /// Unique [`TreeObject`] nodes reported missing by CAS and uploaded (`0` for v1).
+    #[ts(type = "number")]
+    pub trees_uploaded: u64,
+    /// Serialized `POST /v1/jobs` JSON request size in bytes.
+    #[ts(type = "number")]
+    pub request_bytes: u64,
     #[ts(type = "number")]
     pub scan_ms: u64,
     #[ts(type = "number")]
@@ -110,6 +190,15 @@ pub struct MaterializeSyncStats {
     pub chunks_lan_hit: u64,
     #[ts(type = "number")]
     pub chunks_hub_fetched: u64,
+    /// Total [`TreeObject`] nodes walked for v2 manifests (`local + lan + hub`; `0` for v1).
+    #[ts(type = "number")]
+    pub trees_needed: u64,
+    #[ts(type = "number")]
+    pub trees_local_hit: u64,
+    #[ts(type = "number")]
+    pub trees_lan_hit: u64,
+    #[ts(type = "number")]
+    pub trees_hub_fetched: u64,
     /// Ciphertext bytes fetched from LAN peers.
     #[ts(type = "number")]
     pub bytes_fetched_lan: u64,

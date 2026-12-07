@@ -321,6 +321,7 @@ fn sample_submit_request(
             failure_policy: FailurePolicy::FailFast,
             queue_timeout_secs,
             manifest_digest: None,
+            manifest_version: 1,
             wrapped_key_recipients: recipients,
             idempotency_key,
             shards: vec![ShardSpec {
@@ -336,6 +337,7 @@ fn sample_submit_request(
         },
         wrapped_keys,
         sealed_manifest: "bWFuaWZlc3Q".into(),
+        manifest: None,
     }
 }
 
@@ -1403,6 +1405,7 @@ async fn list_jobs_action_cache_and_load_parent_outputs_enforce_e2e_invariants()
             },
             wrapped_keys,
             sealed_manifest: "bWFuaWZlc3Q".into(),
+            manifest: None,
         }
     };
 
@@ -1742,6 +1745,7 @@ async fn action_cache_hit_extends_ttl_on_all_scoped_chunks_and_expired_cas_is_sk
             },
         ],
         sealed_manifest: "bWFuaWZlc3Q".into(),
+        manifest: None,
     };
 
     let sub1_resp: SubmitJobResponse = client
@@ -1953,6 +1957,7 @@ async fn submit_job_rejects_unsafe_job_id_and_shard_id() {
             signature: "c2ln".into(),
         }],
         sealed_manifest: "bWFuaWZlc3Q".into(),
+        manifest: None,
     };
 
     for bad_job in ["../escape", "a/b", "a:b", ".."] {
@@ -2213,6 +2218,7 @@ async fn unit7_queue_backpressure_429_priority_pause_resume_and_node_lease_cap()
                 signature: "c2ln".into(),
             }],
             sealed_manifest: "bWFuaWZlc3Q".into(),
+            manifest: None,
         }
     };
 
@@ -2434,6 +2440,7 @@ async fn unit7_queue_cross_account_isolation_and_waiting_promotion() {
             signature: "c2ln".into(),
         }],
         sealed_manifest: "bWFuaWZlc3Q".into(),
+        manifest: None,
     };
 
     // Occupy n1's single concurrent slot with job-hold.

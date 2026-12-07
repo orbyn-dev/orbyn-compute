@@ -1,16 +1,22 @@
 //! Pure in-memory BLAKE3 chunker, zstd framing, and sorted Merkle manifest builder/verifier.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 
-use compute_contracts::{CasDigest, MerkleEntry, MerkleManifest};
+use compute_contracts::{
+    CasDigest, MANIFEST_VERSION_V2, MerkleEntry, MerkleManifest, TreeEntry, TreeEntryKind,
+    TreeObject,
+};
 use thiserror::Error;
 
 /// Maximum plaintext/ciphertext CAS chunk size (8 MiB, under Cloudflare Tunnel's 100 MiB cap).
 pub const MAX_CHUNK_BYTES: usize = 8 * 1024 * 1024;
 
 const MERKLE_ROOT_DOMAIN: &[u8] = b"orbyn/compute/merkle-root/v1";
+/// Domain-separation prefix for v2 [`TreeObject`] canonical BLAKE3 digests.
+pub const TREE_DIGEST_DOMAIN: &[u8] = b"orbyn/compute/tree/v1\0";
 const MANIFEST_SCHEMA_VERSION: u32 = 1;
+const TREE_SCHEMA_VERSION: u32 = MANIFEST_VERSION_V2;
 
 /// Errors raised when chunking, compressing, building, or verifying CAS objects and manifests.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -104,6 +110,410 @@ pub fn decompress_chunk(compressed: &[u8]) -> Result<Vec<u8>, CasIntegrityError>
         });
     }
     Ok(out)
+}
+
+/// Validates that `name` is a single safe [`TreeEntry::name`] segment (no `/`, `\`, `:`, NUL,
+/// empty, `.`, or `..`), reusing [`validate_relative_path`].
+pub fn validate_tree_entry_name(name: &str) -> Result<(), CasIntegrityError> {
+    if name.contains('/') {
+        return Err(CasIntegrityError::InvalidPath(name.to_string()));
+    }
+    validate_relative_path(name)
+}
+
+fn is_valid_blake3_hex(hex: &str) -> bool {
+    hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Validates structural sorting, entry names, chunk bounds, and kind invariants of a [`TreeObject`].
+pub fn verify_tree_object(tree: &TreeObject) -> Result<(), CasIntegrityError> {
+    if tree.schema_version != TREE_SCHEMA_VERSION {
+        return Err(CasIntegrityError::UnsupportedSchemaVersion(
+            tree.schema_version,
+        ));
+    }
+    let mut prev_name: Option<&str> = None;
+    let mut total_size: u64 = 0;
+
+    for entry in &tree.entries {
+        validate_tree_entry_name(&entry.name)?;
+        if let Some(prev) = prev_name {
+            if prev == entry.name {
+                return Err(CasIntegrityError::DuplicatePath(entry.name.clone()));
+            }
+            if prev > entry.name.as_str() {
+                return Err(CasIntegrityError::UnsortedManifest);
+            }
+        }
+        prev_name = Some(&entry.name);
+
+        match entry.kind {
+            TreeEntryKind::File => {
+                if entry.tree.is_some() {
+                    return Err(CasIntegrityError::InvalidManifestEncoding);
+                }
+                let Some(file_hex) = entry.file_blake3_hex.as_deref() else {
+                    return Err(CasIntegrityError::InvalidManifestEncoding);
+                };
+                if !is_valid_blake3_hex(file_hex) {
+                    return Err(CasIntegrityError::InvalidManifestEncoding);
+                }
+                let mut chunk_sum: u64 = 0;
+                for chunk in &entry.chunks {
+                    if !is_valid_blake3_hex(&chunk.blake3_hex) {
+                        return Err(CasIntegrityError::InvalidManifestEncoding);
+                    }
+                    if chunk.size_bytes == 0 {
+                        return Err(CasIntegrityError::ZeroLengthChunk);
+                    }
+                    if chunk.size_bytes > MAX_CHUNK_BYTES as u64 {
+                        return Err(CasIntegrityError::ChunkTooLarge {
+                            size: usize::try_from(chunk.size_bytes).unwrap_or(usize::MAX),
+                            max: MAX_CHUNK_BYTES,
+                        });
+                    }
+                    chunk_sum = chunk_sum
+                        .checked_add(chunk.size_bytes)
+                        .ok_or(CasIntegrityError::IntegerOverflow)?;
+                }
+                if chunk_sum != entry.size {
+                    return Err(CasIntegrityError::FileSizeMismatch {
+                        path: entry.name.clone(),
+                        expected: entry.size,
+                        actual: chunk_sum,
+                    });
+                }
+            }
+            TreeEntryKind::Dir => {
+                if entry.executable || entry.file_blake3_hex.is_some() || !entry.chunks.is_empty() {
+                    return Err(CasIntegrityError::InvalidManifestEncoding);
+                }
+                let Some(ref child_tree) = entry.tree else {
+                    return Err(CasIntegrityError::InvalidManifestEncoding);
+                };
+                if !is_valid_blake3_hex(&child_tree.blake3_hex) {
+                    return Err(CasIntegrityError::InvalidManifestEncoding);
+                }
+                if child_tree.size_bytes == 0 {
+                    return Err(CasIntegrityError::ZeroLengthChunk);
+                }
+                if child_tree.size_bytes > MAX_CHUNK_BYTES as u64 {
+                    return Err(CasIntegrityError::ChunkTooLarge {
+                        size: usize::try_from(child_tree.size_bytes).unwrap_or(usize::MAX),
+                        max: MAX_CHUNK_BYTES,
+                    });
+                }
+            }
+        }
+
+        total_size = total_size
+            .checked_add(entry.size)
+            .ok_or(CasIntegrityError::IntegerOverflow)?;
+    }
+
+    let _ = total_size;
+    Ok(())
+}
+
+/// Encodes `tree` into its canonical byte representation after verifying all invariants and `<= MAX_CHUNK_BYTES`.
+pub fn encode_tree_object(tree: &TreeObject) -> Result<Vec<u8>, CasIntegrityError> {
+    verify_tree_object(tree)?;
+    let encoded =
+        serde_json::to_vec(tree).map_err(|_| CasIntegrityError::InvalidManifestEncoding)?;
+    if encoded.len() > MAX_CHUNK_BYTES {
+        return Err(CasIntegrityError::ChunkTooLarge {
+            size: encoded.len(),
+            max: MAX_CHUNK_BYTES,
+        });
+    }
+    Ok(encoded)
+}
+
+/// Computes the domain-separated BLAKE3 digest (`orbyn/compute/tree/v1`) from canonical encoded tree bytes.
+pub fn compute_tree_digest_from_encoded(encoded: &[u8]) -> CasDigest {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(TREE_DIGEST_DOMAIN);
+    hasher.update(encoded);
+    CasDigest {
+        blake3_hex: hasher.finalize().to_hex().to_string(),
+        size_bytes: encoded.len() as u64,
+    }
+}
+
+/// Verifies, canonically encodes, and hashes a [`TreeObject`] under `orbyn/compute/tree/v1`.
+pub fn compute_tree_digest(tree: &TreeObject) -> Result<CasDigest, CasIntegrityError> {
+    let encoded = encode_tree_object(tree)?;
+    Ok(compute_tree_digest_from_encoded(&encoded))
+}
+
+/// Decodes and verifies canonical [`TreeObject`] bytes against an expected [`CasDigest`].
+pub fn decode_and_verify_tree_object(
+    encoded: &[u8],
+    expected: &CasDigest,
+) -> Result<TreeObject, CasIntegrityError> {
+    if encoded.len() > MAX_CHUNK_BYTES {
+        return Err(CasIntegrityError::ChunkTooLarge {
+            size: encoded.len(),
+            max: MAX_CHUNK_BYTES,
+        });
+    }
+    if encoded.len() as u64 != expected.size_bytes {
+        return Err(CasIntegrityError::TotalBytesMismatch {
+            expected: expected.size_bytes,
+            actual: encoded.len() as u64,
+        });
+    }
+    let actual = compute_tree_digest_from_encoded(encoded);
+    if actual.blake3_hex != expected.blake3_hex {
+        return Err(CasIntegrityError::DigestMismatch {
+            expected: expected.blake3_hex.clone(),
+            actual: actual.blake3_hex,
+        });
+    }
+    let tree: TreeObject =
+        serde_json::from_slice(encoded).map_err(|_| CasIntegrityError::InvalidManifestEncoding)?;
+    let reencoded = encode_tree_object(&tree)?;
+    if reencoded != encoded {
+        return Err(CasIntegrityError::InvalidManifestEncoding);
+    }
+    Ok(tree)
+}
+
+/// Output of building a bottom-up v2 [`TreeObject`] hierarchy from workspace files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuiltTreeManifest {
+    pub root_digest: CasDigest,
+    pub total_bytes: u64,
+    /// Deduplicated tree objects ordered bottom-up (children before parent; root is last).
+    pub trees: Vec<(CasDigest, TreeObject, Vec<u8>)>,
+    /// Deduplicated plaintext file chunks across the workspace.
+    pub chunks: Vec<PlainChunk>,
+}
+
+#[derive(Default)]
+struct DirBuilderNode {
+    files: BTreeMap<String, TreeEntry>,
+    dirs: BTreeMap<String, DirBuilderNode>,
+}
+
+fn finalize_dir_tree(
+    node: DirBuilderNode,
+    seen_trees: &mut HashSet<String>,
+    trees_out: &mut Vec<(CasDigest, TreeObject, Vec<u8>)>,
+) -> Result<(CasDigest, u64), CasIntegrityError> {
+    let mut entries = Vec::with_capacity(node.files.len() + node.dirs.len());
+    let mut total_bytes: u64 = 0;
+
+    for (name, file_entry) in node.files {
+        if node.dirs.contains_key(&name) {
+            return Err(CasIntegrityError::DuplicatePath(name));
+        }
+        total_bytes = total_bytes
+            .checked_add(file_entry.size)
+            .ok_or(CasIntegrityError::IntegerOverflow)?;
+        entries.push(file_entry);
+    }
+
+    for (name, child_node) in node.dirs {
+        let (child_digest, child_bytes) = finalize_dir_tree(child_node, seen_trees, trees_out)?;
+        total_bytes = total_bytes
+            .checked_add(child_bytes)
+            .ok_or(CasIntegrityError::IntegerOverflow)?;
+        entries.push(TreeEntry {
+            name,
+            kind: TreeEntryKind::Dir,
+            executable: false,
+            size: child_bytes,
+            file_blake3_hex: None,
+            chunks: Vec::new(),
+            tree: Some(child_digest),
+        });
+    }
+
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    let tree = TreeObject {
+        schema_version: TREE_SCHEMA_VERSION,
+        entries,
+    };
+    let encoded = encode_tree_object(&tree)?;
+    let digest = compute_tree_digest_from_encoded(&encoded);
+    if seen_trees.insert(digest.blake3_hex.clone()) {
+        trees_out.push((digest.clone(), tree, encoded));
+    }
+    Ok((digest, total_bytes))
+}
+
+/// Builds a bottom-up v2 [`TreeObject`] hierarchy and deduplicated [`PlainChunk`] list from in-memory files.
+///
+/// Independent of input file ordering; fails cleanly if any directory entry name is invalid or
+/// any directory's canonical [`TreeObject`] encoding exceeds [`MAX_CHUNK_BYTES`].
+pub fn build_tree_hierarchy(
+    files: &[ManifestInputFile<'_>],
+    chunk_size: usize,
+) -> Result<BuiltTreeManifest, CasIntegrityError> {
+    if chunk_size == 0 || chunk_size > MAX_CHUNK_BYTES {
+        return Err(CasIntegrityError::InvalidChunkSize(chunk_size));
+    }
+
+    let mut seen_paths = HashSet::with_capacity(files.len());
+    for file in files {
+        validate_relative_path(file.path)?;
+        if !seen_paths.insert(file.path) {
+            return Err(CasIntegrityError::DuplicatePath(file.path.to_string()));
+        }
+    }
+
+    let mut sorted_files: Vec<&ManifestInputFile<'_>> = files.iter().collect();
+    sorted_files.sort_by(|a, b| a.path.cmp(b.path));
+
+    let mut root_node = DirBuilderNode::default();
+    let mut chunks_out = Vec::new();
+    let mut seen_chunk_hashes = HashSet::new();
+
+    for file in sorted_files {
+        let file_blake3_hex = blake3::hash(file.data).to_hex().to_string();
+        let raw_chunks = chunk_bytes(file.data, chunk_size)?;
+        let mut chunk_digests = Vec::with_capacity(raw_chunks.len());
+        for slice in raw_chunks {
+            let blake3_hex = blake3::hash(slice).to_hex().to_string();
+            let digest = CasDigest {
+                blake3_hex: blake3_hex.clone(),
+                size_bytes: slice.len() as u64,
+            };
+            if seen_chunk_hashes.insert(blake3_hex) {
+                chunks_out.push(PlainChunk {
+                    digest: digest.clone(),
+                    data: slice.to_vec(),
+                });
+            }
+            chunk_digests.push(digest);
+        }
+
+        let mut parts = file.path.split('/').peekable();
+        let mut cursor = &mut root_node;
+        while let Some(seg) = parts.next() {
+            validate_tree_entry_name(seg)?;
+            if parts.peek().is_none() {
+                if cursor.dirs.contains_key(seg) || cursor.files.contains_key(seg) {
+                    return Err(CasIntegrityError::DuplicatePath(file.path.to_string()));
+                }
+                cursor.files.insert(
+                    seg.to_string(),
+                    TreeEntry {
+                        name: seg.to_string(),
+                        kind: TreeEntryKind::File,
+                        executable: file.executable,
+                        size: file.data.len() as u64,
+                        file_blake3_hex: Some(file_blake3_hex.clone()),
+                        chunks: chunk_digests,
+                        tree: None,
+                    },
+                );
+                break;
+            }
+            if cursor.files.contains_key(seg) {
+                return Err(CasIntegrityError::DuplicatePath(file.path.to_string()));
+            }
+            cursor = cursor.dirs.entry(seg.to_string()).or_default();
+        }
+    }
+
+    let mut seen_trees = HashSet::new();
+    let mut trees = Vec::new();
+    let (root_digest, total_bytes) = finalize_dir_tree(root_node, &mut seen_trees, &mut trees)?;
+
+    Ok(BuiltTreeManifest {
+        root_digest,
+        total_bytes,
+        trees,
+        chunks: chunks_out,
+    })
+}
+
+/// Flattens an in-memory map of verified [`TreeObject`]s rooted at `root_digest` into a sorted [`MerkleManifest`].
+pub fn flatten_tree_objects(
+    root_digest: &CasDigest,
+    trees: &HashMap<String, TreeObject>,
+) -> Result<MerkleManifest, CasIntegrityError> {
+    fn walk(
+        prefix: &str,
+        digest: &CasDigest,
+        expected_size: Option<u64>,
+        depth: usize,
+        trees: &HashMap<String, TreeObject>,
+        entries_out: &mut Vec<MerkleEntry>,
+    ) -> Result<u64, CasIntegrityError> {
+        if depth > 1024 {
+            return Err(CasIntegrityError::InvalidManifestEncoding);
+        }
+        let tree = trees
+            .get(&digest.blake3_hex)
+            .ok_or(CasIntegrityError::InvalidManifestEncoding)?;
+        verify_tree_object(tree)?;
+        let mut dir_total: u64 = 0;
+        for entry in &tree.entries {
+            let rel = if prefix.is_empty() {
+                entry.name.clone()
+            } else {
+                format!("{prefix}/{}", entry.name)
+            };
+            match entry.kind {
+                TreeEntryKind::File => {
+                    let file_hex = entry
+                        .file_blake3_hex
+                        .clone()
+                        .ok_or(CasIntegrityError::InvalidManifestEncoding)?;
+                    dir_total = dir_total
+                        .checked_add(entry.size)
+                        .ok_or(CasIntegrityError::IntegerOverflow)?;
+                    entries_out.push(MerkleEntry {
+                        path: rel,
+                        executable: entry.executable,
+                        size_bytes: entry.size,
+                        file_blake3_hex: file_hex,
+                        chunks: entry.chunks.clone(),
+                    });
+                }
+                TreeEntryKind::Dir => {
+                    let child_digest = entry
+                        .tree
+                        .as_ref()
+                        .ok_or(CasIntegrityError::InvalidManifestEncoding)?;
+                    let child_total = walk(
+                        &rel,
+                        child_digest,
+                        Some(entry.size),
+                        depth + 1,
+                        trees,
+                        entries_out,
+                    )?;
+                    dir_total = dir_total
+                        .checked_add(child_total)
+                        .ok_or(CasIntegrityError::IntegerOverflow)?;
+                }
+            }
+        }
+        if let Some(exp) = expected_size
+            && dir_total != exp
+        {
+            return Err(CasIntegrityError::TotalBytesMismatch {
+                expected: exp,
+                actual: dir_total,
+            });
+        }
+        Ok(dir_total)
+    }
+
+    let mut entries = Vec::new();
+    let total_bytes = walk("", root_digest, None, 0, trees, &mut entries)?;
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    let root_blake3_hex = compute_merkle_root(&entries);
+    Ok(MerkleManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION,
+        root_blake3_hex,
+        total_bytes,
+        entries,
+    })
 }
 
 /// Validates that `path` is a safe relative forward-slash path with no traversal segments.
@@ -570,5 +980,125 @@ mod tests {
                 max: MAX_CHUNK_BYTES,
             })
         );
+    }
+
+    #[test]
+    fn tree_hierarchy_digest_is_order_independent_and_tracks_path_to_root() {
+        let f1 = ManifestInputFile {
+            path: "a/one.rs",
+            executable: false,
+            data: b"fn one() {}",
+        };
+        let f2 = ManifestInputFile {
+            path: "a/sub/two.rs",
+            executable: true,
+            data: b"fn two() {}",
+        };
+        let f3 = ManifestInputFile {
+            path: "b/three.rs",
+            executable: false,
+            data: b"fn three() {}",
+        };
+        let f4 = ManifestInputFile {
+            path: "top.txt",
+            executable: false,
+            data: b"top",
+        };
+
+        let built_fwd = build_tree_hierarchy(&[f1, f2, f3, f4], MAX_CHUNK_BYTES).expect("fwd");
+        let built_rev = build_tree_hierarchy(&[f4, f3, f2, f1], MAX_CHUNK_BYTES).expect("rev");
+        let built_mix = build_tree_hierarchy(&[f2, f4, f1, f3], MAX_CHUNK_BYTES).expect("mix");
+        assert_eq!(built_fwd.root_digest, built_rev.root_digest);
+        assert_eq!(built_fwd.root_digest, built_mix.root_digest);
+        assert_eq!(built_fwd.trees, built_rev.trees);
+        assert_eq!(built_fwd.total_bytes, 38);
+
+        // Flattened v2 trees match v1 MerkleManifest entries and total_bytes identically.
+        let tree_map: HashMap<String, TreeObject> = built_fwd
+            .trees
+            .iter()
+            .map(|(d, t, _)| (d.blake3_hex.clone(), t.clone()))
+            .collect();
+        let flattened = flatten_tree_objects(&built_fwd.root_digest, &tree_map).expect("flatten");
+        let (v1, _) = build_merkle_manifest(&[f1, f2, f3, f4], MAX_CHUNK_BYTES).expect("v1");
+        assert_eq!(flattened, v1);
+
+        // Changing a/sub/two.rs changes root, a/, and a/sub/, while b/ keeps its exact digest!
+        let f2_edited = ManifestInputFile {
+            path: "a/sub/two.rs",
+            executable: true,
+            data: b"fn two_v2() {}",
+        };
+        let built_edit =
+            build_tree_hierarchy(&[f1, f2_edited, f3, f4], MAX_CHUNK_BYTES).expect("edited");
+        assert_ne!(built_edit.root_digest, built_fwd.root_digest);
+
+        let root_orig = &built_fwd.trees.last().expect("root").1;
+        let root_edit = &built_edit.trees.last().expect("root").1;
+        let a_orig = root_orig.entries.iter().find(|e| e.name == "a").expect("a");
+        let a_edit = root_edit.entries.iter().find(|e| e.name == "a").expect("a");
+        assert_ne!(a_orig.tree, a_edit.tree);
+
+        let b_orig = root_orig.entries.iter().find(|e| e.name == "b").expect("b");
+        let b_edit = root_edit.entries.iter().find(|e| e.name == "b").expect("b");
+        assert_eq!(b_orig.tree, b_edit.tree);
+    }
+
+    #[test]
+    fn tree_rejects_bad_entry_names_tampered_bytes_and_oversized_directory() {
+        for bad in ["", ".", "..", "a/b", "a\\b", "a:b", "nul\0byte"] {
+            assert_eq!(
+                validate_tree_entry_name(bad),
+                Err(CasIntegrityError::InvalidPath(bad.to_string()))
+            );
+            let bad_tree = TreeObject {
+                schema_version: TREE_SCHEMA_VERSION,
+                entries: vec![TreeEntry {
+                    name: bad.into(),
+                    kind: TreeEntryKind::File,
+                    executable: false,
+                    size: 0,
+                    file_blake3_hex: Some(blake3::hash(b"").to_hex().to_string()),
+                    chunks: Vec::new(),
+                    tree: None,
+                }],
+            };
+            assert!(verify_tree_object(&bad_tree).is_err());
+        }
+
+        let built = build_tree_hierarchy(
+            &[ManifestInputFile {
+                path: "hello.txt",
+                executable: false,
+                data: b"hello",
+            }],
+            MAX_CHUNK_BYTES,
+        )
+        .expect("build");
+        let (digest, _, mut encoded) = built.trees[0].clone();
+        // Domain-separated digest must differ from plain blake3(encoded).
+        assert_ne!(
+            digest.blake3_hex,
+            blake3::hash(&encoded).to_hex().to_string()
+        );
+
+        // Tamper encoded bytes -> rejected.
+        encoded[0] ^= 0x20;
+        assert!(decode_and_verify_tree_object(&encoded, &digest).is_err());
+
+        // Directory with too many entries exceeding MAX_CHUNK_BYTES fails clearly.
+        let names: Vec<String> = (0..35_000).map(|i| format!("file_{i:05}.txt")).collect();
+        let files: Vec<ManifestInputFile<'_>> = names
+            .iter()
+            .map(|n| ManifestInputFile {
+                path: n.as_str(),
+                executable: false,
+                data: b"x",
+            })
+            .collect();
+        assert!(matches!(
+            build_tree_hierarchy(&files, MAX_CHUNK_BYTES),
+            Err(CasIntegrityError::ChunkTooLarge { .. })
+        ));
     }
 }

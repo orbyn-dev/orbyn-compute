@@ -7,8 +7,8 @@ use ts_rs::TS;
 
 use crate::{
     ApiError, CasDigest, DeviceRole, FailurePolicy, JobKind, JobPriority, JobSpec, JobState,
-    LeaseGrant, NodeBudget, NodeCapabilities, NodeStatus, RegisteredNode, RetryPolicy, SandboxKind,
-    ShardSpec, ShardState,
+    LeaseGrant, ManifestRef, NodeBudget, NodeCapabilities, NodeStatus, RegisteredNode, RetryPolicy,
+    SandboxKind, ShardSpec, ShardState,
 };
 
 /// Per-recipient wrapped symmetric job key sent on submission and forwarded to the assigned node.
@@ -272,7 +272,11 @@ pub enum NodeServerMessage {
         job: Box<JobSpec>,
         shard: Box<ShardSpec>,
         wrapped_key: Box<WrappedKeyEnvelope>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
         sealed_manifest_b64: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        manifest: Option<ManifestRef>,
         #[serde(default)]
         parent_outputs: Vec<ShardOutputRef>,
     },
@@ -337,15 +341,21 @@ pub enum NodeServerMessage {
     },
 }
 
-/// `POST /v1/jobs`: submits a new compute job with per-recipient wrapped job keys and sealed manifest.
+/// `POST /v1/jobs`: submits a new compute job with per-recipient wrapped job keys and either a
+/// v1 inline `sealed_manifest` or a v2 CAS-backed `manifest` reference.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(default)]
 #[ts(export)]
 pub struct SubmitJobRequest {
     pub job: JobSpec,
     pub wrapped_keys: Vec<WrappedKeyEnvelope>,
-    /// Base64url-encoded sealed [`crate::MerkleManifest`].
+    /// Base64url-encoded sealed [`crate::MerkleManifest`] (v1 inline; omitted for v2).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sealed_manifest: String,
+    /// Optional v2 manifest reference (`{ version: 2, root_tree }`) stored in CAS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub manifest: Option<ManifestRef>,
 }
 
 /// Response to `POST /v1/jobs`.
@@ -434,7 +444,11 @@ pub struct JobStatusResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub manifest_digest: Option<CasDigest>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sealed_manifest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub manifest: Option<ManifestRef>,
     pub wrapped_keys: Vec<WrappedKeyEnvelope>,
     pub shards: Vec<ShardStatusView>,
     pub created_at: String,

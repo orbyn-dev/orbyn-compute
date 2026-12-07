@@ -320,10 +320,13 @@ fn load_identity_required(config_dir: &Path) -> Result<StoredDeviceIdentity, Nod
 /// Formats a concise one-line human summary for submit-side [`SubmitSyncStats`].
 pub fn format_submit_sync_summary(stats: &SubmitSyncStats) -> String {
     format!(
-        "sync: files={} bytes={} manifest={}B chunks={}/{} uploaded ({} skipped, {}B tx) scan={}ms hash={}ms seal={}ms upload={}ms total={}ms",
+        "sync: files={} bytes={} manifest={}B req={}B trees={}/{} chunks={}/{} uploaded ({} skipped, {}B tx) scan={}ms hash={}ms seal={}ms upload={}ms total={}ms",
         stats.files_scanned,
         stats.bytes_scanned,
         stats.manifest_bytes,
+        stats.request_bytes,
+        stats.trees_uploaded,
+        stats.trees_total,
         stats.chunks_missing,
         stats.chunks_total,
         stats.chunks_skipped,
@@ -1867,6 +1870,7 @@ mod tests {
             failure_policy: FailurePolicy::FailFast,
             manifest_digest: None,
             sealed_manifest: B64.encode(b""),
+            manifest: None,
             wrapped_keys: Vec::new(),
             shards: vec![ShardStatusView {
                 shard_id: "shard-0".into(),

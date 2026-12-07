@@ -229,9 +229,54 @@ pub struct DevicesArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum DeviceAction {
+    /// List the account's devices and whether this device verified each one.
     List,
-    Approve { id: String },
-    Remove { id: String },
+    /// Show whether this device is trusted or pending, and its 6-digit code when pending.
+    Status(DeviceStatusArgs),
+    /// Approve a pending device from this trusted device by comparing 6-digit codes.
+    Approve(DeviceApproveArgs),
+    /// Deny a pending device (a signed removal; needs a sign-in in the last 10 minutes).
+    Deny {
+        id: String,
+    },
+    Remove {
+        id: String,
+    },
+}
+
+#[derive(Args, Debug)]
+pub struct DeviceStatusArgs {
+    /// Keep checking until the trusted device confirms the code (up to 10 minutes).
+    #[arg(long)]
+    pub wait: bool,
+    /// The 6-digit code the trusted device shows; it must match this device's code.
+    #[arg(long, value_parser = parse_sas)]
+    pub sas: Option<String>,
+    /// Accept without a prompt once the trusted device confirmed; requires a matching --sas.
+    #[arg(long, requires = "sas")]
+    pub yes: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct DeviceApproveArgs {
+    /// Device ID from `orbyn-compute devices list`.
+    pub id: String,
+    /// The 6-digit code the new device shows; it must match this device's code.
+    #[arg(long, value_parser = parse_sas)]
+    pub sas: Option<String>,
+    /// Approve without a prompt; requires a matching --sas.
+    #[arg(long, requires = "sas")]
+    pub yes: bool,
+}
+
+/// Parses a 6-digit short authentication string.
+pub fn parse_sas(raw: &str) -> Result<String, String> {
+    let code = raw.trim();
+    if code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()) {
+        Ok(code.to_owned())
+    } else {
+        Err("expected the 6-digit code shown on the other device".into())
+    }
 }
 
 #[derive(Args, Debug)]
@@ -1047,6 +1092,53 @@ pub fn parse_edge_arg(raw: &str) -> Result<ShardEdge, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_device_approval_commands() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(["orbyn-compute", "devices"].iter().chain(args).copied())
+        };
+        let action = |args: &[&str]| match parse(args) {
+            Ok(Cli {
+                command: Commands::Devices(DevicesArgs { action }),
+                ..
+            }) => action,
+            other => panic!("unexpected parse for {args:?}: {other:?}"),
+        };
+        assert!(action(&[]).is_none());
+        assert!(matches!(action(&["list"]), Some(DeviceAction::List)));
+        assert!(matches!(
+            action(&["status"]),
+            Some(DeviceAction::Status(DeviceStatusArgs {
+                wait: false,
+                sas: None,
+                yes: false
+            }))
+        ));
+        let id = "0b6f6e2e-7d1a-4c3b-9a8e-1f2d3c4b5a69";
+        match action(&["approve", id, "--sas", "012345", "--yes"]) {
+            Some(DeviceAction::Approve(args)) => {
+                assert_eq!(args.id, id);
+                assert_eq!(args.sas.as_deref(), Some("012345"));
+                assert!(args.yes);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            action(&["deny", id]),
+            Some(DeviceAction::Deny { .. })
+        ));
+        match action(&["status", "--wait", "--sas", "654321", "--yes"]) {
+            Some(DeviceAction::Status(args)) => assert!(args.wait && args.yes),
+            other => panic!("{other:?}"),
+        }
+        // --yes needs an explicit code, and the code must be six digits.
+        assert!(parse(&["approve", id, "--yes"]).is_err());
+        assert!(parse(&["status", "--yes"]).is_err());
+        assert!(parse(&["approve", id, "--sas", "12345"]).is_err());
+        assert!(parse(&["approve", id, "--sas", "12a456"]).is_err());
+        assert!(parse(&["approve"]).is_err());
+    }
 
     #[test]
     fn parses_core_cli_subcommands_and_json_flag() {

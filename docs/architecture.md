@@ -218,6 +218,16 @@ stateDiagram-v2
 - **Chunking & sealing:** Workspace trees are hashed with BLAKE3 into a sorted Merkle manifest. File blobs are split into **<= 8 MiB** chunks (well inside Cloudflare Tunnel's 100 MiB request ceiling), compressed (zstd), and sealed with `XChaCha20-Poly1305` using context `orbyn/compute/chunk/v1` bound to `(account_id, job_id_or_scope, blake3_hash)`. Manifests (`orbyn/compute/manifest/v1`) and log frames (`orbyn/compute/log/v1` with `(job_id, shard_id, lease_id, seq)`) use the same construction.
 - **Hub blindness:** `compute-hub` stores ciphertext bytes indexed by `(account_id, blake3_hash)` and forwards sealed log frames; it never holds `job_key` or unwraps payloads.
 
+### Device approval (SAS)
+
+Every device after the first signs in `pending` (`orbyn-core/src/accounts/login.rs`) and becomes `trusted` only when a trusted device approves it with `orbyn-engine`'s two-way SAS (`/v1/devices/approvals/*`). `compute-node::approval` implements the device side byte for byte, ported from `orbyn-auth-client` and `orbyn-client/src/{pairing,trust}.rs`, with no engine crate dependency:
+
+- **Steps:** the approver commits to a nonce, the new device sends its nonce, the approver checks the server shows the keys it started with and reveals, both show `SAS = 6 digits of SHA-256(orbyn/approval-sas/v1[/described] ‖ pairing ‖ r_A ‖ r_D)`, the approver signs `orbyn/device-approval/v3` over the pairing, the new device's name/platform/app and the hash of a format-3 endorsement (`orbyn/approval-endorsement/v3`), and the new device checks all of it before it sends the code. Compute vouches for no protection setting (sequence 0).
+- **Own trust view:** each device keeps `device-trust.json` (`0600`, public keys only): itself, its approver and the devices that approver endorsed are anchors; every other device counts only through a verified `approval_signature` chain to a pinned device listed as trusted with the same keys, after signed removals (`orbyn/device-removal/v1`) are resolved as one fixpoint. The new device keeps its joined approval in `approval-join.json`; an approver keeps its nonce in memory only. `logout --forget` deletes both files.
+- **Surfaces:** `orbyn-compute devices list|status|approve|deny`; desktop Settings → Account shows a waiting banner with the code on a pending device and a Pending Devices list on a trusted one. The Web Dashboard holds no device keys, so it hides approval.
+- **Deny** is a signed removal of the pending device; the engine requires a password sign-in in the last ten minutes.
+- Test vectors in `crates/compute-node/testdata/engine-approval-vectors.json` were produced by `orbyn-engine`'s own client code.
+
 ### CLI, installer, and MCP interface
 
 **Installer & distribution (`compute.orbyn.dev`):**

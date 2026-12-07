@@ -1,11 +1,15 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
+  AccountDeviceView,
+  AccountDevicesView,
+  ApproverView,
   AuthSummary,
   ConnectWebHubRequest,
   CreatePairingCodeResponse,
   DaemonStatusView,
   DecryptedLogsPage,
+  DeviceStatusView,
   DownloadArtifactsResult,
   JobArtifactEntry,
   JobPriority,
@@ -56,6 +60,15 @@ export interface ComputeBridge {
   signInAccount: (request: SignInAccountRequest) => Promise<AuthSummary>;
   signOutAccount: (forgetKeys?: boolean) => Promise<string | null>;
   createPairingCode: (suggestedName?: string, accountEmail?: string) => Promise<CreatePairingCodeResponse>;
+  listAccountDevices: () => Promise<AccountDevicesView>;
+  getDeviceApprovalStatus: () => Promise<DeviceStatusView>;
+  acceptDeviceApproval: () => Promise<DeviceStatusView>;
+  rejectDeviceApproval: () => Promise<void>;
+  startDeviceApproval: (deviceId: string) => Promise<ApproverView>;
+  pollDeviceApproval: (deviceId: string) => Promise<ApproverView>;
+  confirmDeviceApproval: (deviceId: string) => Promise<void>;
+  cancelDeviceApproval: (deviceId: string) => Promise<void>;
+  denyDevice: (deviceId: string) => Promise<void>;
   listFleetNodes: () => Promise<NodeListResponse>;
   remoteControlNode: (deviceId: string, action: NodeControlAction) => Promise<void>;
   remoteUpdateBudget: (deviceId: string, budget: NodeBudget) => Promise<void>;
@@ -321,6 +334,40 @@ export function previewBridge(): ComputeBridge {
   let serviceInstalled = false;
   let demoMcpClients: McpClientStatus[] = defaultMcpClients(true);
   let demoJobSeq = 4;
+  let demoDevices: AccountDeviceView[] = [
+    {
+      id: "dev_demo_mac",
+      name: "mac-studio",
+      platform: "macos",
+      app: "compute",
+      state: "trusted",
+      verified: true,
+      can_approve: false,
+      current: true,
+      created_at: "2026-12-01T09:00:00Z",
+    },
+    {
+      id: "dev_demo_gpu",
+      name: "linux-gpu-box",
+      platform: "linux",
+      app: "compute",
+      state: "pending",
+      verified: false,
+      can_approve: true,
+      current: false,
+      created_at: "2026-12-06T18:30:00Z",
+    },
+  ];
+  const demoApprovals = new Map<string, number>();
+  const demoApproverView = (id: string, name: string, joined: boolean): ApproverView => ({
+    device_id: id,
+    device_name: name,
+    approval_id: `appr_${id}`,
+    phase: joined ? "compare" : "waiting",
+    sas: joined ? "482913" : null,
+    fingerprint: joined ? "7B14-2AF4-2DAF-FECE" : null,
+    expires_at: null,
+  });
   let demoShellSeq = 0;
   const demoShellSessions = new Map<string, { deviceId: string }>();
   const demoShellOutputListeners = new Set<(ev: ShellOutputEvent) => void>();
@@ -714,6 +761,49 @@ export function previewBridge(): ComputeBridge {
         expires_at_unix_ms: Date.now() + 60_000,
         cli_command: `orbyn-compute pair --code ${code} --hub ${hubUrl}`,
       };
+    },
+    listAccountDevices: async () => ({
+      this_device_trusted: true,
+      devices: structuredClone(demoDevices),
+    }),
+    getDeviceApprovalStatus: async () => ({
+      device_id: "dev_demo_mac",
+      device_name: "mac-studio",
+      state: "trusted",
+      phase: "trusted",
+      sas: null,
+      approver_id: null,
+      expires_at: null,
+    }),
+    acceptDeviceApproval: async () => {
+      throw new Error("This preview device is already trusted.");
+    },
+    rejectDeviceApproval: async () => undefined,
+    startDeviceApproval: async (deviceId) => {
+      const device = demoDevices.find((d) => d.id === deviceId);
+      if (!device) throw new Error(`Device ${deviceId} not found in demo preview`);
+      demoApprovals.set(deviceId, 0);
+      return demoApproverView(device.id, device.name, false);
+    },
+    pollDeviceApproval: async (deviceId) => {
+      const device = demoDevices.find((d) => d.id === deviceId);
+      const polls = demoApprovals.get(deviceId);
+      if (!device || polls === undefined) throw new Error("No approval in progress.");
+      demoApprovals.set(deviceId, polls + 1);
+      return demoApproverView(device.id, device.name, polls >= 1);
+    },
+    confirmDeviceApproval: async (deviceId) => {
+      demoApprovals.delete(deviceId);
+      demoDevices = demoDevices.map((d) =>
+        d.id === deviceId ? { ...d, state: "trusted", verified: true, can_approve: false } : d,
+      );
+    },
+    cancelDeviceApproval: async (deviceId) => {
+      demoApprovals.delete(deviceId);
+    },
+    denyDevice: async (deviceId) => {
+      demoApprovals.delete(deviceId);
+      demoDevices = demoDevices.filter((d) => d.id !== deviceId);
     },
     listFleetNodes: async () => ({ nodes: structuredClone(nodes) }),
     remoteControlNode: async (deviceId, action) => {
@@ -1227,6 +1317,42 @@ export const bridge: ComputeBridge = {
     isTauriRuntime()
       ? invoke<CreatePairingCodeResponse>("create_pairing_code", { suggestedName })
       : activeNonTauriBridge().createPairingCode(suggestedName, accountEmail),
+  listAccountDevices: () =>
+    isTauriRuntime()
+      ? invoke<AccountDevicesView>("list_account_devices")
+      : activeNonTauriBridge().listAccountDevices(),
+  getDeviceApprovalStatus: () =>
+    isTauriRuntime()
+      ? invoke<DeviceStatusView>("get_device_approval_status")
+      : activeNonTauriBridge().getDeviceApprovalStatus(),
+  acceptDeviceApproval: () =>
+    isTauriRuntime()
+      ? invoke<DeviceStatusView>("accept_device_approval")
+      : activeNonTauriBridge().acceptDeviceApproval(),
+  rejectDeviceApproval: () =>
+    isTauriRuntime()
+      ? invoke<void>("reject_device_approval")
+      : activeNonTauriBridge().rejectDeviceApproval(),
+  startDeviceApproval: (deviceId) =>
+    isTauriRuntime()
+      ? invoke<ApproverView>("start_device_approval", { deviceId })
+      : activeNonTauriBridge().startDeviceApproval(deviceId),
+  pollDeviceApproval: (deviceId) =>
+    isTauriRuntime()
+      ? invoke<ApproverView>("poll_device_approval", { deviceId })
+      : activeNonTauriBridge().pollDeviceApproval(deviceId),
+  confirmDeviceApproval: (deviceId) =>
+    isTauriRuntime()
+      ? invoke<void>("confirm_device_approval", { deviceId })
+      : activeNonTauriBridge().confirmDeviceApproval(deviceId),
+  cancelDeviceApproval: (deviceId) =>
+    isTauriRuntime()
+      ? invoke<void>("cancel_device_approval", { deviceId })
+      : activeNonTauriBridge().cancelDeviceApproval(deviceId),
+  denyDevice: (deviceId) =>
+    isTauriRuntime()
+      ? invoke<void>("deny_device", { deviceId })
+      : activeNonTauriBridge().denyDevice(deviceId),
   listFleetNodes: () =>
     isTauriRuntime()
       ? invoke<NodeListResponse>("list_fleet_nodes")

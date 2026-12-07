@@ -1,0 +1,308 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { ComputeBridge } from "../lib/bridge";
+import type { AccountDeviceView, ApproverView, DeviceStatusView } from "../lib/types";
+import { Icon } from "./Icon";
+
+/** How often an approval this device started is checked while the new device joins. */
+export const APPROVER_POLL_MS = 2000;
+
+/** Shows a 6-digit code as `482 913` so it reads aloud easily. */
+export function spacedCode(code: string | null | undefined): string {
+  if (!code) return "";
+  return code.length === 6 ? `${code.slice(0, 3)} ${code.slice(3)}` : code;
+}
+
+function message(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * Settings → Account device approval. A pending device shows its approval banner and code; a
+ * trusted device lists pending devices and approves or denies them after comparing codes.
+ * Desktop only: the web session has no device keys to verify or sign with.
+ */
+export function DeviceApprovalPanel({
+  bridgeApi,
+  onTrusted,
+}: {
+  bridgeApi: ComputeBridge;
+  onTrusted?: () => Promise<void> | void;
+}) {
+  const [status, setStatus] = useState<DeviceStatusView | null>(null);
+  const [pending, setPending] = useState<AccountDeviceView[] | null>(null);
+  const [approval, setApproval] = useState<ApproverView | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const pollingRef = useRef(false);
+
+  const refresh = useCallback(async () => {
+    setError(null);
+    try {
+      const next = await bridgeApi.getDeviceApprovalStatus();
+      setStatus(next);
+      if (next.phase === "trusted") {
+        const list = await bridgeApi.listAccountDevices();
+        setPending(list.devices.filter((d) => d.state === "pending" && d.can_approve));
+      } else {
+        setPending(null);
+      }
+    } catch (err) {
+      setError(message(err));
+    }
+  }, [bridgeApi]);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  // While the new device joins, check the approval this device started.
+  useEffect(() => {
+    if (!approval || approval.phase !== "waiting") return;
+    const timer = window.setInterval(() => {
+      if (pollingRef.current) return;
+      pollingRef.current = true;
+      void bridgeApi
+        .pollDeviceApproval(approval.device_id)
+        .then((next) => setApproval(next))
+        .catch((err) => {
+          setApproval(null);
+          setError(message(err));
+        })
+        .finally(() => {
+          pollingRef.current = false;
+        });
+    }, APPROVER_POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [approval, bridgeApi]);
+
+  const run = async (action: () => Promise<void>) => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    setNote(null);
+    try {
+      await action();
+    } catch (err) {
+      setError(message(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const errorLine = error && (
+    <p className="inline-note" role="alert" style={{ color: "var(--red)" }}>
+      {error}
+    </p>
+  );
+
+  if (!status) {
+    return errorLine || null;
+  }
+
+  if (status.phase !== "trusted") {
+    const code = spacedCode(status.sas);
+    const detail =
+      status.phase === "confirm"
+        ? "Your trusted device confirmed this code."
+        : status.phase === "compare"
+          ? "Check it matches your trusted device."
+          : "Approve it from a trusted device.";
+    return (
+      <>
+        <div className="bh">
+          <b>Waiting for approval</b>
+          <span>{detail}</span>
+        </div>
+        <div className="card settings-card" aria-label="Device approval">
+          <div className="pair-code-head">
+            {code ? (
+              <code className="mono pair-code-value" aria-label="Approval code">
+                {code}
+              </code>
+            ) : (
+              <span className="pillx amber">Pending</span>
+            )}
+            {status.phase === "confirm" && (
+              <>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={busy}
+                  onClick={() =>
+                    void run(async () => {
+                      const next = await bridgeApi.acceptDeviceApproval();
+                      setStatus(next);
+                      await onTrusted?.();
+                      await refresh();
+                    })
+                  }
+                >
+                  <Icon name="check2" small />
+                  Codes match
+                </button>
+                <button
+                  type="button"
+                  className="ghost"
+                  disabled={busy}
+                  onClick={() =>
+                    void run(async () => {
+                      await bridgeApi.rejectDeviceApproval();
+                      await refresh();
+                    })
+                  }
+                >
+                  Don&apos;t match
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              className="ghost"
+              disabled={busy}
+              onClick={() => void run(refresh)}
+            >
+              <Icon name="refresh" small />
+              Check again
+            </button>
+          </div>
+          {!code && (
+            <p className="inline-note">
+              On a trusted device, open Settings → Account or run{" "}
+              <code className="mono">orbyn-compute devices approve {status.device_id}</code>.
+            </p>
+          )}
+          {errorLine}
+        </div>
+      </>
+    );
+  }
+
+  const devices = pending ?? [];
+  return (
+    <>
+      <div className="bh">
+        <b>Pending Devices</b>
+        <span>Compare the 6-digit code on both screens</span>
+      </div>
+      <div className="card settings-card" aria-label="Pending devices">
+        {devices.length === 0 ? (
+          <div className="pair-code-head">
+            <span className="t3">No devices waiting</span>
+            <button
+              type="button"
+              className="ghost"
+              disabled={busy}
+              onClick={() => void run(refresh)}
+            >
+              <Icon name="refresh" small />
+              Check again
+            </button>
+          </div>
+        ) : (
+          devices.map((device) => {
+            const active = approval?.device_id === device.id ? approval : null;
+            return (
+              <div key={device.id} className="kv settings-row" aria-label={`Device ${device.name}`}>
+                <span>
+                  {device.name}{" "}
+                  <span className="t3 mono">{device.platform}</span>
+                </span>
+                <b style={{ display: "inline-flex", alignItems: "center", gap: "var(--sp-8)" }}>
+                  {active?.phase === "compare" ? (
+                    <>
+                      <code className="mono pair-code-value" aria-label="Approval code">
+                        {spacedCode(active.sas)}
+                      </code>
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={busy}
+                        onClick={() =>
+                          void run(async () => {
+                            await bridgeApi.confirmDeviceApproval(device.id);
+                            setApproval(null);
+                            setNote(`Approved. Confirm the code on ${device.name}.`);
+                            await refresh();
+                          })
+                        }
+                      >
+                        Codes match
+                      </button>
+                      <button
+                        type="button"
+                        className="ghost"
+                        disabled={busy}
+                        onClick={() =>
+                          void run(async () => {
+                            await bridgeApi.cancelDeviceApproval(device.id);
+                            setApproval(null);
+                          })
+                        }
+                      >
+                        Don&apos;t match
+                      </button>
+                    </>
+                  ) : active ? (
+                    <>
+                      <span className="t3">Open Settings on {device.name}…</span>
+                      <button
+                        type="button"
+                        className="ghost"
+                        disabled={busy}
+                        onClick={() =>
+                          void run(async () => {
+                            await bridgeApi.cancelDeviceApproval(device.id);
+                            setApproval(null);
+                          })
+                        }
+                      >
+                        Cancel
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={busy || approval !== null}
+                        onClick={() =>
+                          void run(async () => {
+                            setApproval(await bridgeApi.startDeviceApproval(device.id));
+                          })
+                        }
+                      >
+                        Approve
+                      </button>
+                      <button
+                        type="button"
+                        className="ghost"
+                        disabled={busy || approval !== null}
+                        onClick={() =>
+                          void run(async () => {
+                            await bridgeApi.denyDevice(device.id);
+                            setNote(`Denied ${device.name}.`);
+                            await refresh();
+                          })
+                        }
+                      >
+                        Deny
+                      </button>
+                    </>
+                  )}
+                </b>
+              </div>
+            );
+          })
+        )}
+        {approval?.phase === "compare" && approval.fingerprint && (
+          <p className="inline-note">
+            Key fingerprint <code className="mono">{approval.fingerprint}</code>
+          </p>
+        )}
+        {note && <p className="inline-note">{note}</p>}
+        {errorLine}
+      </div>
+    </>
+  );
+}

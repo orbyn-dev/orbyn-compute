@@ -39,6 +39,10 @@ pub enum NodeError {
     },
     #[error("authentication failed: {0}")]
     Auth(String),
+    /// A device approval step did not check out (keys, nonce, digits or signature). The
+    /// approval is cancelled; nothing new is trusted.
+    #[error("device approval check failed: {0}; start a new approval")]
+    ApprovalMismatch(&'static str),
     #[error("not signed in; run `orbyn-compute login` first")]
     NotSignedIn,
     #[error("device role `{0}` cannot accept compute leases")]

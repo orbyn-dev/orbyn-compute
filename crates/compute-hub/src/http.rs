@@ -934,6 +934,13 @@ mod tests {
         )
         .expect("write index");
         std::fs::write(dir.join("assets/app.js"), b"console.log('ok');").expect("write js");
+        std::fs::write(
+            dir.join("favicon.svg"),
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 32 32\"><style>.d{fill:#16a34a}</style><circle class=\"d\" cx=\"16\" cy=\"16\" r=\"8\"/></svg>",
+        )
+        .expect("write favicon.svg");
+        std::fs::write(dir.join("favicon.ico"), b"ICO").expect("write favicon.ico");
+        std::fs::write(dir.join("apple-touch-icon.png"), b"PNG").expect("write apple-touch-icon");
 
         let cfg = HubConfig {
             database_url: "postgres://orbyn:orbyn@127.0.0.1:15432/orbyn_compute_dev".into(),
@@ -997,6 +1004,8 @@ mod tests {
             .expect("csp header");
         assert!(csp.contains("script-src 'self'"), "{csp}");
         assert!(csp.contains("font-src 'self' data:"), "{csp}");
+        assert!(csp.contains("img-src 'self' data:"), "{csp}");
+        assert!(csp.contains("style-src 'self' 'unsafe-inline'"), "{csp}");
         assert!(csp.contains("object-src 'none'"), "{csp}");
         assert!(csp.contains("form-action 'self'"), "{csp}");
         assert!(csp.contains("frame-src 'none'"), "{csp}");
@@ -1022,6 +1031,61 @@ mod tests {
         let health_json: serde_json::Value =
             serde_json::from_slice(&health_body).expect("health json");
         assert_eq!(health_json["version"], env!("CARGO_PKG_VERSION"));
+
+        // 2b. Favicon & Apple touch assets serve cleanly with expected Content-Types.
+        let fav_svg = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/favicon.svg")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("favicon.svg resp");
+        assert_eq!(fav_svg.status(), StatusCode::OK);
+        let fav_svg_ct = fav_svg
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .expect("svg content-type");
+        assert!(fav_svg_ct.contains("image/svg+xml"), "{fav_svg_ct}");
+
+        let fav_ico = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/favicon.ico")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("favicon.ico resp");
+        assert_eq!(fav_ico.status(), StatusCode::OK);
+        let fav_ico_ct = fav_ico
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .expect("ico content-type");
+        assert!(fav_ico_ct.contains("icon"), "{fav_ico_ct}");
+
+        let apple_icon = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/apple-touch-icon.png")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("apple-touch-icon resp");
+        assert_eq!(apple_icon.status(), StatusCode::OK);
+        let apple_ct = apple_icon
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .expect("png content-type");
+        assert!(apple_ct.contains("image/png"), "{apple_ct}");
 
         let spa_resp = app
             .clone()

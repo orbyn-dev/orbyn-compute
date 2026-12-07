@@ -1,17 +1,14 @@
 # Orbyn Compute — UI/UX Design & Icon Handoff
 
-This specification captures the shipped **Orbyn Compute** desktop and web UI (`desktop/src/`) and icon assets (`desktop/src-tauri/icons/`) so the UI/UX designer can:
-
-1. Create and drop in a matching **Orbyn Compute app icon** set aligned with the rest of the Orbyn product lineup (`Orbyn Planner`, `Orbyn Engineering`, `Orbyn Notes`, `Orbyn Recap`).
-2. Sync the open-source design library ([orbyn-designs](https://github.com/orbyn-dev/orbyn-designs)) with the screens, components, responsive behaviors, and tokens shipped in Orbyn Compute.
+This specification captures the shipped **Orbyn Compute** desktop and web UI (`desktop/src/`) and official icon assets (`desktop/src-tauri/icons/`, `desktop/public/`), aligned with the rest of the Orbyn product lineup (`Orbyn Planner`, `Orbyn Engineering`, `Orbyn Notes`, `Orbyn Recap`) in [orbyn-designs](https://github.com/orbyn-dev/orbyn-designs) (`artifacts/compute-designs.html`).
 
 Cross-app engineering docs live in [orbyn-doc](https://github.com/orbyn-dev/orbyn-doc); the Orbyn Compute contract lives in [architecture.md](architecture.md).
 
 ---
 
-## 1. App Icon & Tray Assets (`desktop/src-tauri/icons/`)
+## 1. App, Tray & Web Icon Assets (`desktop/src-tauri/icons/`, `desktop/public/`)
 
-Replace the placeholder app icon assets below while keeping exact filenames and dimensions (see `desktop/src-tauri/tauri.conf.json`). Keep the tray icon monochrome template-ready so macOS menu-bar auto-tinting works in Light and Dark appearance.
+The official **Orbyn Compute** mark (2×2 compute-cores glyph inside the Orbyn ring with the `#16a34a` / `#4ade80` green `4:30` status dot, synced from `orbyn-designs` `artifacts/compute-designs.html`) is shipped across both Tauri desktop/tray assets and Web Dashboard favicons (and used in the `#boot` splash SVG in `desktop/index.html`):
 
 | File | Format / Dimensions | Usage |
 | --- | --- | --- |
@@ -20,10 +17,11 @@ Replace the placeholder app icon assets below while keeping exact filenames and 
 | `desktop/src-tauri/icons/128x128@2x.png` | PNG `256x256` RGBA | HiDPI (`@2x`) app icon |
 | `desktop/src-tauri/icons/icon.png` | PNG `512x512` RGBA | High-res master icon (not listed directly in `desktop/src-tauri/tauri.conf.json`) |
 | `desktop/src-tauri/icons/icon.icns` | macOS `.icns` | `Orbyn Compute.app` Dock / Finder / DMG bundle icon |
-| `desktop/src-tauri/icons/icon.ico` | Windows `.ico` (multi-size, incl. `32x32`, `48x48`) | Windows EXE / installer / taskbar icon |
-| `desktop/src-tauri/icons/tray.png` | PNG `32x32` RGBA | Menu-bar / system-tray icon (`icon_as_template(true)` on macOS) |
-
-**Visual direction:** Match the geometric mark language, corner geometry, monochrome/neutral + subtle accent restraint, and crisp `16px–512px` legibility of `Orbyn Planner`, `Orbyn Engineering`, `Orbyn Notes`, and `Orbyn Recap`.
+| `desktop/src-tauri/icons/icon.ico` | Windows `.ico` (multi-size, `16x16`–`256x256`) | Windows EXE / installer / taskbar icon |
+| `desktop/src-tauri/icons/tray.png` | PNG `32x32` RGBA | Monochrome template menu-bar / system-tray icon (`icon_as_template(true)` on macOS) |
+| `desktop/public/favicon.svg` | SVG (`32x32` viewBox) | Adaptive Light/Dark Web Dashboard favicon (`image/svg+xml`) |
+| `desktop/public/favicon.ico` | ICO (multi-size) | Fallback browser favicon (`sizes="any"`) |
+| `desktop/public/apple-touch-icon.png` | PNG `180x180` RGB | iOS / Safari pinned Web Dashboard icon |
 
 ---
 

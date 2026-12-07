@@ -728,10 +728,14 @@ pub async fn prepare_and_upload_job(
     Ok((req, job_key))
 }
 
-/// Returns `true` when registered nodes exist on the account and none advertise v2 manifest support.
+/// Returns `true` when shareable, non-revoked nodes exist on the account and none advertise v2 manifest support.
 pub fn should_prefer_v1_manifest(nodes: &[RegisteredNode]) -> bool {
-    !nodes.is_empty()
-        && !nodes.iter().any(|n| {
+    let active_shareable: Vec<&RegisteredNode> = nodes
+        .iter()
+        .filter(|n| n.status != compute_contracts::NodeStatus::Revoked && n.budget.sharing_enabled)
+        .collect();
+    !active_shareable.is_empty()
+        && !active_shareable.iter().any(|n| {
             n.capabilities
                 .supports_manifest_version(MANIFEST_VERSION_V2)
         })
@@ -808,16 +812,18 @@ where
     match submit_job(v2_req).await {
         Ok(resp) => Ok((resp, v2_key, v2_stats)),
         Err(err) if is_no_capable(&err) => {
-            let (v1_req, v1_key, _manifest, v1_stats) = prepare_and_upload_job_v1_with_stats(
-                job,
-                submitter_keys,
-                recipients,
-                workspace_files,
-                shard_commands,
-                cas,
-            )
-            .await
-            .map_err(&map_node_err)?;
+            let (v1_req, v1_key, _manifest, v1_stats) =
+                prepare_and_upload_job_v1_with_key_and_stats(
+                    job,
+                    submitter_keys,
+                    recipients,
+                    workspace_files,
+                    shard_commands,
+                    cas,
+                    Some(v2_key),
+                )
+                .await
+                .map_err(&map_node_err)?;
             let resp = submit_job(v1_req).await?;
             Ok((resp, v1_key, v1_stats))
         }
@@ -1011,7 +1017,7 @@ pub async fn prepare_and_upload_job_with_stats(
     Ok((submit_req, job_key, stats))
 }
 
-/// Legacy v1 inline-manifest builder kept for offline LAN requests and backwards-compat tests.
+/// Legacy v1 inline-manifest builder kept for offline LAN requests, backwards-compat tests, and v1 fallback.
 pub async fn prepare_and_upload_job_v1_with_stats(
     job: &JobSpec,
     submitter_keys: &DeviceKeys,
@@ -1019,6 +1025,28 @@ pub async fn prepare_and_upload_job_v1_with_stats(
     workspace_files: &[ManifestInputFile<'_>],
     shard_commands: &HashMap<String, EncryptedShardCommand>,
     cas: &dyn CasTransport,
+) -> Result<(SubmitJobRequest, JobKey, MerkleManifest, SubmitSyncStats), NodeError> {
+    prepare_and_upload_job_v1_with_key_and_stats(
+        job,
+        submitter_keys,
+        recipients,
+        workspace_files,
+        shard_commands,
+        cas,
+        None,
+    )
+    .await
+}
+
+/// Variant of [`prepare_and_upload_job_v1_with_stats`] that reuses `existing_key` when retrying a failed v2 submission.
+pub async fn prepare_and_upload_job_v1_with_key_and_stats(
+    job: &JobSpec,
+    submitter_keys: &DeviceKeys,
+    recipients: &[(String, DevicePublic)],
+    workspace_files: &[ManifestInputFile<'_>],
+    shard_commands: &HashMap<String, EncryptedShardCommand>,
+    cas: &dyn CasTransport,
+    existing_key: Option<JobKey>,
 ) -> Result<(SubmitJobRequest, JobKey, MerkleManifest, SubmitSyncStats), NodeError> {
     let total_start = Instant::now();
     let files_scanned = u64::try_from(workspace_files.len()).unwrap_or(u64::MAX);
@@ -1055,7 +1083,10 @@ pub async fn prepare_and_upload_job_v1_with_stats(
     let (manifest, plain_chunks) = build_merkle_manifest(&all_files, MAX_CHUNK_BYTES)?;
     let hash_dur = hash_start.elapsed();
 
-    let job_key = JobKey::generate()?;
+    let job_key = match existing_key {
+        Some(key) => key,
+        None => JobKey::generate()?,
+    };
 
     job_with_manifest.manifest_version = MANIFEST_VERSION_V1;
     job_with_manifest.manifest_digest = Some(CasDigest {
@@ -6073,7 +6104,7 @@ mod tests {
         let cas = Arc::new(MemoryCas::default());
         let sub_keys = DeviceKeys::generate().expect("sub keys");
         let worker_keys = DeviceKeys::generate().expect("worker keys");
-        let recipients = vec![("worker-1".to_string(), worker_keys.public())];
+        let recipients = vec![("node-1".to_string(), worker_keys.public())];
 
         let file_a = b"alpha-secret-file-contents".to_vec();
         let file_b = b"beta-unchanged-file-contents".to_vec();
@@ -6373,7 +6404,7 @@ mod tests {
         let cas = Arc::new(MemoryCas::default());
         let sub_keys = DeviceKeys::generate().expect("sub keys");
         let worker_keys = DeviceKeys::generate().expect("worker keys");
-        let recipients = vec![("worker-1".to_string(), worker_keys.public())];
+        let recipients = vec![("node-1".to_string(), worker_keys.public())];
 
         let file_a = b"v1-v2-compat-contents".to_vec();
         let workspace_files = [ManifestInputFile {
@@ -6675,10 +6706,17 @@ mod tests {
 
     #[tokio::test]
     async fn n1_prepare_and_submit_with_v1_fallback_handles_v1_nodes_and_retry() {
-        let cas = MemoryCas::default();
+        let dir = std::env::temp_dir().join(format!("orbyn-n1-fallback-{}", Uuid::new_v4()));
+        let cas = Arc::new(MemoryCas::default());
         let sub_keys = DeviceKeys::generate().expect("sub keys");
         let worker_keys = DeviceKeys::generate().expect("worker keys");
-        let recipients = vec![("worker-1".to_string(), worker_keys.public())];
+        let recipients = vec![("node-1".to_string(), worker_keys.public())];
+        let payload = b"pub fn hello() -> u32 { 42 }\n";
+        let workspace_files = [ManifestInputFile {
+            path: "src/lib.rs",
+            executable: false,
+            data: payload,
+        }];
         let cmds = HashMap::from([(
             "s0".to_string(),
             EncryptedShardCommand {
@@ -6698,29 +6736,41 @@ mod tests {
             ..JobSpec::default()
         };
 
-        let make_node = |versions: Vec<u32>| RegisteredNode {
-            device_id: "worker-1".into(),
-            name: "worker-1".into(),
-            capabilities: compute_contracts::NodeCapabilities {
-                supported_manifest_versions: versions,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let make_node =
+            |status: compute_contracts::NodeStatus, sharing: bool, versions: Vec<u32>| {
+                RegisteredNode {
+                    device_id: "worker-1".into(),
+                    name: "worker-1".into(),
+                    status,
+                    capabilities: compute_contracts::NodeCapabilities {
+                        supported_manifest_versions: versions,
+                        ..Default::default()
+                    },
+                    budget: NodeBudget {
+                        sharing_enabled: sharing,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+            };
 
-        // 1. Account only has v1 node -> selects v1 immediately (1 submit call).
+        // 1. Account has a v1-only Ready+sharing node alongside revoked/non-sharing v2 nodes -> selects v1 directly.
         let seen_versions = Arc::new(Mutex::new(Vec::new()));
         let seen_clone = seen_versions.clone();
         let (resp1, _k1, _stats1) = prepare_and_submit_with_v1_fallback(
             &job,
             &sub_keys,
             &recipients,
-            &[],
+            &workspace_files,
             &cmds,
-            &cas,
+            cas.as_ref(),
             || async {
                 Ok::<NodeListResponse, NodeError>(NodeListResponse {
-                    nodes: vec![make_node(vec![1])],
+                    nodes: vec![
+                        make_node(compute_contracts::NodeStatus::Revoked, true, vec![1, 2]),
+                        make_node(compute_contracts::NodeStatus::Ready, false, vec![1, 2]),
+                        make_node(compute_contracts::NodeStatus::Ready, true, vec![1]),
+                    ],
                 })
             },
             move |req| {
@@ -6742,19 +6792,29 @@ mod tests {
             vec![MANIFEST_VERSION_V1]
         );
 
-        // 2. Account lists v2 node, but Hub returns 400 no_capable_node -> retries once with v1.
+        // 2. Account lists v2 shareable node, Hub returns 400 no_capable_node -> retries once with v1
+        //    reusing the SAME JobKey, so the v1 worker can decrypt & stage already-uploaded chunks (R2-B1).
+        let retry_cas = Arc::new(MemoryCas::default());
+        let retry_job = JobSpec {
+            job_id: "job-n1-retry".into(),
+            ..job.clone()
+        };
         let seen_retry = Arc::new(Mutex::new(Vec::new()));
         let seen_retry_clone = seen_retry.clone();
-        let (resp2, _k2, _stats2) = prepare_and_submit_with_v1_fallback(
-            &job,
+        let (final_req, returned_key, retry_stats) = prepare_and_submit_with_v1_fallback(
+            &retry_job,
             &sub_keys,
             &recipients,
-            &[],
+            &workspace_files,
             &cmds,
-            &cas,
+            retry_cas.as_ref(),
             || async {
                 Ok::<NodeListResponse, NodeError>(NodeListResponse {
-                    nodes: vec![make_node(vec![1, 2])],
+                    nodes: vec![make_node(
+                        compute_contracts::NodeStatus::Ready,
+                        true,
+                        vec![1, 2],
+                    )],
                 })
             },
             move |req| {
@@ -6769,7 +6829,7 @@ mod tests {
                             message: "v2 unsupported".into(),
                         })
                     } else {
-                        Ok(ver)
+                        Ok(req)
                     }
                 }
             },
@@ -6778,11 +6838,102 @@ mod tests {
         )
         .await
         .expect("v2 -> v1 retry");
-        assert_eq!(resp2, MANIFEST_VERSION_V1);
         assert_eq!(
             *seen_retry.lock().expect("lock"),
             vec![MANIFEST_VERSION_V2, MANIFEST_VERSION_V1]
         );
+        assert_eq!(
+            final_req.job.effective_manifest_version(),
+            MANIFEST_VERSION_V1
+        );
+        assert!(final_req.manifest.is_none());
+        assert_eq!(retry_stats.chunks_skipped, retry_stats.chunks_total);
+        assert_eq!(retry_stats.bytes_uploaded, 0);
+
+        // Execute the retried v1 SubmitJobRequest on a real WorkerRuntime to verify chunk decryption.
+        let w_dir = dir.join("worker");
+        let w_cache = CasStore::open(w_dir.join("cas")).expect("cache");
+        let mut pol = crate::policy::default_policy(w_dir.to_string_lossy().into_owned());
+        pol.role = DeviceRole::Node;
+        pol.sharing_enabled = true;
+        pol.ceiling.max_storage_bytes = 100 * 1024 * 1024;
+        pol.active_budget.sharing_enabled = true;
+        pol.active_budget.max_storage_bytes = 100 * 1024 * 1024;
+        let w_policy = PolicyManager::from_policy(w_dir.join("policy.toml"), pol).expect("policy");
+        let resolver = Arc::new(StaticPeerResolver::from_public_keys([(
+            "sub-1".to_string(),
+            sub_keys.public(),
+        )]));
+        let runtime = WorkerRuntime::new(
+            test_identity(&worker_keys, "https://compute.orbyn.dev"),
+            w_policy,
+            w_cache,
+            retry_cas.clone(),
+            resolver,
+            Arc::new(FakeRunner::new(FakeRunPlan::default())),
+            WorkerConfig::default(),
+            w_dir.join("work"),
+        );
+        let lease = LeaseGrant {
+            lease_id: 7,
+            job_id: final_req.job.job_id.clone(),
+            shard_id: "s0".into(),
+            device_id: "node-1".into(),
+            attempt: 1,
+            ttl_secs: 30,
+            issued_at_unix_ms: now_unix_ms(),
+            expires_at_unix_ms: now_unix_ms() + 30_000,
+        };
+        let (_, cancel_rx) = watch::channel(false);
+        let outcome = runtime
+            .execute_leased_shard(
+                &lease,
+                &final_req.job,
+                &final_req.job.shards[0],
+                &final_req.wrapped_keys[0],
+                &final_req.sealed_manifest,
+                final_req.manifest.as_ref(),
+                &[],
+                cancel_rx,
+            )
+            .await
+            .expect("v1 fallback execute_leased_shard must decrypt v2-uploaded chunks");
+        assert!(matches!(outcome, LeaseExecutionOutcome::Completed(_)));
+
+        // Also open the uploaded workspace chunk directly using the returned JobKey.
+        let digest = final_req.job.manifest_digest.as_ref().expect("digest");
+        let sealed_m =
+            SealedPayload::from_bytes(&B64.decode(&final_req.sealed_manifest).expect("b64"))
+                .expect("sealed manifest");
+        let opened_m = returned_key
+            .open_manifest(
+                &final_req.job.account_id,
+                &final_req.job.job_id,
+                &digest.blake3_hex,
+                &sealed_m,
+            )
+            .expect("open manifest with returned key");
+        let entry = opened_m
+            .entries
+            .iter()
+            .find(|e| e.path == "src/lib.rs")
+            .expect("src/lib.rs in manifest");
+        let raw_chunk = retry_cas
+            .get_chunk_scoped(&final_req.job.job_id, &entry.chunks[0].blake3_hex)
+            .await
+            .expect("get chunk");
+        let sealed_chunk = SealedPayload::from_bytes(&raw_chunk).expect("sealed chunk");
+        let plain = returned_key
+            .open_chunk(
+                &final_req.job.account_id,
+                &final_req.job.job_id,
+                &entry.chunks[0].blake3_hex,
+                &sealed_chunk,
+            )
+            .expect("returned JobKey decrypts uploaded chunk");
+        assert_eq!(plain, payload);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

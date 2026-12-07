@@ -422,6 +422,12 @@ fn insert_input_files_into_tree(
         if !seen_paths.insert(file.path.to_string()) {
             return Err(CasIntegrityError::DuplicatePath(file.path.to_string()));
         }
+        if seen_paths.len() > MAX_TREE_ENTRIES {
+            return Err(CasIntegrityError::TreeLimitExceeded {
+                limit_name: "max tree entries",
+                limit: MAX_TREE_ENTRIES,
+            });
+        }
     }
 
     let mut sorted_files: Vec<&ManifestInputFile<'_>> = files.iter().collect();
@@ -1406,6 +1412,26 @@ mod tests {
             Err(CasIntegrityError::TreeLimitExceeded {
                 limit_name: "max tree depth",
                 ..
+            })
+        ));
+
+        // 5. build_tree_hierarchy rejects > MAX_TREE_ENTRIES upfront in insert_input_files_into_tree.
+        let too_many_names: Vec<String> = (0..=MAX_TREE_ENTRIES)
+            .map(|i| format!("d{}/f{i}", i / 1000))
+            .collect();
+        let too_many_files: Vec<ManifestInputFile<'_>> = too_many_names
+            .iter()
+            .map(|p| ManifestInputFile {
+                path: p.as_str(),
+                executable: false,
+                data: b"",
+            })
+            .collect();
+        assert!(matches!(
+            build_tree_hierarchy(&too_many_files, MAX_CHUNK_BYTES),
+            Err(CasIntegrityError::TreeLimitExceeded {
+                limit_name: "max tree entries",
+                limit: MAX_TREE_ENTRIES,
             })
         ));
     }

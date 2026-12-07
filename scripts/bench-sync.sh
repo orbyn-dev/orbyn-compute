@@ -2,7 +2,7 @@
 # Phase-0 source-plane benchmark harness for Orbyn Compute.
 # Measures submit-side (--stats-json) and node-side (compute::sync_stats) transfer
 # and materialization metrics across cold, warm, 1-file, and 50-file runs without
-# mutating the source repository.
+# mutating the source repository or touching real node config/IPC/CAS when --start-node is used.
 
 set -euo pipefail
 
@@ -15,11 +15,11 @@ Usage:
 Options:
   --repo <PATH>          Repository directory to benchmark (copied to temp dir)
   --hub <URL>            Local Compute Hub URL (default: http://127.0.0.1:19090)
-  --config-dir <DIR>     Pass --config-dir to orbyn-compute
+  --config-dir <DIR>     Source config directory for identity/peers (or direct config without --start-node)
   --bin <PATH>           Path to orbyn-compute binary
   --node-log <PATH>      Node stderr log file containing `compute::sync_stats` events
-  --node-cas-dir <PATH>  Node CAS directory to clear before cold Run 1 (default: uses `cache prune`)
-  --start-node           Start a temporary local `orbyn-compute node start` capturing stderr
+  --node-cas-dir <PATH>  Explicit node CAS directory to clear before cold Run 1
+  --start-node           Start an isolated temp `orbyn-compute node start` (temp config, data, IPC)
   --mode <run|test>      Submission mode: `run` (default, `-- true`) or `test` (`--no-cache`)
   --timeout <SECS>       Max seconds to wait per job completion (default: 120)
   --out-dir <DIR>        Directory to keep `--stats-json` files (default: temp dir)
@@ -121,6 +121,10 @@ if [[ "$MODE" != "run" && "$MODE" != "test" ]]; then
   echo "error: --mode must be 'run' or 'test'" >&2
   exit 2
 fi
+if [[ "$START_NODE" -eq 1 && -n "$NODE_LOG" ]]; then
+  echo "error: --start-node cannot be combined with --node-log or ORBYN_COMPUTE_NODE_LOG" >&2
+  exit 2
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 COMPUTE_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -167,19 +171,97 @@ if [[ -z "$OUT_DIR" ]]; then
 fi
 mkdir -p "$OUT_DIR"
 
-CONFIG_ARGS=()
-if [[ -n "$CONFIG_DIR" ]]; then
-  CONFIG_ARGS=(--config-dir "$CONFIG_DIR")
-fi
-
-# Auto-detect node stderr log if not provided.
-if [[ -z "$NODE_LOG" ]]; then
-  if [[ "$START_NODE" -eq 1 ]]; then
-    NODE_LOG="$TMP_ROOT/node.stderr.log"
-    "$BIN" "${CONFIG_ARGS[@]}" node start >"$TMP_ROOT/node.stdout.log" 2>"$NODE_LOG" &
-    NODE_PID=$!
-    sleep 2
+default_source_config_dir() {
+  if [[ -n "$CONFIG_DIR" ]]; then
+    printf '%s\n' "$CONFIG_DIR"
+  elif [[ "$(uname -s)" == "Darwin" ]]; then
+    printf '%s\n' "$HOME/Library/Application Support/orbyn-compute"
   else
+    printf '%s\n' "${XDG_CONFIG_HOME:-$HOME/.config}/orbyn-compute"
+  fi
+}
+
+validate_cas_dir_path() {
+  local raw="$1"
+  python3 - "$raw" <<'PY'
+import os
+import sys
+
+raw = sys.argv[1]
+if not raw or not raw.strip():
+    sys.stderr.write("error: --node-cas-dir cannot be empty\n")
+    sys.exit(2)
+
+resolved = os.path.realpath(os.path.abspath(raw))
+home_resolved = os.path.realpath(os.path.abspath(os.environ.get("HOME", ""))) if os.environ.get("HOME") else ""
+if resolved == "/" or (home_resolved and resolved == home_resolved):
+    sys.stderr.write(f"error: refusing unsafe --node-cas-dir '{raw}' (resolved to '{resolved}')\n")
+    sys.exit(2)
+PY
+}
+
+CONFIG_ARGS=()
+if [[ "$START_NODE" -eq 1 ]]; then
+  SOURCE_CONFIG_DIR="$(default_source_config_dir)"
+  if [[ ! -f "$SOURCE_CONFIG_DIR/identity.json" ]]; then
+    echo "error: missing identity.json in '$SOURCE_CONFIG_DIR'; sign in first or pass --config-dir" >&2
+    exit 1
+  fi
+
+  NODE_CFG_DIR="$TMP_ROOT/node-config"
+  NODE_DATA_DIR="$TMP_ROOT/node-data"
+  NODE_IPC="$TMP_ROOT/node.ipc"
+  NODE_CAS_DIR="$NODE_DATA_DIR/cas"
+  mkdir -p "$NODE_CFG_DIR" "$NODE_DATA_DIR"
+  chmod 700 "$NODE_CFG_DIR" "$NODE_DATA_DIR"
+
+  cp "$SOURCE_CONFIG_DIR/identity.json" "$NODE_CFG_DIR/identity.json"
+  chmod 600 "$NODE_CFG_DIR/identity.json"
+  if [[ -f "$SOURCE_CONFIG_DIR/known-peers.json" ]]; then
+    cp "$SOURCE_CONFIG_DIR/known-peers.json" "$NODE_CFG_DIR/known-peers.json"
+    chmod 600 "$NODE_CFG_DIR/known-peers.json"
+  fi
+
+  CONFIG_ARGS=(--config-dir "$NODE_CFG_DIR" --ipc-endpoint "$NODE_IPC")
+  "$BIN" ${CONFIG_ARGS[@]+"${CONFIG_ARGS[@]}"} node init \
+    --role both \
+    --mode dedicated \
+    --min-free-disk 1GiB \
+    --sandbox container \
+    --data-dir "$NODE_DATA_DIR" >/dev/null
+
+  NODE_LOG="$TMP_ROOT/node.stderr.log"
+  NO_COLOR=1 "$BIN" ${CONFIG_ARGS[@]+"${CONFIG_ARGS[@]}"} node start \
+    >"$TMP_ROOT/node.stdout.log" 2>"$NODE_LOG" &
+  NODE_PID=$!
+
+  ipc_ready=0
+  for _ in $(seq 1 40); do
+    if ! kill -0 "$NODE_PID" >/dev/null 2>&1; then
+      echo "error: temporary node exited prematurely; log:" >&2
+      cat "$NODE_LOG" >&2 || true
+      exit 1
+    fi
+    if [[ -S "$NODE_IPC" ]]; then
+      ipc_ready=1
+      break
+    fi
+    sleep 0.25
+  done
+  if [[ "$ipc_ready" -ne 1 ]]; then
+    echo "error: temporary node IPC socket '$NODE_IPC' did not appear in time" >&2
+    cat "$NODE_LOG" >&2 || true
+    exit 1
+  fi
+  sleep 1
+else
+  if [[ -n "$CONFIG_DIR" ]]; then
+    CONFIG_ARGS=(--config-dir "$CONFIG_DIR")
+  fi
+  if [[ -n "$NODE_CAS_DIR" ]]; then
+    validate_cas_dir_path "$NODE_CAS_DIR"
+  fi
+  if [[ -z "$NODE_LOG" ]]; then
     for candidate in \
       "$HOME/Library/Application Support/orbyn-compute/node.stderr.log" \
       "$HOME/.local/share/orbyn-compute/node.stderr.log"
@@ -228,7 +310,7 @@ wait_for_job() {
   local deadline=$(( $(date +%s) + TIMEOUT_SECS ))
   while true; do
     local state
-    state="$("$BIN" "${CONFIG_ARGS[@]}" --json status "$job_id" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("state",""))')"
+    state="$("$BIN" ${CONFIG_ARGS[@]+"${CONFIG_ARGS[@]}"} --json status "$job_id" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("state",""))')"
     case "$state" in
       completed|failed|cancelled|timed_out)
         echo "$state"
@@ -245,11 +327,26 @@ wait_for_job() {
 
 clear_node_cas() {
   if [[ -n "$NODE_CAS_DIR" ]]; then
+    validate_cas_dir_path "$NODE_CAS_DIR"
     if [[ -d "$NODE_CAS_DIR" ]]; then
-      find "$NODE_CAS_DIR" -maxdepth 1 -type f -delete
+      python3 - "$NODE_CAS_DIR" <<'PY'
+import os
+import re
+import sys
+
+cas_dir = sys.argv[1]
+hex_re = re.compile(r"^[0-9a-f]{64}$")
+with os.scandir(cas_dir) as it:
+    for entry in it:
+        if hex_re.fullmatch(entry.name) and entry.is_file(follow_symlinks=False):
+            os.unlink(entry.path)
+PY
+    fi
+    if [[ "$START_NODE" -eq 1 ]]; then
+      "$BIN" ${CONFIG_ARGS[@]+"${CONFIG_ARGS[@]}"} cache prune --target-free 100TiB >/dev/null
     fi
   else
-    "$BIN" "${CONFIG_ARGS[@]}" cache prune --target-free 100TiB >/dev/null
+    echo "warning: --node-cas-dir not provided and --start-node not set; skipping CAS clear before Run 1" >&2
   fi
 }
 
@@ -263,21 +360,31 @@ run_once() {
 
   echo "[$label] submitting ($MODE)..." >&2
   if [[ "$MODE" == "run" ]]; then
-    "$BIN" "${CONFIG_ARGS[@]}" --json run --sync "$WORK_REPO" --stats-json "$stats_file" -- true >/dev/null
+    "$BIN" ${CONFIG_ARGS[@]+"${CONFIG_ARGS[@]}"} --json run --sync "$WORK_REPO" --stats-json "$stats_file" -- true >/dev/null
+    local job_id
+    job_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("job_id",""))' "$stats_file")"
+    if [[ -z "$job_id" ]]; then
+      echo "error: missing job_id in $stats_file" >&2
+      exit 1
+    fi
+    local final_state
+    final_state="$(wait_for_job "$job_id")"
+    echo "[$label] job=$job_id state=$final_state" >&2
   else
-    "$BIN" "${CONFIG_ARGS[@]}" --json test "$WORK_REPO" --no-cache --stats-json "$stats_file" >/dev/null
+    local test_rc=0
+    "$BIN" ${CONFIG_ARGS[@]+"${CONFIG_ARGS[@]}"} --json test "$WORK_REPO" --no-cache --stats-json "$stats_file" >/dev/null || test_rc=$?
+    if [[ ! -s "$stats_file" ]]; then
+      echo "error: test submission failed (exit=$test_rc) before writing $stats_file" >&2
+      exit "${test_rc:-1}"
+    fi
+    local job_id
+    job_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("job_id",""))' "$stats_file")"
+    if [[ -z "$job_id" ]]; then
+      echo "error: missing job_id in $stats_file" >&2
+      exit 1
+    fi
+    echo "[$label] job=$job_id test_rc=$test_rc" >&2
   fi
-
-  local job_id
-  job_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("job_id",""))' "$stats_file")"
-  if [[ -z "$job_id" ]]; then
-    echo "error: missing job_id in $stats_file" >&2
-    exit 1
-  fi
-
-  local final_state
-  final_state="$(wait_for_job "$job_id")"
-  echo "[$label] job=$job_id state=$final_state" >&2
 
   if [[ -n "$NODE_LOG" && -f "$NODE_LOG" ]]; then
     # Allow brief flush of node tracing stderr after job completion.
@@ -371,6 +478,7 @@ runs = [
     ("run4_warm_50_files", "4. Warm (50 files touched)"),
 ]
 
+ansi_re = re.compile(r"\x1b\[[0-9;]*m")
 kv_re = re.compile(r"([a-z_]+)=([^\s]+)")
 
 def parse_node_events(log_path, job_id):
@@ -378,10 +486,11 @@ def parse_node_events(log_path, job_id):
     if not os.path.exists(log_path):
         return events
     with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
-        for line in fh:
+        for raw_line in fh:
+            line = ansi_re.sub("", raw_line)
             if "compute::sync_stats" not in line and "sync_stats" not in line:
                 continue
-            fields = dict(kv_re.findall(line))
+            fields = {k: v.strip('"') for k, v in kv_re.findall(line)}
             if fields.get("job_id") != job_id:
                 continue
             events.append(fields)

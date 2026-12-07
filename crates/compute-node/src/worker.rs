@@ -530,6 +530,8 @@ impl MaterializeStatsAccumulator {
         }
     }
 
+    /// Records a local CAS hit; `verify_dur` covers digest verification / decryption only
+    /// (local disk read time remains accounted in wall-clock `materialize_ms`).
     pub(crate) fn record_local_hit(&mut self, verify_dur: Duration) {
         self.chunks_needed = self.chunks_needed.saturating_add(1);
         self.chunks_local_hit = self.chunks_local_hit.saturating_add(1);
@@ -2068,9 +2070,9 @@ impl WorkerRuntime {
                 pinned_hashes.push(chunk_digest.blake3_hex.clone());
 
                 let plaintext = if self.cache.contains(&chunk_digest.blake3_hex) {
-                    let (bytes, read_dur, verify_dur) =
+                    let (bytes, _read_dur, verify_dur) =
                         self.cache.get_verified_timed(&chunk_digest.blake3_hex)?;
-                    stats.record_local_hit(read_dur + verify_dur);
+                    stats.record_local_hit(verify_dur);
                     bytes
                 } else if let Some(lan_fetch) = self
                     .try_fetch_chunk_from_lan_with_stats(&chunk_digest.blake3_hex)
@@ -2235,32 +2237,42 @@ impl WorkerRuntime {
             };
 
             let manifest_hex = &parent_ref.output_digest.blake3_hex;
-            let cached_manifest = self.cache.get_raw(manifest_hex).ok().and_then(|raw| {
-                SealedPayload::from_bytes(&raw).ok().and_then(|sealed| {
-                    parent_key
-                        .open_manifest(account_id, scope_job_id, manifest_hex, &sealed)
-                        .ok()
-                })
-            });
+            let cached_manifest = match self.cache.get_raw(manifest_hex) {
+                Ok(raw) => {
+                    let open_start = Instant::now();
+                    match SealedPayload::from_bytes(&raw).ok().and_then(|sealed| {
+                        parent_key
+                            .open_manifest(account_id, scope_job_id, manifest_hex, &sealed)
+                            .ok()
+                    }) {
+                        Some(opened) => {
+                            stats.record_local_hit(open_start.elapsed());
+                            Some(opened)
+                        }
+                        None => None,
+                    }
+                }
+                Err(_) => None,
+            };
 
-            let fetch_start = Instant::now();
             let parent_manifest = if let Some(m) = cached_manifest {
                 m
             } else {
+                let fetch_start = Instant::now();
                 let sealed_bytes = self
                     .cas_transport
                     .get_chunk_scoped(scope_job_id, manifest_hex)
                     .await?;
-                stats.record_hub_fetch(
-                    u64::try_from(sealed_bytes.len()).unwrap_or(u64::MAX),
-                    fetch_start.elapsed(),
-                    Duration::ZERO,
-                );
+                let fetch_dur = fetch_start.elapsed();
                 let dec_start = Instant::now();
                 let sealed = SealedPayload::from_bytes(&sealed_bytes)?;
                 let opened =
                     parent_key.open_manifest(account_id, scope_job_id, manifest_hex, &sealed)?;
-                stats.record_verify_decrypt(dec_start.elapsed());
+                stats.record_hub_fetch(
+                    u64::try_from(sealed_bytes.len()).unwrap_or(u64::MAX),
+                    fetch_dur,
+                    dec_start.elapsed(),
+                );
                 if (sealed_bytes.len() as u64) <= max_storage_bytes {
                     let write_start = Instant::now();
                     let _ = self.cache.put_unverified_blob(
@@ -5730,6 +5742,196 @@ mod tests {
         assert!(captured[0].1.contains("chunks_hub_fetched=3"));
         assert!(!captured[0].1.contains("alpha_secret_name.rs"));
         assert!(!captured[0].1.contains("secret_dir"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stage_parent_outputs_records_hub_miss_and_local_hit_consistently() {
+        let dir = std::env::temp_dir().join(format!("orbyn-parent-stats-{}", Uuid::new_v4()));
+        let cas = Arc::new(MemoryCas::default());
+        let sub_keys = DeviceKeys::generate().expect("sub keys");
+        let worker_keys = DeviceKeys::generate().expect("worker keys");
+        let parent_key = JobKey::generate().expect("parent key");
+        let cur_key = JobKey::generate().expect("cur key");
+
+        let payload = b"parent-artifact-bytes".to_vec();
+        let (parent_manifest, parent_chunks) = build_merkle_manifest(
+            &[ManifestInputFile {
+                path: "out/result.txt",
+                executable: false,
+                data: &payload,
+            }],
+            MAX_CHUNK_BYTES,
+        )
+        .expect("parent manifest");
+        assert_eq!(parent_chunks.len(), 1);
+
+        let sealed_chunk = parent_key
+            .seal_chunk("acct-1", "job-parent", &parent_chunks[0].data)
+            .expect("seal parent chunk");
+        cas.put_chunk_scoped(
+            "job-parent",
+            &parent_chunks[0].digest.blake3_hex,
+            sealed_chunk.payload.to_bytes(),
+        )
+        .await
+        .expect("put chunk");
+
+        let sealed_manifest = parent_key
+            .seal_manifest("acct-1", "job-parent", &parent_manifest)
+            .expect("seal parent manifest");
+        cas.put_chunk_scoped(
+            "job-parent",
+            &parent_manifest.root_blake3_hex,
+            sealed_manifest.to_bytes(),
+        )
+        .await
+        .expect("put manifest");
+
+        let wrapped = wrap_job_key(
+            &sub_keys,
+            &worker_keys.public(),
+            CONTEXT_WRAP_V1,
+            b"job-parent",
+            &parent_key,
+        )
+        .expect("wrap parent key");
+        let wrapped_env = WrappedKeyEnvelope {
+            device_id: "node-1".into(),
+            ephemeral_public: B64.encode(wrapped.ephemeral),
+            ciphertext: B64.encode(wrapped.sealed.to_bytes()),
+            sender_signing_key: B64.encode(sub_keys.public().signing),
+            signature: B64.encode(wrapped.signature),
+        };
+        let parent_refs = [ShardOutputRef {
+            parent_shard_id: "shard-a".into(),
+            output_digest: CasDigest {
+                blake3_hex: parent_manifest.root_blake3_hex.clone(),
+                size_bytes: parent_manifest.total_bytes,
+            },
+            source_job_id: Some("job-parent".into()),
+            source_submitter_device_id: Some("sub-1".into()),
+            source_wrapped_key: Some(wrapped_env),
+        }];
+
+        let w_dir = dir.join("worker");
+        let cache = CasStore::open(w_dir.join("cas")).expect("open cache");
+        let mut pol = crate::policy::default_policy(w_dir.to_string_lossy().into_owned());
+        pol.role = DeviceRole::Node;
+        pol.sharing_enabled = true;
+        pol.ceiling.max_storage_bytes = 100 * 1024 * 1024;
+        let policy = PolicyManager::from_policy(w_dir.join("policy.toml"), pol).expect("policy");
+        let resolver = Arc::new(StaticPeerResolver::from_public_keys([(
+            "sub-1".to_string(),
+            sub_keys.public(),
+        )]));
+        let runtime = WorkerRuntime::new(
+            test_identity(&worker_keys, "https://compute.orbyn.dev"),
+            policy,
+            cache,
+            cas.clone(),
+            resolver,
+            Arc::new(FakeRunner::new(FakeRunPlan::default())),
+            WorkerConfig::default(),
+            w_dir.join("work"),
+        );
+
+        // 1. Cold branch (hub miss for both parent manifest and entry chunk).
+        let ws1 = dir.join("ws1");
+        std::fs::create_dir_all(&ws1).expect("mkdir ws1");
+        let mut pins1 = Vec::new();
+        let mut acc_cold = MaterializeStatsAccumulator::new();
+        runtime
+            .stage_parent_outputs(
+                &worker_keys,
+                "acct-1",
+                "job-cur",
+                &cur_key,
+                &parent_refs,
+                &ws1,
+                100 * 1024 * 1024,
+                &mut pins1,
+                &mut acc_cold,
+            )
+            .await
+            .expect("cold stage_parent_outputs");
+        let cold_stats = acc_cold.finish();
+        assert_eq!(cold_stats.chunks_needed, 2);
+        assert_eq!(cold_stats.chunks_hub_fetched, 2);
+        assert_eq!(cold_stats.chunks_local_hit, 0);
+        assert_eq!(cold_stats.chunks_lan_hit, 0);
+        assert!(cold_stats.bytes_fetched_hub > 0);
+
+        // 2. Warm branch (local cache hit for both parent manifest and entry chunk).
+        let ws2 = dir.join("ws2");
+        std::fs::create_dir_all(&ws2).expect("mkdir ws2");
+        let mut pins2 = Vec::new();
+        let mut acc_warm = MaterializeStatsAccumulator::new();
+        runtime
+            .stage_parent_outputs(
+                &worker_keys,
+                "acct-1",
+                "job-cur",
+                &cur_key,
+                &parent_refs,
+                &ws2,
+                100 * 1024 * 1024,
+                &mut pins2,
+                &mut acc_warm,
+            )
+            .await
+            .expect("warm stage_parent_outputs");
+        let warm_stats = acc_warm.finish();
+        assert_eq!(warm_stats.chunks_needed, cold_stats.chunks_needed);
+        assert_eq!(warm_stats.chunks_needed, 2);
+        assert_eq!(warm_stats.chunks_local_hit, 2);
+        assert_eq!(warm_stats.chunks_hub_fetched, 0);
+        assert_eq!(warm_stats.chunks_lan_hit, 0);
+        assert_eq!(warm_stats.bytes_fetched_hub, 0);
+
+        // 3. Failed open_manifest on hub miss must NOT record a hub fetch.
+        let wrong_key = JobKey::generate().expect("wrong key");
+        let bad_sealed = wrong_key
+            .seal_manifest("acct-1", "job-bad", &parent_manifest)
+            .expect("seal bad");
+        let bad_hex = "a".repeat(64);
+        cas.put_chunk_scoped("job-parent", &bad_hex, bad_sealed.to_bytes())
+            .await
+            .expect("put bad manifest");
+        let bad_refs = [ShardOutputRef {
+            parent_shard_id: "shard-bad".into(),
+            output_digest: CasDigest {
+                blake3_hex: bad_hex,
+                size_bytes: parent_manifest.total_bytes,
+            },
+            source_job_id: Some("job-parent".into()),
+            source_submitter_device_id: Some("sub-1".into()),
+            source_wrapped_key: Some(parent_refs[0].source_wrapped_key.clone().expect("env")),
+        }];
+        let ws3 = dir.join("ws3");
+        std::fs::create_dir_all(&ws3).expect("mkdir ws3");
+        let mut pins3 = Vec::new();
+        let mut acc_bad = MaterializeStatsAccumulator::new();
+        assert!(
+            runtime
+                .stage_parent_outputs(
+                    &worker_keys,
+                    "acct-1",
+                    "job-cur",
+                    &cur_key,
+                    &bad_refs,
+                    &ws3,
+                    100 * 1024 * 1024,
+                    &mut pins3,
+                    &mut acc_bad,
+                )
+                .await
+                .is_err()
+        );
+        let bad_stats = acc_bad.finish();
+        assert_eq!(bad_stats.chunks_needed, 0);
+        assert_eq!(bad_stats.chunks_hub_fetched, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

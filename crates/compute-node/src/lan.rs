@@ -780,8 +780,9 @@ fn stage_lan_manifest(
                 }
                 opened
             } else if cache.contains(&digest.blake3_hex) {
-                let (bytes, read_dur, verify_dur) = cache.get_verified_timed(&digest.blake3_hex)?;
-                stats.record_local_hit(read_dur + verify_dur);
+                let (bytes, _read_dur, verify_dur) =
+                    cache.get_verified_timed(&digest.blake3_hex)?;
+                stats.record_local_hit(verify_dur);
                 bytes
             } else {
                 return Err(NodeError::InvalidInput(format!(

@@ -15,4 +15,12 @@ bytes_fetched_lan: number,
 /**
  * Ciphertext bytes fetched from Compute Hub CAS.
  */
-bytes_fetched_hub: number, fetch_ms: number, verify_decrypt_ms: number, write_ms: number, materialize_ms: number, };
+bytes_fetched_hub: number, fetch_ms: number, 
+/**
+ * Time spent verifying digests and decrypting/opening payloads (excludes local CAS disk reads).
+ */
+verify_decrypt_ms: number, write_ms: number, 
+/**
+ * Total wall-clock shard materialization time (including local CAS disk reads).
+ */
+materialize_ms: number, };

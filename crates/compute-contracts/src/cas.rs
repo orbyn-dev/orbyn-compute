@@ -118,10 +118,12 @@ pub struct MaterializeSyncStats {
     pub bytes_fetched_hub: u64,
     #[ts(type = "number")]
     pub fetch_ms: u64,
+    /// Time spent verifying digests and decrypting/opening payloads (excludes local CAS disk reads).
     #[ts(type = "number")]
     pub verify_decrypt_ms: u64,
     #[ts(type = "number")]
     pub write_ms: u64,
+    /// Total wall-clock shard materialization time (including local CAS disk reads).
     #[ts(type = "number")]
     pub materialize_ms: u64,
 }

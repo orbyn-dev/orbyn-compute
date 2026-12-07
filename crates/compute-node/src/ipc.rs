@@ -1,5 +1,6 @@
 //! Cross-OS local daemon IPC server and client (`0600` Unix socket / Windows Named Pipe).
 
+use std::path::Path;
 use std::sync::Arc;
 
 use chrono::Timelike as _;
@@ -276,12 +277,20 @@ pub async fn handle_ipc_request(req: LocalIpcRequest, state: &DaemonState) -> Lo
                         error: ApiError::new("keystore_error", e.to_string()),
                     };
                 }
-                if let Some(pending_path) = state.keystore.pending_signup_path()
-                    && let Err(e) = FilePendingSignupStore::new(pending_path).clear()
-                {
-                    return LocalIpcResponse::Error {
-                        error: ApiError::new("keystore_error", e.to_string()),
-                    };
+                if let Some(pending_path) = state.keystore.pending_signup_path() {
+                    let config_dir = pending_path.parent().map(Path::to_path_buf);
+                    if let Err(e) = FilePendingSignupStore::new(pending_path).clear() {
+                        return LocalIpcResponse::Error {
+                            error: ApiError::new("keystore_error", e.to_string()),
+                        };
+                    }
+                    if let Some(dir) = config_dir
+                        && let Err(e) = crate::approval::clear_approval_state(&dir)
+                    {
+                        return LocalIpcResponse::Error {
+                            error: ApiError::new("keystore_error", e.to_string()),
+                        };
+                    }
                 }
                 if let Some(w) = state.worker.read().await.as_ref() {
                     w.cancel_all_leases();
@@ -681,6 +690,95 @@ mod tests {
         let _ = srv_task.await;
         #[cfg(unix)]
         let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn n3_logout_forget_keys_clears_approval_state_in_ipc_and_client_ops() {
+        use crate::client::{FileKeyStore, StoredDeviceIdentity};
+        use crate::client_ops::logout_device;
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+        use compute_crypto::DeviceKeys;
+
+        let dir = std::env::temp_dir().join(format!("orbyn-logout-appr-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let keys = DeviceKeys::generate().expect("keys");
+        let id = StoredDeviceIdentity {
+            account_id: "11111111-1111-4111-8111-111111111111".into(),
+            device_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into(),
+            device_name: "dev".into(),
+            email: "u@example.com".into(),
+            engine_url: "https://api.orbyn.dev".into(),
+            hub_url: "https://compute.orbyn.dev".into(),
+            session_token: "tok".into(),
+            device_keys_b64: B64.encode(keys.to_bytes().as_slice()),
+        };
+
+        let seed_files = |cfg: &Path| {
+            FileKeyStore::new(cfg.join("identity.json"))
+                .save(&id)
+                .expect("save id");
+            std::fs::write(cfg.join("pending-signup.json"), b"{}").expect("write pending");
+            std::fs::write(cfg.join("device-trust.json"), b"{}").expect("write trust");
+            std::fs::write(cfg.join("approval-join.json"), b"{}").expect("write join");
+        };
+
+        // 1. Local IPC Logout { forget_keys: true } removes identity, pending-signup, device-trust, approval-join.
+        let ipc_dir = dir.join("ipc");
+        std::fs::create_dir_all(&ipc_dir).expect("mkdir ipc");
+        seed_files(&ipc_dir);
+        let policy = PolicyManager::from_policy(
+            ipc_dir.join("node-policy.toml"),
+            crate::policy::default_policy(ipc_dir.join("cas").to_string_lossy().into_owned()),
+        )
+        .expect("policy");
+        let cache = CasStore::open(ipc_dir.join("cas")).expect("cas");
+        let (shutdown_tx, _) = watch::channel(false);
+        let state = DaemonState {
+            policy,
+            cache,
+            keystore: Arc::new(FileKeyStore::new(ipc_dir.join("identity.json"))),
+            node_status: Arc::new(RwLock::new(NodeStatus::Offline)),
+            docker_available: false,
+            shutdown_tx,
+            worker: Arc::new(RwLock::new(None)),
+            identity_reload: None,
+        };
+        let resp = handle_ipc_request(LocalIpcRequest::Logout { forget_keys: true }, &state).await;
+        assert!(matches!(resp, LocalIpcResponse::Ok { .. }), "{resp:?}");
+        for f in [
+            "identity.json",
+            "pending-signup.json",
+            "device-trust.json",
+            "approval-join.json",
+        ] {
+            assert!(
+                !ipc_dir.join(f).exists(),
+                "{f} must be deleted by IPC logout"
+            );
+        }
+
+        // 2. client_ops::logout_device(..., true) removes the same 4 files even when daemon is offline.
+        let ops_dir = dir.join("ops");
+        std::fs::create_dir_all(&ops_dir).expect("mkdir ops");
+        seed_files(&ops_dir);
+        let unused_ep = ops_dir.join("missing.ipc").to_string_lossy().into_owned();
+        logout_device(&ops_dir, &unused_ep, true)
+            .await
+            .expect("logout_device");
+        for f in [
+            "identity.json",
+            "pending-signup.json",
+            "device-trust.json",
+            "approval-join.json",
+        ] {
+            assert!(
+                !ops_dir.join(f).exists(),
+                "{f} must be deleted by logout_device(..., true)"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

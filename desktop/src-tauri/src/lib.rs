@@ -1086,8 +1086,14 @@ async fn prune_cache(target_free_bytes: Option<u64>) -> Result<PruneCacheResult,
 }
 
 #[tauri::command]
-async fn logout(app: AppHandle, forget_keys: bool) -> Result<Option<String>, String> {
-    let result = logout_device(&default_config_dir(), &default_ipc_endpoint(), forget_keys)
+async fn logout(
+    app: AppHandle,
+    sessions: State<'_, ApproverSessions>,
+    forget_keys: bool,
+) -> Result<Option<String>, String> {
+    let cfg = default_config_dir();
+    sessions.clear_with_cancel(&cfg).await;
+    let result = logout_device(&cfg, &default_ipc_endpoint(), forget_keys)
         .await
         .map_err(|e| e.to_string());
     if result.is_ok() || forget_keys {
@@ -1143,9 +1149,15 @@ async fn sign_up_account(
 }
 
 #[tauri::command]
-async fn verify_account_email(app: AppHandle, code: String) -> Result<AuthSummary, String> {
+async fn verify_account_email(
+    app: AppHandle,
+    sessions: State<'_, ApproverSessions>,
+    code: String,
+) -> Result<AuthSummary, String> {
+    let cfg = default_config_dir();
+    sessions.clear_with_cancel(&cfg).await;
     let code = zeroize::Zeroizing::new(code);
-    let summary = verify_account_email_with_dir(&default_config_dir(), code).await?;
+    let summary = verify_account_email_with_dir(&cfg, code).await?;
     notify_embedded_daemon_identity_changed(&app).await;
     Ok(summary)
 }
@@ -1160,14 +1172,17 @@ async fn resend_verification_email() -> Result<(), String> {
 #[tauri::command]
 async fn sign_in_account(
     app: AppHandle,
+    sessions: State<'_, ApproverSessions>,
     email: String,
     password: String,
     engine_url: String,
     hub_url: String,
     device_name: Option<String>,
 ) -> Result<AuthSummary, String> {
+    let cfg = default_config_dir();
+    sessions.clear_with_cancel(&cfg).await;
     let summary = login_device(
-        &default_config_dir(),
+        &cfg,
         LoginDeviceRequest {
             email,
             password,
@@ -1185,10 +1200,13 @@ async fn sign_in_account(
 #[tauri::command]
 async fn sign_out_account(
     app: AppHandle,
+    sessions: State<'_, ApproverSessions>,
     forget_keys: Option<bool>,
 ) -> Result<Option<String>, String> {
     let forget = forget_keys.unwrap_or(true);
-    let result = logout_device(&default_config_dir(), &default_ipc_endpoint(), forget)
+    let cfg = default_config_dir();
+    sessions.clear_with_cancel(&cfg).await;
+    let result = logout_device(&cfg, &default_ipc_endpoint(), forget)
         .await
         .map_err(|e| e.to_string());
     if result.is_ok() || forget {
@@ -1224,6 +1242,16 @@ async fn create_pairing_code(
 #[derive(Default)]
 struct ApproverSessions {
     sessions: tokio::sync::Mutex<HashMap<String, ApproverSession>>,
+}
+
+impl ApproverSessions {
+    async fn clear_with_cancel(&self, config_dir: &Path) {
+        let drained: Vec<ApproverSession> =
+            self.sessions.lock().await.drain().map(|(_, s)| s).collect();
+        for session in drained {
+            let _ = approval::cancel_device_approval(config_dir, &session).await;
+        }
+    }
 }
 
 #[tauri::command]
@@ -1269,9 +1297,13 @@ async fn start_device_approval(
     let mut session = approval::start_device_approval(&cfg, &device_id)
         .await
         .map_err(|e| e.to_string())?;
-    let view = approval::poll_device_approval(&cfg, &mut session)
-        .await
-        .map_err(|e| e.to_string())?;
+    let view = match approval::poll_device_approval(&cfg, &mut session).await {
+        Ok(view) => view,
+        Err(error) => {
+            let _ = approval::cancel_device_approval(&cfg, &session).await;
+            return Err(error.to_string());
+        }
+    };
     guard.insert(device_id, session);
     Ok(view)
 }

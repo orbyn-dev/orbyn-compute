@@ -123,7 +123,26 @@ describe("DeviceApprovalPanel", () => {
     });
     await user.click(within(row).getByRole("button", { name: "Codes match" }));
     expect(api.confirmDeviceApproval).toHaveBeenCalledWith(pendingDevice.id);
-    expect(await screen.findByText(/Approved. Confirm the code on linux-gpu-box/)).toBeInTheDocument();
+    const statusNote = await screen.findByRole("status");
+    expect(statusNote).toHaveTextContent(/Approved. Confirm the code on linux-gpu-box/);
+  });
+
+  it("uses wrapping approval layout classes and non-settings-card padding", async () => {
+    const api = makeMockBridge();
+    vi.mocked(api.listAccountDevices).mockResolvedValue({
+      this_device_trusted: true,
+      devices: [pendingDevice],
+    });
+    render(<DeviceApprovalPanel bridgeApi={api} />);
+    const card = await screen.findByLabelText("Pending devices");
+    expect(card).toHaveClass("card", "approval-card");
+    expect(card).not.toHaveClass("settings-card");
+
+    const row = screen.getByLabelText("Device linux-gpu-box");
+    expect(row).toHaveClass("approval-row");
+    const approveBtn = within(row).getByRole("button", { name: "Approve" });
+    expect(approveBtn.parentElement).toHaveClass("approval-actions");
+    expect(approveBtn.parentElement?.tagName).toBe("DIV");
   });
 
   it("cancels an approval when the codes differ and denies a device", async () => {

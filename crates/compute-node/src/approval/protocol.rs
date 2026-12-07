@@ -279,8 +279,9 @@ pub fn removal_message(
 
 /// Whether an approval made at `created_at` is still usable at `now_secs` (`pairing.rs::fresh`).
 fn fresh(created_at: i64, now_secs: i64) -> bool {
-    let age = now_secs - created_at;
-    (-CLOCK_SLACK_SECS..=APPROVAL_MAX_AGE_SECS).contains(&age)
+    now_secs
+        .checked_sub(created_at)
+        .is_some_and(|age| (-CLOCK_SLACK_SECS..=APPROVAL_MAX_AGE_SECS).contains(&age))
 }
 
 fn fixed32(text: Option<&str>) -> Result<[u8; 32], NodeError> {
@@ -436,6 +437,7 @@ pub struct ApproverSession {
     device_name: String,
     nonce: Zeroizing<[u8; 32]>,
     device_nonce: Option<[u8; 32]>,
+    reveal_sent: bool,
     /// RFC 3339, as the server last said.
     pub expires_at: Option<String>,
 }
@@ -502,6 +504,7 @@ impl ApproverSession {
                 device_name: device.name.trim().to_owned(),
                 nonce,
                 device_nonce: None,
+                reveal_sent: false,
                 expires_at: None,
             },
             create,
@@ -522,6 +525,23 @@ impl ApproverSession {
 
     pub fn revealed(&self) -> bool {
         self.device_nonce.is_some()
+    }
+
+    /// Whether this device's nonce has been accepted by the server.
+    pub fn is_reveal_sent(&self) -> bool {
+        self.reveal_sent
+    }
+
+    /// Marks this device's nonce reveal as accepted by the server.
+    pub fn mark_reveal_sent(&mut self) {
+        self.reveal_sent = true;
+    }
+
+    /// Returns the reveal body (`approver_nonce`) for `POST /v1/devices/approvals/{id}/reveal`.
+    pub fn reveal_body(&self) -> ApprovalNonce {
+        ApprovalNonce {
+            nonce: b64(self.nonce.as_slice()),
+        }
     }
 
     /// The new device's key fingerprint this approval is bound to.
@@ -741,6 +761,13 @@ impl JoinedApproval {
     pub fn sas(&self, view: &PendingApproval) -> Result<String, NodeError> {
         let (pairing, approver_nonce, nonce) = self.check(view)?;
         Ok(pairing.sas(&approver_nonce, &nonce))
+    }
+
+    /// Returns the saved nonce body to (re)send to `POST /v1/devices/approvals/{id}/nonce`.
+    pub fn nonce_body(&self) -> ApprovalNonce {
+        ApprovalNonce {
+            nonce: self.nonce.clone(),
+        }
     }
 
     /// Step 5, only after the person confirmed the digits match (or typed the approver's digits

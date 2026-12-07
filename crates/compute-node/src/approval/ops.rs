@@ -325,6 +325,48 @@ pub fn clear_approval_state(config_dir: &Path) -> Result<(), NodeError> {
     remove_restricted_json_file(&join_path(config_dir), "remove approval-join.json")
 }
 
+/// Sends the new device's nonce to `POST /v1/devices/approvals/{id}/nonce`, treating `409`
+/// idempotently if `current()` already holds the same `device_nonce`.
+async fn send_device_nonce(
+    session: &Session,
+    id: &str,
+    nonce: &ApprovalNonce,
+) -> Result<(), NodeError> {
+    let path = approval_path(id, Some("nonce"))?;
+    let body = serde_json::to_vec(nonce)?;
+    match session.send_empty(Method::POST, &path, Some(body)).await {
+        Ok(()) => Ok(()),
+        Err(NodeError::Server { status: 409, .. }) => {
+            let held = session.current().await?.approval.is_some_and(|v| {
+                v.id == id && v.device_nonce.as_deref() == Some(nonce.nonce.as_str())
+            });
+            if held {
+                Ok(())
+            } else {
+                Err(NodeError::Server {
+                    status: 409,
+                    code: "conflict".into(),
+                    message: "approval already holds a different device nonce".into(),
+                })
+            }
+        }
+        Err(other) => Err(other),
+    }
+}
+
+fn ensure_this_device_trusted(list: &EngineDeviceList, this_id: &str) -> Result<(), NodeError> {
+    if !list
+        .devices
+        .iter()
+        .any(|d| d.id == this_id && d.is_trusted())
+    {
+        return Err(NodeError::InvalidInput(
+            "this device must be trusted to approve or deny devices".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// The new device's state and the joined approval, if any, after joining a fresh one.
 async fn advance(
     session: &Session,
@@ -350,6 +392,11 @@ async fn advance(
     status.expires_at = Some(view.expires_at.clone());
     let joined = match load_joined(&session.config_dir).await? {
         Some(joined) if joined.approval_id == view.id && joined.device_id == status.device_id => {
+            if view.device_nonce.is_none() {
+                send_device_nonce(session, &view.id, &joined.nonce_body()).await?;
+                status.phase = DevicePhase::Waiting;
+                return Ok((status, None));
+            }
             joined
         }
         _ if view.device_nonce.is_none() => {
@@ -362,13 +409,7 @@ async fn advance(
                 Some(session.descriptor()),
             )?;
             save_joined(&session.config_dir, &joined).await?;
-            session
-                .send_empty(
-                    Method::POST,
-                    &approval_path(&view.id, Some("nonce"))?,
-                    Some(serde_json::to_vec(&nonce)?),
-                )
-                .await?;
+            send_device_nonce(session, &view.id, &nonce).await?;
             status.phase = DevicePhase::Waiting;
             return Ok((status, None));
         }
@@ -475,6 +516,7 @@ pub async fn start_device_approval(
     uuid_bytes(device_id)?;
     let mut session = Session::load(config_dir).await?;
     let (list, _) = session.verified_devices().await?;
+    ensure_this_device_trusted(&list, &session.identity.device_id)?;
     let device = list
         .devices
         .iter()
@@ -522,17 +564,22 @@ pub async fn poll_device_approval(
     let id = approver.approval_id().to_owned();
     let view = session.approval(&id).await?;
     approver.expires_at = Some(view.expires_at.clone());
-    if view.device_nonce.is_none() || approver.revealed() {
+    if view.device_nonce.is_none() {
         return Ok(approver_view(approver));
     }
-    let reveal = match approver.reveal(&view) {
-        Ok(reveal) => reveal,
-        Err(error) => {
-            session.cancel_quietly(&id).await;
-            return Err(error);
+    if !approver.revealed()
+        && let Err(error) = approver.reveal(&view)
+    {
+        session.cancel_quietly(&id).await;
+        return Err(error);
+    }
+    if !approver.is_reveal_sent() {
+        let reveal = approver.reveal_body();
+        if view.approver_nonce.as_deref() != Some(reveal.nonce.as_str()) {
+            send_reveal(&session, &id, &reveal).await?;
         }
-    };
-    send_reveal(&session, &id, &reveal).await?;
+        approver.mark_reveal_sent();
+    }
     Ok(approver_view(approver))
 }
 
@@ -574,7 +621,8 @@ pub async fn confirm_device_approval(
     approver: ApproverSession,
 ) -> Result<(), NodeError> {
     let mut session = Session::load(config_dir).await?;
-    let (_, trusted) = session.verified_devices().await?;
+    let (list, trusted) = session.verified_devices().await?;
+    ensure_this_device_trusted(&list, &session.identity.device_id)?;
     let id = approver.approval_id().to_owned();
     let confirm = approver.confirm(&session.trust, &session.keys, &trusted)?;
     session
@@ -607,6 +655,7 @@ pub async fn deny_device(config_dir: &Path, device_id: &str) -> Result<(), NodeE
     uuid_bytes(device_id)?;
     let mut session = Session::load(config_dir).await?;
     let (list, _) = session.verified_devices().await?;
+    ensure_this_device_trusted(&list, &session.identity.device_id)?;
     let device = list
         .devices
         .iter()
@@ -631,4 +680,403 @@ pub async fn deny_device(config_dir: &Path, device_id: &str) -> Result<(), NodeE
             }
             other => other,
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    use axum::extract::{Path as AxumPath, State};
+    use axum::http::StatusCode;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+    use tokio::net::TcpListener;
+
+    use super::super::protocol::test_support::start_with;
+    use super::super::wire::CreateApproval;
+
+    const ACCT_ID: &str = "11111111-1111-4111-8111-111111111111";
+    const APP_ID: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const DEV_ID: &str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+    const APPR_UUID: &str = "0b6f6e2e-7d1a-4c3b-9a8e-1f2d3c4b5a69";
+
+    #[derive(Clone)]
+    struct MockEngineState {
+        approver_trusted: bool,
+        approver_dev: EngineDevice,
+        pending_dev: EngineDevice,
+        approval: Arc<Mutex<Option<PendingApproval>>>,
+        fail_nonce_attempts: Arc<Mutex<usize>>,
+        nonce_calls: Arc<Mutex<Vec<String>>>,
+        conflict_nonce_after_accept: bool,
+        fail_reveal_attempts: Arc<Mutex<usize>>,
+        reveal_calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    fn write_test_identity(dir: &Path, device_id: &str, keys: &DeviceKeys, engine_url: &str) {
+        std::fs::create_dir_all(dir).expect("mkdir");
+        let id = StoredDeviceIdentity {
+            account_id: ACCT_ID.into(),
+            device_id: device_id.into(),
+            device_name: "test-dev".into(),
+            email: "u@example.com".into(),
+            engine_url: engine_url.into(),
+            hub_url: "https://compute.orbyn.dev".into(),
+            session_token: "tok".into(),
+            device_keys_b64: B64.encode(keys.to_bytes().as_slice()),
+        };
+        FileKeyStore::new(dir.join("identity.json"))
+            .save(&id)
+            .expect("save identity");
+    }
+
+    fn make_engine_device(id: &str, keys: &DeviceKeys, state: &str) -> EngineDevice {
+        let p = keys.public();
+        EngineDevice {
+            id: id.into(),
+            name: id.into(),
+            platform: "linux".into(),
+            app: Some("compute".into()),
+            state: state.into(),
+            signing_key: B64.encode(p.signing),
+            agreement_key: B64.encode(p.agreement),
+            created_at: "2026-12-07T00:00:00Z".into(),
+            approved_by: None,
+            approval_signature: None,
+            approval_id: None,
+            approval_created_at: None,
+            approval_endorsement_hash: None,
+            current: false,
+        }
+    }
+
+    async fn spawn_mock_engine(state: MockEngineState) -> String {
+        let app = Router::new()
+            .route(
+                "/v1/devices",
+                get(|State(st): State<MockEngineState>| async move {
+                    let mut app_dev = st.approver_dev.clone();
+                    app_dev.state = if st.approver_trusted {
+                        "trusted".into()
+                    } else {
+                        "pending".into()
+                    };
+                    app_dev.current = true;
+                    Json(EngineDeviceList {
+                        devices: vec![app_dev, st.pending_dev.clone()],
+                        removals: Vec::new(),
+                    })
+                }),
+            )
+            .route(
+                "/v1/devices/current",
+                get(|State(st): State<MockEngineState>| async move {
+                    let mut dev = st.pending_dev.clone();
+                    dev.current = true;
+                    Json(CurrentDevice {
+                        device: dev,
+                        approval: st.approval.lock().expect("lock").clone(),
+                    })
+                }),
+            )
+            .route(
+                "/v1/devices/approvals",
+                post(|State(st): State<MockEngineState>, Json(body): Json<CreateApproval>| async move {
+                    let app_pub = st.approver_dev.clone();
+                    let dev_pub = st.pending_dev.clone();
+                    let view = PendingApproval {
+                        id: body.approval_id.clone(),
+                        device_id: body.device_id,
+                        approver_id: st.approver_dev.id.clone(),
+                        device_signing_key: dev_pub.signing_key,
+                        device_agreement_key: dev_pub.agreement_key,
+                        approver_signing_key: app_pub.signing_key,
+                        approver_agreement_key: app_pub.agreement_key,
+                        created_at: body.created_at,
+                        commitment: body.commitment,
+                        approver_nonce: None,
+                        device_nonce: None,
+                        signature: None,
+                        endorsement: None,
+                        expires_at: "2099-01-01T00:00:00Z".into(),
+                    };
+                    *st.approval.lock().expect("lock") = Some(view);
+                    (
+                        StatusCode::CREATED,
+                        Json(ApprovalCreated {
+                            id: body.approval_id,
+                            expires_at: "2099-01-01T00:00:00Z".into(),
+                        }),
+                    )
+                }),
+            )
+            .route(
+                "/v1/devices/approvals/{id}",
+                get(|State(st): State<MockEngineState>, AxumPath(_id): AxumPath<String>| async move {
+                    match st.approval.lock().expect("lock").clone() {
+                        Some(v) => (StatusCode::OK, Json(v)).into_response(),
+                        None => StatusCode::NOT_FOUND.into_response(),
+                    }
+                }),
+            )
+            .route(
+                "/v1/devices/approvals/{id}/nonce",
+                post(
+                    |State(st): State<MockEngineState>,
+                     AxumPath(_id): AxumPath<String>,
+                     Json(body): Json<ApprovalNonce>| async move {
+                        st.nonce_calls.lock().expect("lock").push(body.nonce.clone());
+                        let mut rem = st.fail_nonce_attempts.lock().expect("lock");
+                        if *rem > 0 {
+                            *rem -= 1;
+                            return StatusCode::INTERNAL_SERVER_ERROR;
+                        }
+                        let mut guard = st.approval.lock().expect("lock");
+                        if let Some(ref mut view) = *guard {
+                            view.device_nonce = Some(body.nonce);
+                        }
+                        if st.conflict_nonce_after_accept {
+                            StatusCode::CONFLICT
+                        } else {
+                            StatusCode::NO_CONTENT
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/v1/devices/approvals/{id}/reveal",
+                post(
+                    |State(st): State<MockEngineState>,
+                     AxumPath(_id): AxumPath<String>,
+                     Json(body): Json<ApprovalNonce>| async move {
+                        st.reveal_calls.lock().expect("lock").push(body.nonce.clone());
+                        let mut rem = st.fail_reveal_attempts.lock().expect("lock");
+                        if *rem > 0 {
+                            *rem -= 1;
+                            return StatusCode::INTERNAL_SERVER_ERROR;
+                        }
+                        if let Some(ref mut view) = *st.approval.lock().expect("lock") {
+                            view.approver_nonce = Some(body.nonce);
+                        }
+                        StatusCode::NO_CONTENT
+                    },
+                ),
+            )
+            .with_state(state);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    use axum::response::IntoResponse;
+
+    #[tokio::test]
+    async fn m1_advance_resends_saved_nonce_after_transient_post_failure() {
+        let dir = std::env::temp_dir().join(format!("orbyn-m1-nonce-{}", uuid::Uuid::new_v4()));
+        let app_keys = DeviceKeys::generate().expect("app keys");
+        let dev_keys = DeviceKeys::generate().expect("dev keys");
+        let app_dev = make_engine_device(APP_ID, &app_keys, "trusted");
+        let pending_dev = make_engine_device(DEV_ID, &dev_keys, "pending");
+        let trust_a = TrustState::new(ACCT_ID, APP_ID, app_keys.public()).expect("trust_a");
+        let (_approver, create) = start_with(
+            &trust_a,
+            &app_keys,
+            &pending_dev,
+            now_secs(),
+            [0x55; 32],
+            APPR_UUID,
+        )
+        .expect("start_with");
+
+        let init_view = PendingApproval {
+            id: create.approval_id,
+            device_id: DEV_ID.into(),
+            approver_id: APP_ID.into(),
+            device_signing_key: pending_dev.signing_key.clone(),
+            device_agreement_key: pending_dev.agreement_key.clone(),
+            approver_signing_key: app_dev.signing_key.clone(),
+            approver_agreement_key: app_dev.agreement_key.clone(),
+            created_at: create.created_at,
+            commitment: create.commitment,
+            approver_nonce: None,
+            device_nonce: None,
+            signature: None,
+            endorsement: None,
+            expires_at: "2099-01-01T00:00:00Z".into(),
+        };
+
+        let state = MockEngineState {
+            approver_trusted: true,
+            approver_dev: app_dev,
+            pending_dev,
+            approval: Arc::new(Mutex::new(Some(init_view))),
+            fail_nonce_attempts: Arc::new(Mutex::new(1)),
+            nonce_calls: Arc::new(Mutex::new(Vec::new())),
+            conflict_nonce_after_accept: false,
+            fail_reveal_attempts: Arc::new(Mutex::new(0)),
+            reveal_calls: Arc::new(Mutex::new(Vec::new())),
+        };
+        let url = spawn_mock_engine(state.clone()).await;
+        write_test_identity(&dir, DEV_ID, &dev_keys, &url);
+
+        // 1. First poll saves approval-join.json, then POST /nonce fails with 500.
+        let err = device_approval_status(&dir)
+            .await
+            .expect_err("first POST /nonce fails transiently");
+        assert!(matches!(err, NodeError::Server { status: 500, .. }));
+        assert!(dir.join(JOIN_FILE).exists());
+
+        // 2. Second poll sees device_nonce is still None, resends the SAME saved nonce, and enters Waiting.
+        let status = device_approval_status(&dir)
+            .await
+            .expect("retry resends saved nonce");
+        assert_eq!(status.phase, DevicePhase::Waiting);
+        let sent = state.nonce_calls.lock().expect("lock").clone();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0], sent[1]);
+
+        // 3. Even if a retry returns 409 because the server already saved the nonce, idempotency check succeeds.
+        {
+            let mut guard = state.approval.lock().expect("lock");
+            if let Some(ref mut v) = *guard {
+                v.device_nonce = None;
+            }
+        }
+        let state_409 = MockEngineState {
+            conflict_nonce_after_accept: true,
+            ..state.clone()
+        };
+        let url_409 = spawn_mock_engine(state_409).await;
+        write_test_identity(&dir, DEV_ID, &dev_keys, &url_409);
+        let status_409 = device_approval_status(&dir)
+            .await
+            .expect("409 with same nonce held recovers cleanly");
+        assert_eq!(status_409.phase, DevicePhase::Waiting);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn m2_poll_retries_reveal_after_transient_send_reveal_failure() {
+        let dir = std::env::temp_dir().join(format!("orbyn-m2-reveal-{}", uuid::Uuid::new_v4()));
+        let app_keys = DeviceKeys::generate().expect("app keys");
+        let dev_keys = DeviceKeys::generate().expect("dev keys");
+        let app_dev = make_engine_device(APP_ID, &app_keys, "trusted");
+        let pending_dev = make_engine_device(DEV_ID, &dev_keys, "pending");
+
+        // Fail send_reveal on the first poll_device_approval call.
+        let state = MockEngineState {
+            approver_trusted: true,
+            approver_dev: app_dev,
+            pending_dev,
+            approval: Arc::new(Mutex::new(None)),
+            fail_nonce_attempts: Arc::new(Mutex::new(0)),
+            nonce_calls: Arc::new(Mutex::new(Vec::new())),
+            conflict_nonce_after_accept: false,
+            fail_reveal_attempts: Arc::new(Mutex::new(1)),
+            reveal_calls: Arc::new(Mutex::new(Vec::new())),
+        };
+        let url = spawn_mock_engine(state.clone()).await;
+        write_test_identity(&dir, APP_ID, &app_keys, &url);
+
+        let mut approver = start_device_approval(&dir, DEV_ID)
+            .await
+            .expect("start_device_approval");
+
+        // Simulate new device having posted its device_nonce.
+        {
+            let mut guard = state.approval.lock().expect("lock");
+            if let Some(ref mut v) = *guard {
+                v.device_nonce = Some(B64.encode([0x33; 32]));
+            }
+        }
+
+        // First poll fails during send_reveal -> must return Err (never short-circuit to compare).
+        let err = poll_device_approval(&dir, &mut approver)
+            .await
+            .expect_err("transient send_reveal failure must surface");
+        assert!(matches!(err, NodeError::Server { status: 500, .. }));
+        assert!(!approver.is_reveal_sent());
+        assert_eq!(state.reveal_calls.lock().expect("lock").len(), 1);
+
+        // Next poll retries send_reveal, succeeds, and transitions to compare.
+        let view = poll_device_approval(&dir, &mut approver)
+            .await
+            .expect("retry poll succeeds");
+        assert_eq!(view.phase, "compare");
+        assert!(view.sas.is_some());
+        assert!(approver.is_reveal_sent());
+        assert_eq!(state.reveal_calls.lock().expect("lock").len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn n2_store_and_session_reject_bad_revoked_id_and_untrusted_approver() {
+        let dir = std::env::temp_dir().join(format!("orbyn-n2-check-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let app_keys = DeviceKeys::generate().expect("app keys");
+        let dev_keys = DeviceKeys::generate().expect("dev keys");
+
+        // 1. FileTrustStore::load_or_new rejects non-UUID key in `revoked`.
+        let bad_trust = serde_json::json!({
+            "version": 1,
+            "account_id": ACCT_ID,
+            "device_id": APP_ID,
+            "pinned": {},
+            "revoked": {
+                "not-a-uuid": {
+                    "signing_key": B64.encode(dev_keys.public().signing),
+                    "agreement_key": B64.encode(dev_keys.public().agreement),
+                }
+            },
+            "removal_sequence": 0
+        });
+        std::fs::write(
+            dir.join("device-trust.json"),
+            serde_json::to_vec(&bad_trust).expect("ser"),
+        )
+        .expect("write trust");
+        let store = FileTrustStore::in_config_dir(&dir);
+        let load_err = store
+            .load_or_new(ACCT_ID, APP_ID, app_keys.public())
+            .expect_err("non-uuid in revoked must fail");
+        assert!(matches!(load_err, NodeError::InvalidInput(_)));
+        let _ = store.clear();
+
+        // 2. Untrusted approver cannot start approval or deny a pending device.
+        let app_dev = make_engine_device(APP_ID, &app_keys, "pending");
+        let pending_dev = make_engine_device(DEV_ID, &dev_keys, "pending");
+        let state = MockEngineState {
+            approver_trusted: false,
+            approver_dev: app_dev,
+            pending_dev,
+            approval: Arc::new(Mutex::new(None)),
+            fail_nonce_attempts: Arc::new(Mutex::new(0)),
+            nonce_calls: Arc::new(Mutex::new(Vec::new())),
+            conflict_nonce_after_accept: false,
+            fail_reveal_attempts: Arc::new(Mutex::new(0)),
+            reveal_calls: Arc::new(Mutex::new(Vec::new())),
+        };
+        let url = spawn_mock_engine(state).await;
+        write_test_identity(&dir, APP_ID, &app_keys, &url);
+
+        let err_start = start_device_approval(&dir, DEV_ID)
+            .await
+            .expect_err("untrusted approver must be rejected");
+        assert!(matches!(err_start, NodeError::InvalidInput(_)));
+        let err_deny = deny_device(&dir, DEV_ID)
+            .await
+            .expect_err("untrusted denier must be rejected");
+        assert!(matches!(err_deny, NodeError::InvalidInput(_)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -522,6 +522,7 @@ impl FileTrustStore {
             state.pinned.insert(id.clone(), (public, k.parent.clone()));
         }
         for (id, k) in &file.revoked {
+            uuid_bytes(id)?;
             state.revoked.insert(id.clone(), parse(k)?);
         }
         state.removal_sequence = file.removal_sequence.min(MAX_REMOVAL_SEQUENCE);

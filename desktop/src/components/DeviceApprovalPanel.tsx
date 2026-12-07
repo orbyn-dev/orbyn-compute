@@ -114,7 +114,7 @@ export function DeviceApprovalPanel({
           <b>Waiting for approval</b>
           <span>{detail}</span>
         </div>
-        <div className="card settings-card" aria-label="Device approval">
+        <div className="card approval-card" aria-label="Device approval">
           <div className="pair-code-head">
             {code ? (
               <code className="mono pair-code-value" aria-label="Approval code">
@@ -185,7 +185,7 @@ export function DeviceApprovalPanel({
         <b>Pending Devices</b>
         <span>Compare the 6-digit code on both screens</span>
       </div>
-      <div className="card settings-card" aria-label="Pending devices">
+      <div className="card approval-card" aria-label="Pending devices">
         {devices.length === 0 ? (
           <div className="pair-code-head">
             <span className="t3">No devices waiting</span>
@@ -203,12 +203,16 @@ export function DeviceApprovalPanel({
           devices.map((device) => {
             const active = approval?.device_id === device.id ? approval : null;
             return (
-              <div key={device.id} className="kv settings-row" aria-label={`Device ${device.name}`}>
+              <div
+                key={device.id}
+                className="kv settings-row approval-row"
+                aria-label={`Device ${device.name}`}
+              >
                 <span>
                   {device.name}{" "}
                   <span className="t3 mono">{device.platform}</span>
                 </span>
-                <b style={{ display: "inline-flex", alignItems: "center", gap: "var(--sp-8)" }}>
+                <div className="approval-actions">
                   {active?.phase === "compare" ? (
                     <>
                       <code className="mono pair-code-value" aria-label="Approval code">
@@ -290,7 +294,7 @@ export function DeviceApprovalPanel({
                       </button>
                     </>
                   )}
-                </b>
+                </div>
               </div>
             );
           })
@@ -300,7 +304,11 @@ export function DeviceApprovalPanel({
             Key fingerprint <code className="mono">{approval.fingerprint}</code>
           </p>
         )}
-        {note && <p className="inline-note">{note}</p>}
+        {note && (
+          <p className="inline-note" role="status">
+            {note}
+          </p>
+        )}
         {errorLine}
       </div>
     </>

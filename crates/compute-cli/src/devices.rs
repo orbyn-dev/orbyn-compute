@@ -110,6 +110,24 @@ pub async fn list(config_dir: &Path, json: bool) -> CliResult<()> {
     }
 }
 
+/// Resolves non-interactive `--yes --sas` confirmation before prompting on a TTY.
+/// Returns `Ok(Some(true))` on match, `Ok(Some(false))` on mismatch (caller cancels), `Ok(None)` when
+/// interactive, or `Err` when `--yes` is used without `--sas`.
+fn check_non_interactive_sas(
+    typed: Option<&str>,
+    yes: bool,
+    code: &str,
+    prompt_hint: &str,
+) -> CliResult<Option<bool>> {
+    if !yes {
+        return Ok(None);
+    }
+    let Some(given) = typed else {
+        return Err(prompt_hint.into());
+    };
+    Ok(Some(given == code))
+}
+
 pub async fn status(config_dir: &Path, json: bool, args: DeviceStatusArgs) -> CliResult<()> {
     let started = Instant::now();
     let mut shown: Option<String> = None;
@@ -127,27 +145,25 @@ pub async fn status(config_dir: &Path, json: bool, args: DeviceStatusArgs) -> Cl
     }
     if status.phase == DevicePhase::Confirm {
         let code = status.sas.clone().unwrap_or_default();
-        if args.yes {
-            if args.sas.as_deref() != Some(code.as_str()) {
+        let hint =
+            "confirm in a terminal, or pass --sas <CODE> --yes with the trusted device's code";
+        match check_non_interactive_sas(args.sas.as_deref(), args.yes, &code, hint)? {
+            Some(true) => status = accept_device_approval(config_dir, args.sas.as_deref()).await?,
+            Some(false) => {
                 reject_device_approval(config_dir).await?;
                 return Err("the codes differ; the approval was cancelled".into());
             }
-            status = accept_device_approval(config_dir, args.sas.as_deref()).await?;
-        } else {
-            if !json {
-                eprintln!("{}", format_status_human(&status));
-            }
-            match ask(&format!("Does the trusted device show {}?", spaced(&code)))? {
-                Some(true) => status = accept_device_approval(config_dir, None).await?,
-                Some(false) => {
-                    reject_device_approval(config_dir).await?;
-                    return Err("the codes differ; the approval was cancelled".into());
+            None => {
+                if !json {
+                    eprintln!("{}", format_status_human(&status));
                 }
-                None => {
-                    return Err(
-                        "confirm in a terminal, or pass --sas <CODE> --yes with the trusted device's code"
-                            .into(),
-                    );
+                match ask(&format!("Does the trusted device show {}?", spaced(&code)))? {
+                    Some(true) => status = accept_device_approval(config_dir, None).await?,
+                    Some(false) => {
+                        reject_device_approval(config_dir).await?;
+                        return Err("the codes differ; the approval was cancelled".into());
+                    }
+                    None => return Err(hint.into()),
                 }
             }
         }
@@ -190,10 +206,11 @@ pub async fn approve(config_dir: &Path, json: bool, args: DeviceApproveArgs) -> 
     };
     let code = view.sas.clone().unwrap_or_default();
     eprintln!("{}", approver_human(&view));
-    let matched = match (args.sas.as_deref(), args.yes) {
-        (Some(typed), _) if typed != code => false,
-        (Some(_), true) => true,
-        _ => match ask(&format!(
+    let hint = "confirm in a terminal, or pass --sas <CODE> --yes with the new device's code";
+    let matched = match check_non_interactive_sas(args.sas.as_deref(), args.yes, &code, hint)? {
+        Some(ans) => ans,
+        None if args.sas.as_deref().is_some_and(|typed| typed != code) => false,
+        None => match ask(&format!(
             "Does {} show {}?",
             approver.device_name(),
             spaced(&code)
@@ -201,10 +218,7 @@ pub async fn approve(config_dir: &Path, json: bool, args: DeviceApproveArgs) -> 
             Some(answer) => answer,
             None => {
                 let _ = cancel_device_approval(config_dir, &approver).await;
-                return Err(
-                    "confirm in a terminal, or pass --sas <CODE> --yes with the new device's code"
-                        .into(),
-                );
+                return Err(hint.into());
             }
         },
     };
@@ -283,5 +297,27 @@ mod tests {
         let text = format_devices_human(&view);
         assert!(text.contains("this device"));
         assert!(text.contains("devices approve <ID>"));
+    }
+
+    #[test]
+    fn non_interactive_yes_requires_and_matches_sas_code() {
+        let hint = "pass --sas";
+        assert!(check_non_interactive_sas(None, true, "482913", hint).is_err());
+        assert_eq!(
+            check_non_interactive_sas(Some("000000"), true, "482913", hint).expect("mismatch"),
+            Some(false)
+        );
+        assert_eq!(
+            check_non_interactive_sas(Some("bad"), true, "482913", hint).expect("bad"),
+            Some(false)
+        );
+        assert_eq!(
+            check_non_interactive_sas(Some("482913"), true, "482913", hint).expect("match"),
+            Some(true)
+        );
+        assert_eq!(
+            check_non_interactive_sas(None, false, "482913", hint).expect("interactive"),
+            None
+        );
     }
 }

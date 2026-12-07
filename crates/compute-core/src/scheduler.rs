@@ -992,8 +992,33 @@ mod tests {
 
         // v1 job still runs on legacy v1 nodes as well as v2 nodes.
         let v1_job = base_job(vec!["a-v1-legacy", "c-v2-capable"]);
-        let picked_v1 =
-            select_node(&v1_job, &v1_job.shards[0], &[v1_legacy, v2_node]).expect("picks v1");
+        let picked_v1 = select_node(&v1_job, &v1_job.shards[0], &[v1_legacy, v2_node.clone()])
+            .expect("picks v1");
         assert_eq!(picked_v1.device_id, "a-v1-legacy");
+
+        // v3 job excludes v1/v2 nodes and uses top-level subtree object_id affinity in cache_affinity_digests.
+        let mut v3_node_cold = ready_node("d-v3-cold", PolitenessMode::Dedicated);
+        v3_node_cold.capabilities.supported_manifest_versions = vec![1, 2, 3];
+        let subtree_oid = "f".repeat(64);
+        let mut v3_node_warm = ready_node("e-v3-warm", PolitenessMode::Shared);
+        v3_node_warm.capabilities.supported_manifest_versions = vec![1, 2, 3];
+        v3_node_warm.capabilities.warm_cas_digests = vec![subtree_oid.clone()];
+
+        let mut v3_job = base_job(vec!["c-v2-capable", "d-v3-cold", "e-v3-warm"]);
+        v3_job.manifest_version = 3;
+        v3_job.shards[0].constraints.cache_affinity_digests = vec![subtree_oid];
+
+        assert!(matches!(
+            admit_job(&v3_job, &[v2_node.clone()]),
+            Err(AdmissionError::NoCapableNode { .. })
+        ));
+        let picked_v3 = select_node(
+            &v3_job,
+            &v3_job.shards[0],
+            &[v2_node, v3_node_cold, v3_node_warm],
+        )
+        .expect("picks warm v3 node");
+        assert_eq!(picked_v3.device_id, "e-v3-warm");
+        assert!(picked_v3.warm_cache_hit);
     }
 }

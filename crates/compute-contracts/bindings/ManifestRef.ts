@@ -2,15 +2,19 @@
 import type { CasDigest } from "./CasDigest";
 
 /**
- * Versioned manifest reference carried on v2 [`crate::SubmitJobRequest`]s instead of an inline
- * [`MerkleManifest`].
+ * Versioned manifest reference carried on v2/v3 [`crate::SubmitJobRequest`]s instead of an
+ * inline [`MerkleManifest`].
  */
 export type ManifestRef = { 
 /**
- * Manifest format version (`2` for CAS-stored [`TreeObject`] hierarchy).
+ * Manifest format version (`2` = job-scoped CAS [`TreeObject`], `3` = account-scoped v3 objects).
  */
 version: number, 
 /**
- * Domain-separated digest (`orbyn/compute/tree/v1`) of the root [`TreeObject`] in CAS.
+ * Root tree digest (v2 domain-separated SHA/BLAKE3; v3 account-scoped `root_object_id`).
  */
-root_tree: CasDigest, };
+root_tree: CasDigest, 
+/**
+ * Base64url-encoded `RootCap` sealed under the per-job `JobKey` (`Some` for v3; omitted for v2).
+ */
+sealed_root_cap?: string, };

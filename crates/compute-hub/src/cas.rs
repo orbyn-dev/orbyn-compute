@@ -1,5 +1,6 @@
 //! Ephemeral opaque ciphertext CAS store on disk with Postgres TTL & quota tracking.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -11,6 +12,11 @@ use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
 use crate::error::HubError;
+
+/// Maximum encoded body size accepted on `PUT /v1/objects/{object_id}` (8 MiB chunk + zstd/AEAD overhead).
+pub const MAX_OBJECT_BODY_BYTES: usize = MAX_CHUNK_BYTES + 4096;
+/// Minimum idle age (`30 min`) before an unexpired account object may be LRU-evicted for quota.
+pub const MIN_EVICT_AGE: Duration = Duration::from_secs(30 * 60);
 
 /// Validates that `hash` is exactly 64 lowercase hexadecimal characters (BLAKE3 digest).
 pub fn validate_blake3_hex(hash: &str) -> Result<(), HubError> {
@@ -92,6 +98,11 @@ impl CasStore {
             }
             None => self.root.join(acct_dir).join(blake3_hex),
         }
+    }
+
+    fn v3_object_path(&self, account_id: &str, object_id: &str) -> PathBuf {
+        let acct_dir = blake3::hash(account_id.as_bytes()).to_hex().to_string();
+        self.root.join(acct_dir).join("objects").join(object_id)
     }
 
     fn next_expiry(&self) -> DateTime<Utc> {
@@ -309,6 +320,7 @@ impl CasStore {
             "SELECT (
                  COALESCE((SELECT SUM(size_bytes) FROM cas_objects), 0)
                  + COALESCE((SELECT SUM(size_bytes) FROM cas_scoped_objects), 0)
+                 + COALESCE((SELECT SUM(size_bytes) FROM account_objects), 0)
              )::BIGINT",
         )
         .fetch_one(&mut *tx)
@@ -519,9 +531,20 @@ impl CasStore {
         )
         .fetch_all(pool)
         .await?;
+        let account_rows: Vec<(String, String, String)> = sqlx::query_as(
+            "DELETE FROM account_objects
+             WHERE expires_at <= now()
+             RETURNING account_id, object_id, disk_path",
+        )
+        .fetch_all(pool)
+        .await?;
 
-        let count = (legacy_rows.len() + scoped_rows.len()) as u64;
-        for (_, _, path) in legacy_rows.into_iter().chain(scoped_rows) {
+        let count = (legacy_rows.len() + scoped_rows.len() + account_rows.len()) as u64;
+        for (_, _, path) in legacy_rows
+            .into_iter()
+            .chain(scoped_rows)
+            .chain(account_rows)
+        {
             match fs::remove_file(&path).await {
                 Ok(()) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -531,6 +554,310 @@ impl CasStore {
             }
         }
         Ok(count)
+    }
+
+    /// Atomically checks and refreshes TTL + `last_touched_at` for unexpired `account_objects`,
+    /// reconciling against disk and returning missing `object_id`s.
+    pub async fn check_objects_missing(
+        &self,
+        pool: &PgPool,
+        account_id: &str,
+        object_ids: &[String],
+    ) -> Result<Vec<String>, HubError> {
+        for id in object_ids {
+            validate_blake3_hex(id)?;
+        }
+        if object_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let expiry = self.next_expiry();
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "UPDATE account_objects
+             SET expires_at = GREATEST(expires_at, $3),
+                 last_touched_at = now()
+             WHERE account_id = $1
+               AND object_id = ANY($2)
+               AND expires_at > now()
+             RETURNING object_id, disk_path",
+        )
+        .bind(account_id)
+        .bind(object_ids)
+        .bind(expiry)
+        .fetch_all(pool)
+        .await?;
+
+        let mut present = HashSet::with_capacity(rows.len());
+        for (object_id, disk_path) in rows {
+            if fs::try_exists(&disk_path).await.unwrap_or(false) {
+                present.insert(object_id);
+            } else {
+                let _ = sqlx::query(
+                    "DELETE FROM account_objects WHERE account_id = $1 AND object_id = $2",
+                )
+                .bind(account_id)
+                .bind(&object_id)
+                .execute(pool)
+                .await;
+            }
+        }
+
+        let missing = object_ids
+            .iter()
+            .filter(|id| !present.contains(*id))
+            .cloned()
+            .collect();
+        Ok(missing)
+    }
+
+    /// Stores an opaque encrypted v3 object (`<= MAX_OBJECT_BODY_BYTES`).
+    ///
+    /// Immutable while unexpired: if an unexpired row and disk file already exist, skips disk
+    /// I/O and returns `Ok(false)`. Otherwise enforces quota across all CAS tables, evicting
+    /// expired rows and LRU untouched `account_objects` (`last_touched_at <= now() - MIN_EVICT_AGE`),
+    /// unlinking evicted files **only after `tx.commit()`**.
+    pub async fn put_object(
+        &self,
+        pool: &PgPool,
+        account_id: &str,
+        object_id: &str,
+        bytes: &[u8],
+    ) -> Result<bool, HubError> {
+        self.put_object_with_min_evict_age(pool, account_id, object_id, bytes, MIN_EVICT_AGE)
+            .await
+    }
+
+    /// Variant of [`CasStore::put_object`] with configurable `min_evict_age` for deterministic tests.
+    pub async fn put_object_with_min_evict_age(
+        &self,
+        pool: &PgPool,
+        account_id: &str,
+        object_id: &str,
+        bytes: &[u8],
+        min_evict_age: Duration,
+    ) -> Result<bool, HubError> {
+        validate_blake3_hex(object_id)?;
+        if bytes.len() > MAX_OBJECT_BODY_BYTES {
+            return Err(HubError::PayloadTooLarge(
+                "CAS object exceeds maximum allowed size.",
+            ));
+        }
+
+        let size_i64 = i64::try_from(bytes.len())
+            .map_err(|_| HubError::PayloadTooLarge("CAS object exceeds maximum size."))?;
+
+        let mut tx = pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('compute_cas_quota'))")
+            .execute(&mut *tx)
+            .await?;
+
+        let existing: Option<(i64, bool, String)> = sqlx::query_as(
+            "SELECT size_bytes, (expires_at > now()), disk_path
+             FROM account_objects
+             WHERE account_id = $1 AND object_id = $2",
+        )
+        .bind(account_id)
+        .bind(object_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        if let Some((_, true, ref disk_path)) = existing
+            && fs::try_exists(disk_path).await.unwrap_or(false)
+        {
+            // Immutable while unexpired: skip disk write and metadata churn.
+            return Ok(false);
+        }
+
+        let total_used: i64 = sqlx::query_scalar(
+            "SELECT (
+                 COALESCE((SELECT SUM(size_bytes) FROM cas_objects), 0)
+                 + COALESCE((SELECT SUM(size_bytes) FROM cas_scoped_objects), 0)
+                 + COALESCE((SELECT SUM(size_bytes) FROM account_objects), 0)
+             )::BIGINT",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let existing_u64 = existing
+            .as_ref()
+            .and_then(|(s, _, _)| u64::try_from(*s).ok())
+            .unwrap_or(0);
+        let mut total_u64 = u64::try_from(total_used)
+            .unwrap_or(0)
+            .saturating_sub(existing_u64);
+        let needed = bytes.len() as u64;
+        let mut evicted_paths: Vec<String> = Vec::new();
+
+        if total_u64.saturating_add(needed) > self.max_bytes {
+            // Reclaim already-expired rows first inside the quota lock.
+            let expired_legacy: Vec<(i64, String)> = sqlx::query_as(
+                "DELETE FROM cas_objects WHERE expires_at <= now() RETURNING size_bytes, disk_path",
+            )
+            .fetch_all(&mut *tx)
+            .await?;
+            let expired_scoped: Vec<(i64, String)> = sqlx::query_as(
+                "DELETE FROM cas_scoped_objects WHERE expires_at <= now() RETURNING size_bytes, disk_path",
+            )
+            .fetch_all(&mut *tx)
+            .await?;
+            let expired_account: Vec<(i64, String)> = sqlx::query_as(
+                "DELETE FROM account_objects
+                 WHERE expires_at <= now() AND NOT (account_id = $1 AND object_id = $2)
+                 RETURNING size_bytes, disk_path",
+            )
+            .bind(account_id)
+            .bind(object_id)
+            .fetch_all(&mut *tx)
+            .await?;
+            for (sz, path) in expired_legacy
+                .into_iter()
+                .chain(expired_scoped)
+                .chain(expired_account)
+            {
+                total_u64 = total_u64.saturating_sub(u64::try_from(sz).unwrap_or(0));
+                evicted_paths.push(path);
+            }
+        }
+
+        if total_u64.saturating_add(needed) > self.max_bytes {
+            let age_secs = i64::try_from(min_evict_age.as_secs()).unwrap_or(1800);
+            let cutoff = Utc::now() - chrono::Duration::seconds(age_secs);
+            let candidates: Vec<(String, String, i64, String)> = sqlx::query_as(
+                "SELECT account_id, object_id, size_bytes, disk_path
+                 FROM account_objects
+                 WHERE last_touched_at <= $1
+                   AND NOT (account_id = $2 AND object_id = $3)
+                 ORDER BY expires_at ASC, last_touched_at ASC",
+            )
+            .bind(cutoff)
+            .bind(account_id)
+            .bind(object_id)
+            .fetch_all(&mut *tx)
+            .await?;
+
+            let mut victims = Vec::new();
+            for (cand_acc, cand_id, cand_size, cand_path) in candidates {
+                if total_u64.saturating_add(needed) <= self.max_bytes {
+                    break;
+                }
+                total_u64 = total_u64.saturating_sub(u64::try_from(cand_size).unwrap_or(0));
+                victims.push((cand_acc, cand_id));
+                evicted_paths.push(cand_path);
+            }
+            for (v_acc, v_id) in victims {
+                sqlx::query("DELETE FROM account_objects WHERE account_id = $1 AND object_id = $2")
+                    .bind(&v_acc)
+                    .bind(&v_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+
+        if total_u64.saturating_add(needed) > self.max_bytes {
+            // Tx rolls back on drop; no disk files are unlinked.
+            return Err(HubError::CasQuotaExceeded);
+        }
+
+        let dest = self.v3_object_path(account_id, object_id);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).await?;
+        }
+        let tmp_name = format!(".tmp-obj-{object_id}-{}", Uuid::new_v4());
+        let tmp_path = dest.with_file_name(tmp_name);
+        let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
+        {
+            let mut file = fs::File::create(&tmp_path).await?;
+            file.write_all(bytes).await?;
+            file.sync_all().await?;
+        }
+
+        let disk_path = dest.to_string_lossy().into_owned();
+        let expiry = self.next_expiry();
+        sqlx::query(
+            "INSERT INTO account_objects (account_id, object_id, size_bytes, expires_at, last_touched_at, disk_path)
+             VALUES ($1, $2, $3, $4, now(), $5)
+             ON CONFLICT (account_id, object_id) DO UPDATE
+             SET size_bytes = EXCLUDED.size_bytes,
+                 expires_at = EXCLUDED.expires_at,
+                 last_touched_at = now(),
+                 disk_path = EXCLUDED.disk_path",
+        )
+        .bind(account_id)
+        .bind(object_id)
+        .bind(size_i64)
+        .bind(expiry)
+        .bind(disk_path)
+        .execute(&mut *tx)
+        .await?;
+
+        // Publish the destination file only after the metadata upsert succeeds, right before commit.
+        fs::rename(&tmp_path, &dest).await.map_err(HubError::Io)?;
+        tmp_guard.disarm();
+
+        tx.commit().await?;
+
+        // Unlink evicted files only after the database transaction has committed.
+        for path in evicted_paths {
+            match fs::remove_file(&path).await {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    tracing::warn!(path = %path, error = %err, "failed to remove evicted object file")
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Reads an opaque encrypted v3 object for `account_id`.
+    pub async fn get_object(
+        &self,
+        pool: &PgPool,
+        account_id: &str,
+        object_id: &str,
+    ) -> Result<Vec<u8>, HubError> {
+        validate_blake3_hex(object_id)?;
+        let disk_path: Option<String> = sqlx::query_scalar(
+            "SELECT disk_path FROM account_objects
+             WHERE account_id = $1
+               AND object_id = $2
+               AND expires_at > now()",
+        )
+        .bind(account_id)
+        .bind(object_id)
+        .fetch_optional(pool)
+        .await?;
+        let path = disk_path.ok_or(HubError::NotFound)?;
+        match fs::read(&path).await {
+            Ok(bytes) => Ok(bytes),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(HubError::NotFound),
+            Err(err) => Err(HubError::Io(err)),
+        }
+    }
+
+    /// Refreshes TTL on account-scoped v3 objects referenced by a submitted job.
+    pub async fn touch_objects(
+        &self,
+        pool: &PgPool,
+        account_id: &str,
+        object_ids: &[String],
+    ) -> Result<(), HubError> {
+        if object_ids.is_empty() {
+            return Ok(());
+        }
+        let expiry = self.next_expiry();
+        sqlx::query(
+            "UPDATE account_objects
+             SET expires_at = GREATEST(expires_at, $3),
+                 last_touched_at = now()
+             WHERE account_id = $1 AND object_id = ANY($2)",
+        )
+        .bind(account_id)
+        .bind(object_ids)
+        .bind(expiry)
+        .execute(pool)
+        .await?;
+        Ok(())
     }
 }
 

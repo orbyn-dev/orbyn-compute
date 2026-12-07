@@ -139,7 +139,7 @@ fn is_valid_blake3_hex(hex: &str) -> bool {
     hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn fold_tree_entry_name(name: &str) -> String {
+pub(crate) fn fold_tree_entry_name(name: &str) -> String {
     name.nfc().collect::<String>().to_lowercase()
 }
 

@@ -16,6 +16,10 @@ pub enum HubError {
     DeviceNotTrusted,
     #[error("forbidden: {0}")]
     Forbidden(String),
+    #[error("forbidden: {0}")]
+    ObjectForbidden(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
     #[error("authentication service is temporarily unavailable")]
     EngineUnavailable,
     #[error("client-role device cannot enable compute sharing")]
@@ -70,6 +74,10 @@ impl IntoResponse for HubError {
             Self::Forbidden(msg) => {
                 api_error(StatusCode::FORBIDDEN, ApiError::new("shell_disabled", msg))
             }
+            Self::ObjectForbidden(msg) => {
+                api_error(StatusCode::FORBIDDEN, ApiError::new("forbidden", msg))
+            }
+            Self::Conflict(msg) => api_error(StatusCode::CONFLICT, ApiError::new("conflict", msg)),
             Self::EngineUnavailable => api_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 ApiError::new(

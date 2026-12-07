@@ -682,3 +682,55 @@ pub enum HubShellMessage {
         error: ApiError,
     },
 }
+
+/// Current wire version for [`SignedSubmitterClaim`].
+pub const SUBMITTER_CLAIM_VERSION_V1: u32 = 1;
+/// Domain-separation context for Ed25519-signed submitter eligibility claims.
+pub const CONTEXT_SUBMITTER_CLAIM_V1: &str = "compute-submitter/v1";
+
+/// Device-signed claim advertising that a trusted `Client` or `Both` device may unwrap the
+/// account's `compute.objects` AOK. Verified against `orbyn-engine`'s trusted peer list before
+/// sealing AOK envelopes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct SignedSubmitterClaim {
+    pub version: u32,
+    pub account_id: String,
+    pub device_id: String,
+    pub signing_key_b64: String,
+    #[ts(type = "number")]
+    pub issued_at_unix: i64,
+    pub signature_b64: String,
+}
+
+/// `GET /v1/submitter-claims` response returning active submitter claims for the account.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct SubmitterClaimsResponse {
+    pub claims: Vec<SignedSubmitterClaim>,
+}
+
+/// `GET /v1/aok-head` response recording the advisory current `compute.objects` AOK `key_id`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct ComputeAokHead {
+    pub key_id_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub prev_key_id_b64: Option<String>,
+    pub updated_at: String,
+}
+
+/// `PUT /v1/aok-head` CAS update request (`prev_key_id_b64` must match current head, or `None` on bootstrap).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct UpdateAokHeadRequest {
+    pub key_id_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub prev_key_id_b64: Option<String>,
+}

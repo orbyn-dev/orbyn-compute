@@ -90,7 +90,7 @@ async fn setup_clean_db() -> (String, PgPool) {
     let pool = connect_pool(&cfg).await.expect("connect pool");
     migrate(&pool).await.expect("migrate");
     sqlx::query(
-        "TRUNCATE nodes, jobs, account_queue_state, cas_objects, cas_scoped_objects, shard_duration_stats, action_cache, pairing_codes RESTART IDENTITY CASCADE",
+        "TRUNCATE nodes, jobs, account_queue_state, cas_objects, cas_scoped_objects, account_objects, submitter_claims, compute_aok_head, shard_duration_stats, action_cache, pairing_codes, scoped_workers RESTART IDENTITY CASCADE",
     )
     .execute(&pool)
     .await
@@ -3429,6 +3429,7 @@ async fn waiting_for_node_v2_shard_ignores_v1_node_and_wakes_only_on_v2_node() {
     v2_req.manifest = Some(compute_contracts::ManifestRef {
         version: 2,
         root_tree: root_digest,
+        sealed_root_cap: None,
     });
 
     let sub_resp = client
@@ -3746,4 +3747,543 @@ async fn cas_dropped_put_future_cleans_up_temp_file() {
     }
 
     let _ = std::fs::remove_dir_all(&cas_dir);
+}
+
+fn orbyn_scoped_header(
+    worker_keys: &DeviceKeys,
+    worker_device_id: &str,
+    account_id: &str,
+    method: &str,
+    path: &str,
+) -> String {
+    let auth = compute_crypto::sign_scoped_http_auth(
+        worker_keys,
+        worker_device_id,
+        account_id,
+        Utc::now().timestamp(),
+        &Uuid::new_v4().to_string(),
+        method,
+        path,
+    );
+    let json = serde_json::to_vec(&auth).expect("serialize scoped auth");
+    format!("OrbynScoped {}", URL_SAFE_NO_PAD.encode(json))
+}
+
+#[tokio::test]
+#[ignore = "requires local Postgres; run with --include-ignored"]
+async fn v3_object_endpoints_enforce_auth_immutability_and_active_lease() {
+    let _guard = db_guard().lock().await;
+    let (url, pool) = setup_clean_db().await;
+    let hub = start_hub_with_config(
+        test_config(url, temp_cas_dir("unit-v3-objects")),
+        pool.clone(),
+    )
+    .await;
+
+    let laptop_keys = register_device(&hub.verifier, "tok-laptop", "acct-1", "laptop-1");
+    let worker_keys = DeviceKeys::generate().expect("scoped worker");
+
+    // Register a scoped compute-only worker signed by laptop_keys.
+    let worker_cert = compute_crypto::sign_scoped_worker_cert(
+        &laptop_keys,
+        &compute_contracts::ScopedWorkerCert {
+            version: 1,
+            account_id: "acct-1".into(),
+            worker_device_id: "worker-scoped-1".into(),
+            worker_signing_key_b64: URL_SAFE_NO_PAD.encode(worker_keys.public().signing),
+            worker_agreement_key_b64: URL_SAFE_NO_PAD.encode(worker_keys.public().agreement),
+            issuer_device_id: "laptop-1".into(),
+            issuer_signing_key_b64: URL_SAFE_NO_PAD.encode(laptop_keys.public().signing),
+            scopes: vec!["compute:worker".into()],
+            issued_at_unix: Utc::now().timestamp() - 5,
+            expires_at_unix: Utc::now().timestamp() + 3600,
+            issuer_signature_b64: String::new(),
+        },
+    )
+    .expect("sign scoped cert");
+
+    let client = reqwest::Client::new();
+    let reg_resp = client
+        .post(format!("{}/v1/workers/scoped", hub.base_url))
+        .bearer_auth("tok-laptop")
+        .json(&compute_contracts::RegisterScopedWorkerRequest {
+            cert: worker_cert.clone(),
+        })
+        .send()
+        .await
+        .expect("register scoped");
+    assert_eq!(reg_resp.status(), StatusCode::CREATED);
+
+    let obj_id = "ab".repeat(32);
+    let obj_bytes_1 = b"first-sealed-object-bytes".to_vec();
+    let obj_bytes_2 = b"second-different-bytes-ignored".to_vec();
+
+    // 1. Scoped worker gets 403 on POST /v1/objects/missing and PUT /v1/objects/{id}.
+    let missing_denied = client
+        .post(format!("{}/v1/objects/missing", hub.base_url))
+        .header(
+            reqwest::header::AUTHORIZATION,
+            orbyn_scoped_header(
+                &worker_keys,
+                "worker-scoped-1",
+                "acct-1",
+                "POST",
+                "/v1/objects/missing",
+            ),
+        )
+        .json(&compute_contracts::ObjectMissingRequest {
+            object_ids: vec![obj_id.clone()],
+        })
+        .send()
+        .await
+        .expect("missing denied");
+    assert_eq!(missing_denied.status(), StatusCode::FORBIDDEN);
+
+    let put_path = format!("/v1/objects/{obj_id}");
+    let put_denied = client
+        .put(format!("{}{put_path}", hub.base_url))
+        .header(
+            reqwest::header::AUTHORIZATION,
+            orbyn_scoped_header(&worker_keys, "worker-scoped-1", "acct-1", "PUT", &put_path),
+        )
+        .body(obj_bytes_1.clone())
+        .send()
+        .await
+        .expect("put denied");
+    assert_eq!(put_denied.status(), StatusCode::FORBIDDEN);
+
+    // 2. Scoped worker WITHOUT an active v3 lease gets 403 on GET /v1/objects/{id}.
+    let get_denied = client
+        .get(format!("{}{put_path}", hub.base_url))
+        .header(
+            reqwest::header::AUTHORIZATION,
+            orbyn_scoped_header(&worker_keys, "worker-scoped-1", "acct-1", "GET", &put_path),
+        )
+        .send()
+        .await
+        .expect("get denied without lease");
+    assert_eq!(get_denied.status(), StatusCode::FORBIDDEN);
+
+    // 3. Submitter uploads object and re-uploading unexpired object skips overwrite (immutable 204).
+    let put_ok = client
+        .put(format!("{}{put_path}", hub.base_url))
+        .bearer_auth("tok-laptop")
+        .body(obj_bytes_1.clone())
+        .send()
+        .await
+        .expect("put 1");
+    assert_eq!(put_ok.status(), StatusCode::NO_CONTENT);
+
+    let put_idem = client
+        .put(format!("{}{put_path}", hub.base_url))
+        .bearer_auth("tok-laptop")
+        .body(obj_bytes_2)
+        .send()
+        .await
+        .expect("put 2 immutable");
+    assert_eq!(put_idem.status(), StatusCode::NO_CONTENT);
+
+    let got_submitter = client
+        .get(format!("{}{put_path}", hub.base_url))
+        .bearer_auth("tok-laptop")
+        .send()
+        .await
+        .expect("get submitter")
+        .bytes()
+        .await
+        .expect("bytes");
+    assert_eq!(got_submitter.as_ref(), obj_bytes_1.as_slice());
+
+    // 4. POST /v1/objects/missing reconciles missing vs present.
+    let other_id = "cd".repeat(32);
+    let missing_resp: compute_contracts::ObjectMissingResponse = client
+        .post(format!("{}/v1/objects/missing", hub.base_url))
+        .bearer_auth("tok-laptop")
+        .json(&compute_contracts::ObjectMissingRequest {
+            object_ids: vec![obj_id.clone(), other_id.clone()],
+        })
+        .send()
+        .await
+        .expect("missing check")
+        .json()
+        .await
+        .expect("missing json");
+    assert_eq!(missing_resp.missing, vec![other_id]);
+
+    // 5. Connect scoped worker supporting v3, submit a v3 job, grant lease -> GET succeeds;
+    //    complete shard -> GET returns 403 again!
+    let mut caps = ready_caps();
+    caps.supported_manifest_versions = vec![1, 2, 3];
+    let (mut ws, _st, _) = connect_and_auth_node_with_scoped_cert(
+        &hub,
+        "acct-1",
+        "worker-scoped-1",
+        &worker_keys,
+        worker_cert,
+        DeviceRole::Node,
+        caps,
+        ready_budget(true),
+    )
+    .await;
+
+    let mut v3_req = sample_submit_request(
+        vec!["worker-scoped-1".into()],
+        60,
+        None,
+        ShardConstraints {
+            os: Some("linux".into()),
+            ..ShardConstraints::default()
+        },
+        RetryPolicy::Idempotent,
+    );
+    v3_req.job.manifest_version = 3;
+    let root_digest = CasDigest {
+        blake3_hex: obj_id.clone(),
+        size_bytes: obj_bytes_1.len() as u64,
+    };
+    v3_req.job.manifest_digest = Some(root_digest.clone());
+    v3_req.sealed_manifest.clear();
+    v3_req.manifest = Some(compute_contracts::ManifestRef {
+        version: 3,
+        root_tree: root_digest,
+        sealed_root_cap: Some(URL_SAFE_NO_PAD.encode(b"sealed-cap-placeholder")),
+    });
+
+    let sub = client
+        .post(format!("{}/v1/jobs", hub.base_url))
+        .bearer_auth("tok-laptop")
+        .json(&v3_req)
+        .send()
+        .await
+        .expect("submit v3");
+    assert_eq!(sub.status(), StatusCode::CREATED);
+
+    let sub_body: SubmitJobResponse = sub.json().await.expect("parse submit");
+    let (lease_id, leased_shard_id) = match next_ws_msg(&mut ws).await {
+        NodeServerMessage::LeaseAssign {
+            lease, manifest, ..
+        } => {
+            assert_eq!(manifest.map(|m| m.version), Some(3));
+            (lease.lease_id, lease.shard_id)
+        }
+        other => panic!("expected LeaseAssign, got {other:?}"),
+    };
+
+    let get_allowed = client
+        .get(format!("{}{put_path}", hub.base_url))
+        .header(
+            reqwest::header::AUTHORIZATION,
+            orbyn_scoped_header(&worker_keys, "worker-scoped-1", "acct-1", "GET", &put_path),
+        )
+        .send()
+        .await
+        .expect("get allowed with lease");
+    assert_eq!(get_allowed.status(), StatusCode::OK);
+    assert_eq!(
+        get_allowed.bytes().await.expect("bytes").as_ref(),
+        obj_bytes_1.as_slice()
+    );
+
+    send_ws_msg(
+        &mut ws,
+        &NodeClientMessage::ShardProgress {
+            job_id: sub_body.job_id.clone(),
+            shard_id: leased_shard_id.clone(),
+            lease_id,
+            state: ShardState::Staging,
+        },
+    )
+    .await;
+    send_ws_msg(
+        &mut ws,
+        &NodeClientMessage::ShardProgress {
+            job_id: sub_body.job_id.clone(),
+            shard_id: leased_shard_id.clone(),
+            lease_id,
+            state: ShardState::Running,
+        },
+    )
+    .await;
+    send_ws_msg(
+        &mut ws,
+        &NodeClientMessage::ShardCompleted {
+            job_id: sub_body.job_id.clone(),
+            shard_id: leased_shard_id,
+            lease_id,
+            output_digest: None,
+            duration_ms: 10,
+        },
+    )
+    .await;
+    let mut completed = false;
+    for _ in 0..40 {
+        let st: JobStatusResponse = client
+            .get(format!("{}/v1/jobs/{}", hub.base_url, sub_body.job_id))
+            .bearer_auth("tok-laptop")
+            .send()
+            .await
+            .expect("poll job")
+            .json()
+            .await
+            .expect("json");
+        if st.state == JobState::Completed {
+            completed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(completed, "v3 job did not reach Completed state");
+
+    let get_after_complete = client
+        .get(format!("{}{put_path}", hub.base_url))
+        .header(
+            reqwest::header::AUTHORIZATION,
+            orbyn_scoped_header(&worker_keys, "worker-scoped-1", "acct-1", "GET", &put_path),
+        )
+        .send()
+        .await
+        .expect("get after complete");
+    assert_eq!(get_after_complete.status(), StatusCode::FORBIDDEN);
+    let _ = ws.close(None).await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connect_and_auth_node_with_scoped_cert(
+    hub: &TestHub,
+    account_id: &str,
+    device_id: &str,
+    keys: &DeviceKeys,
+    cert: compute_contracts::ScopedWorkerCert,
+    role: DeviceRole,
+    caps: NodeCapabilities,
+    budget: NodeBudget,
+) -> (WsSocket, NodeStatus, Vec<ActiveLeaseRef>) {
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("{}/v1/nodes/ws", hub.ws_base))
+        .await
+        .expect("connect ws");
+    let ch = match next_ws_msg(&mut ws).await {
+        NodeServerMessage::Challenge { challenge } => challenge,
+        other => panic!("expected Challenge, got {other:?}"),
+    };
+    let nonce: [u8; 32] = URL_SAFE_NO_PAD
+        .decode(ch.nonce_b64.as_bytes())
+        .expect("b64")
+        .try_into()
+        .expect("32");
+    let now = Utc::now().timestamp();
+    let sig = sign_connect_proof(keys, account_id, device_id, &nonce, now).expect("sig");
+    send_ws_msg(
+        &mut ws,
+        &NodeClientMessage::Authenticate {
+            proof: NodeConnectProof {
+                account_id: account_id.into(),
+                device_id: device_id.into(),
+                device_name: None,
+                nonce_b64: ch.nonce_b64,
+                signed_at_unix: now,
+                signature_b64: URL_SAFE_NO_PAD.encode(sig),
+                bearer_token: None,
+                scoped_cert: Some(cert),
+                role,
+                capabilities: caps,
+                active_budget: budget,
+                active_leases: vec![],
+            },
+        },
+    )
+    .await;
+    match next_ws_msg(&mut ws).await {
+        NodeServerMessage::Authenticated {
+            status,
+            reattached_leases,
+            ..
+        } => (ws, status, reattached_leases),
+        other => panic!("expected Authenticated, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires local Postgres; run with --include-ignored"]
+async fn v3_object_quota_min_evict_age_and_unlink_after_commit() {
+    let _guard = db_guard().lock().await;
+    let (_url, pool) = setup_clean_db().await;
+    let cas_dir = temp_cas_dir("unit-v3-evict");
+    let store = compute_hub::CasStore::new(cas_dir.clone(), 200, Duration::from_secs(3600));
+
+    let id_a = "11".repeat(32);
+    let id_b = "22".repeat(32);
+    let bytes_a = vec![b'a'; 150];
+    let bytes_b = vec![b'b'; 100];
+
+    assert!(
+        store
+            .put_object(&pool, "acct-1", &id_a, &bytes_a)
+            .await
+            .expect("put a")
+    );
+
+    // Recent object (< MIN_EVICT_AGE = 30m) cannot be evicted; quota rejects B cleanly.
+    let err = store
+        .put_object(&pool, "acct-1", &id_b, &bytes_b)
+        .await
+        .expect_err("must reject when only hot objects exist");
+    assert!(matches!(err, HubError::CasQuotaExceeded));
+    assert_eq!(
+        store
+            .get_object(&pool, "acct-1", &id_a)
+            .await
+            .expect("still present"),
+        bytes_a
+    );
+
+    // Once past min_evict_age, B commits and A is removed from DB and disk after commit.
+    assert!(
+        store
+            .put_object_with_min_evict_age(&pool, "acct-1", &id_b, &bytes_b, Duration::ZERO)
+            .await
+            .expect("evict old object")
+    );
+    assert!(matches!(
+        store.get_object(&pool, "acct-1", &id_a).await,
+        Err(HubError::NotFound)
+    ));
+    assert_eq!(
+        store
+            .get_object(&pool, "acct-1", &id_b)
+            .await
+            .expect("b present"),
+        bytes_b
+    );
+    let _ = std::fs::remove_dir_all(&cas_dir);
+}
+
+#[tokio::test]
+#[ignore = "requires local Postgres; run with --include-ignored"]
+async fn v3_submitter_claim_and_aok_head_cas_contracts() {
+    let _guard = db_guard().lock().await;
+    let (url, pool) = setup_clean_db().await;
+    let hub = start_hub_with_config(test_config(url, temp_cas_dir("unit-v3-claims")), pool).await;
+
+    let laptop_keys = register_device(&hub.verifier, "tok-laptop", "acct-1", "laptop-1");
+    let rogue_keys = DeviceKeys::generate().expect("rogue");
+    let client = reqwest::Client::new();
+
+    // Bad signature claim rejected with 400.
+    let bad_claim = compute_crypto::sign_submitter_claim(
+        &rogue_keys,
+        "acct-1",
+        "laptop-1",
+        Utc::now().timestamp(),
+    );
+    let bad_resp = client
+        .put(format!("{}/v1/submitter-claim", hub.base_url))
+        .bearer_auth("tok-laptop")
+        .json(&bad_claim)
+        .send()
+        .await
+        .expect("put bad claim");
+    assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+    // Valid claim stored, listed, and deleted.
+    let good_claim = compute_crypto::sign_submitter_claim(
+        &laptop_keys,
+        "acct-1",
+        "laptop-1",
+        Utc::now().timestamp(),
+    );
+    assert_eq!(
+        client
+            .put(format!("{}/v1/submitter-claim", hub.base_url))
+            .bearer_auth("tok-laptop")
+            .json(&good_claim)
+            .send()
+            .await
+            .expect("put good claim")
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let listed: compute_contracts::SubmitterClaimsResponse = client
+        .get(format!("{}/v1/submitter-claims", hub.base_url))
+        .bearer_auth("tok-laptop")
+        .send()
+        .await
+        .expect("list claims")
+        .json()
+        .await
+        .expect("claims json");
+    assert_eq!(listed.claims, vec![good_claim]);
+
+    assert_eq!(
+        client
+            .delete(format!("{}/v1/submitter-claim", hub.base_url))
+            .bearer_auth("tok-laptop")
+            .send()
+            .await
+            .expect("delete claim")
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        client
+            .get(format!("{}/v1/submitter-claim", hub.base_url))
+            .bearer_auth("tok-laptop")
+            .send()
+            .await
+            .expect("get deleted claim")
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // AOK head CAS lifecycle.
+    assert_eq!(
+        client
+            .get(format!("{}/v1/aok-head", hub.base_url))
+            .bearer_auth("tok-laptop")
+            .send()
+            .await
+            .expect("missing head")
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    let k1 = URL_SAFE_NO_PAD.encode([1u8; 16]);
+    let k2 = URL_SAFE_NO_PAD.encode([2u8; 16]);
+    let init_resp = client
+        .put(format!("{}/v1/aok-head", hub.base_url))
+        .bearer_auth("tok-laptop")
+        .json(&compute_contracts::UpdateAokHeadRequest {
+            key_id_b64: k1.clone(),
+            prev_key_id_b64: None,
+        })
+        .send()
+        .await
+        .expect("init head");
+    assert_eq!(init_resp.status(), StatusCode::OK);
+
+    let conflict_resp = client
+        .put(format!("{}/v1/aok-head", hub.base_url))
+        .bearer_auth("tok-laptop")
+        .json(&compute_contracts::UpdateAokHeadRequest {
+            key_id_b64: k2.clone(),
+            prev_key_id_b64: None,
+        })
+        .send()
+        .await
+        .expect("conflict init");
+    assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
+
+    let rot_resp = client
+        .put(format!("{}/v1/aok-head", hub.base_url))
+        .bearer_auth("tok-laptop")
+        .json(&compute_contracts::UpdateAokHeadRequest {
+            key_id_b64: k2.clone(),
+            prev_key_id_b64: Some(k1.clone()),
+        })
+        .send()
+        .await
+        .expect("rotate head");
+    assert_eq!(rot_resp.status(), StatusCode::OK);
+    let head: compute_contracts::ComputeAokHead = rot_resp.json().await.expect("head json");
+    assert_eq!(head.key_id_b64, k2);
+    assert_eq!(head.prev_key_id_b64.as_deref(), Some(k1.as_str()));
 }

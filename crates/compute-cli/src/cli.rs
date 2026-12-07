@@ -89,8 +89,22 @@ pub enum Commands {
     Hub(HubArgs),
     /// Issue, list, or revoke scoped compute-only worker certificates.
     Worker(WorkerArgs),
+    /// Manage or rotate account-scoped `compute.objects` encryption keys (submitter devices only).
+    Keys(KeysArgs),
     /// Run the local MCP server (stdio by default, or loopback --http) or print client config.
     Mcp(McpArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct KeysArgs {
+    #[command(subcommand)]
+    pub action: KeysSubcommand,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum KeysSubcommand {
+    /// Rotate the account's `compute.objects` Account Object Key and re-wrap for trusted submitter peers.
+    Rotate,
 }
 
 #[derive(Args, Debug)]
@@ -1519,6 +1533,15 @@ mod tests {
                 assert!(set.ceiling);
                 assert_eq!(set.max_concurrent, Some(4));
             }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let keys_rot =
+            Cli::try_parse_from(["orbyn-compute", "keys", "rotate"]).expect("parse keys rotate");
+        match keys_rot.command {
+            Commands::Keys(KeysArgs {
+                action: KeysSubcommand::Rotate,
+            }) => {}
             other => panic!("unexpected: {other:?}"),
         }
     }

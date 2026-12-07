@@ -792,16 +792,55 @@ mod tests {
                     blake3_hex: "a".repeat(64),
                     size_bytes: 128,
                 },
+                sealed_root_cap: None,
             }),
         };
         let v2_val = serde_json::to_value(&v2_req).expect("serialize v2 submit");
         let v2_obj = v2_val.as_object().expect("object");
         assert!(!v2_obj.contains_key("sealed_manifest"));
         assert!(v2_obj.contains_key("manifest"));
+        assert!(
+            !v2_obj["manifest"]
+                .as_object()
+                .expect("m")
+                .contains_key("sealed_root_cap")
+        );
         assert_eq!(
             serde_json::from_value::<SubmitJobRequest>(v2_val).expect("roundtrip v2 submit"),
             v2_req
         );
+
+        let v3_req = SubmitJobRequest {
+            job: JobSpec {
+                manifest_version: MANIFEST_VERSION_V3,
+                ..JobSpec::default()
+            },
+            wrapped_keys: vec![WrappedKeyEnvelope::default()],
+            sealed_manifest: String::new(),
+            manifest: Some(ManifestRef {
+                version: MANIFEST_VERSION_V3,
+                root_tree: CasDigest {
+                    blake3_hex: "e".repeat(64),
+                    size_bytes: 256,
+                },
+                sealed_root_cap: Some("sealed-cap-b64".into()),
+            }),
+        };
+        let v3_val = serde_json::to_value(&v3_req).expect("serialize v3 submit");
+        assert_eq!(
+            serde_json::from_value::<SubmitJobRequest>(v3_val).expect("roundtrip v3 submit"),
+            v3_req
+        );
+
+        let v3_caps = NodeCapabilities {
+            supported_manifest_versions: vec![
+                MANIFEST_VERSION_V1,
+                MANIFEST_VERSION_V2,
+                MANIFEST_VERSION_V3,
+            ],
+            ..NodeCapabilities::default()
+        };
+        assert!(v3_caps.supports_manifest_version(MANIFEST_VERSION_V3));
 
         let tree = TreeObject {
             schema_version: MANIFEST_VERSION_V2,

@@ -15,15 +15,18 @@ use axum::routing::{any, delete, get, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
 use compute_contracts::{
-    ApiError, CasMissingRequest, CasMissingResponse, CreatePairingCodeRequest,
+    ApiError, CasMissingRequest, CasMissingResponse, ComputeAokHead, CreatePairingCodeRequest,
     CreatePairingCodeResponse, DeviceRole, JobListResponse, JobStatusResponse, LogsPageResponse,
-    NodeControlAction, NodeListResponse, NodeServerMessage, NodeStatus, QueueStatusResponse,
-    RedeemPairingCodeRequest, RedeemPairingCodeResponse, RegisterScopedWorkerRequest,
-    RemoteBudgetUpdateRequest, RemoteNodeControlRequest, ScopedWorkerView, SubmitJobRequest,
-    UpdateJobPriorityRequest, WakeNodeResponse,
+    MANIFEST_VERSION_V3, NodeControlAction, NodeListResponse, NodeServerMessage, NodeStatus,
+    ObjectMissingRequest, ObjectMissingResponse, QueueStatusResponse, RedeemPairingCodeRequest,
+    RedeemPairingCodeResponse, RegisterScopedWorkerRequest, RemoteBudgetUpdateRequest,
+    RemoteNodeControlRequest, ScopedWorkerView, SignedSubmitterClaim, SubmitJobRequest,
+    SubmitterClaimsResponse, UpdateAokHeadRequest, UpdateJobPriorityRequest, WakeNodeResponse,
 };
 use compute_core::policy::normalize_mac_address;
-use compute_crypto::{MAX_CHUNK_BYTES, verify_scoped_worker_cert};
+use compute_crypto::{
+    DevicePublic, MAX_CHUNK_BYTES, verify_scoped_worker_cert, verify_submitter_claim,
+};
 use serde::Deserialize;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
@@ -31,6 +34,7 @@ use tower_http::trace::TraceLayer;
 
 use crate::HubState;
 use crate::auth::{AuthUser, CasAuth};
+use crate::cas::MAX_OBJECT_BODY_BYTES;
 use crate::db;
 use crate::error::{HubError, api_error};
 use crate::ws;
@@ -310,11 +314,27 @@ pub fn router(state: HubState) -> Router {
             delete(revoke_scoped_worker),
         )
         .route("/v1/cas/missing", post(cas_missing))
+        .route("/v1/objects/missing", post(objects_missing))
+        .route(
+            "/v1/submitter-claim",
+            get(get_submitter_claim)
+                .put(put_submitter_claim)
+                .delete(delete_submitter_claim),
+        )
+        .route("/v1/submitter-claims", get(list_submitter_claims))
+        .route("/v1/aok-head", get(get_aok_head).put(put_aok_head))
         .layer(DefaultBodyLimit::max(JSON_BODY_LIMIT));
 
     let cas_routes = Router::new()
         .route("/v1/cas/{hash}", put(put_cas_chunk).get(get_cas_chunk))
         .layer(DefaultBodyLimit::max(MAX_CHUNK_BYTES));
+
+    let object_routes = Router::new()
+        .route(
+            "/v1/objects/{object_id}",
+            put(put_account_object).get(get_account_object),
+        )
+        .layer(DefaultBodyLimit::max(MAX_OBJECT_BODY_BYTES));
 
     let api_router = Router::new()
         .route("/health", get(health))
@@ -323,6 +343,7 @@ pub fn router(state: HubState) -> Router {
         .route("/v1/nodes/{id}/shell", get(ws::shell_ws_upgrade))
         .merge(json_routes)
         .merge(cas_routes)
+        .merge(object_routes)
         .route("/v1", any(not_found))
         .route("/v1/", any(not_found))
         .route("/v1/{*rest}", any(not_found));
@@ -424,6 +445,12 @@ async fn submit_job(
         touch_hashes.extend(shard.constraints.cache_affinity_digests.iter().cloned());
     }
 
+    let is_v3 = req.job.effective_manifest_version() == MANIFEST_VERSION_V3
+        || req
+            .manifest
+            .as_ref()
+            .is_some_and(|m| m.version == MANIFEST_VERSION_V3);
+
     let (resp, is_new) = db::submit_job_with_limit(
         &state.pool,
         &session.account_id,
@@ -434,15 +461,22 @@ async fn submit_job(
     .await?;
 
     if is_new {
-        let _ = state
-            .cas
-            .touch_chunks(
-                &state.pool,
-                &session.account_id,
-                Some(&resp.job_id),
-                &touch_hashes,
-            )
-            .await;
+        if is_v3 {
+            let _ = state
+                .cas
+                .touch_objects(&state.pool, &session.account_id, &touch_hashes)
+                .await;
+        } else {
+            let _ = state
+                .cas
+                .touch_chunks(
+                    &state.pool,
+                    &session.account_id,
+                    Some(&resp.job_id),
+                    &touch_hashes,
+                )
+                .await;
+        }
         state.notify_scheduler();
         Ok((StatusCode::CREATED, Json(resp)))
     } else {
@@ -758,6 +792,20 @@ async fn cas_missing(
     Ok(Json(CasMissingResponse { missing }))
 }
 
+async fn read_bounded_bytes(
+    req: Request,
+    state: &HubState,
+    too_large_msg: &'static str,
+) -> Result<Bytes, HubError> {
+    match Bytes::from_request(req, state).await {
+        Ok(b) => Ok(b),
+        Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            Err(HubError::PayloadTooLarge(too_large_msg))
+        }
+        Err(_) => Err(HubError::BadRequest("Failed to read request body.".into())),
+    }
+}
+
 async fn put_cas_chunk(
     State(state): State<HubState>,
     auth: CasAuth,
@@ -765,19 +813,8 @@ async fn put_cas_chunk(
     Query(query): Query<CasScopeQuery>,
     req: Request,
 ) -> Result<StatusCode, HubError> {
-    let bytes = match Bytes::from_request(req, &state).await {
-        Ok(b) => b,
-        Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
-            return Err(HubError::PayloadTooLarge(
-                "CAS chunk exceeds the 8 MiB maximum size.",
-            ));
-        }
-        Err(_) => {
-            return Err(HubError::BadRequest(
-                "Failed to read CAS chunk body.".into(),
-            ));
-        }
-    };
+    let bytes =
+        read_bounded_bytes(req, &state, "CAS chunk exceeds the 8 MiB maximum size.").await?;
     state
         .cas
         .put_chunk_in_scope(
@@ -807,6 +844,132 @@ async fn get_cas_chunk(
         bytes,
     )
         .into_response())
+}
+
+async fn objects_missing(
+    State(state): State<HubState>,
+    auth: CasAuth,
+    JsonBody(req): JsonBody<ObjectMissingRequest>,
+) -> Result<Json<ObjectMissingResponse>, HubError> {
+    if auth.is_scoped {
+        return Err(HubError::ObjectForbidden(
+            "Scoped workers cannot query or write account-scoped objects.".into(),
+        ));
+    }
+    let missing = state
+        .cas
+        .check_objects_missing(&state.pool, &auth.account_id, &req.object_ids)
+        .await?;
+    Ok(Json(ObjectMissingResponse { missing }))
+}
+
+async fn put_account_object(
+    State(state): State<HubState>,
+    auth: CasAuth,
+    Path(object_id): Path<String>,
+    req: Request,
+) -> Result<StatusCode, HubError> {
+    if auth.is_scoped {
+        return Err(HubError::ObjectForbidden(
+            "Scoped workers cannot write account-scoped objects.".into(),
+        ));
+    }
+    let bytes = read_bounded_bytes(req, &state, "CAS object exceeds maximum allowed size.").await?;
+    let _ = state
+        .cas
+        .put_object(&state.pool, &auth.account_id, &object_id, &bytes)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_account_object(
+    State(state): State<HubState>,
+    auth: CasAuth,
+    Path(object_id): Path<String>,
+) -> Result<Response, HubError> {
+    if auth.is_scoped
+        && !db::has_active_v3_lease(&state.pool, &auth.account_id, &auth.device_id).await?
+    {
+        return Err(HubError::ObjectForbidden(
+            "Scoped worker must hold an active lease on a v3 job to read account objects.".into(),
+        ));
+    }
+    let bytes = state
+        .cas
+        .get_object(&state.pool, &auth.account_id, &object_id)
+        .await?;
+    Ok((
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/octet-stream")],
+        bytes,
+    )
+        .into_response())
+}
+
+async fn put_submitter_claim(
+    State(state): State<HubState>,
+    AuthUser(session): AuthUser,
+    JsonBody(claim): JsonBody<SignedSubmitterClaim>,
+) -> Result<StatusCode, HubError> {
+    let trusted_pub = DevicePublic {
+        signing: session.signing_key,
+        agreement: session.agreement_key,
+    };
+    verify_submitter_claim(
+        &claim,
+        &trusted_pub,
+        &session.account_id,
+        &session.device_id,
+    )
+    .map_err(|_| HubError::BadRequest("invalid signed submitter claim".into()))?;
+    db::upsert_submitter_claim(&state.pool, &session.account_id, &session.device_id, &claim)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_submitter_claim(
+    State(state): State<HubState>,
+    AuthUser(session): AuthUser,
+) -> Result<Json<SignedSubmitterClaim>, HubError> {
+    let claim = db::get_submitter_claim(&state.pool, &session.account_id, &session.device_id)
+        .await?
+        .ok_or(HubError::NotFound)?;
+    Ok(Json(claim))
+}
+
+async fn delete_submitter_claim(
+    State(state): State<HubState>,
+    AuthUser(session): AuthUser,
+) -> Result<StatusCode, HubError> {
+    db::delete_submitter_claim(&state.pool, &session.account_id, &session.device_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_submitter_claims(
+    State(state): State<HubState>,
+    AuthUser(session): AuthUser,
+) -> Result<Json<SubmitterClaimsResponse>, HubError> {
+    let claims = db::list_submitter_claims(&state.pool, &session.account_id).await?;
+    Ok(Json(SubmitterClaimsResponse { claims }))
+}
+
+async fn get_aok_head(
+    State(state): State<HubState>,
+    AuthUser(session): AuthUser,
+) -> Result<Json<ComputeAokHead>, HubError> {
+    let head = db::get_aok_head(&state.pool, &session.account_id)
+        .await?
+        .ok_or(HubError::NotFound)?;
+    Ok(Json(head))
+}
+
+async fn put_aok_head(
+    State(state): State<HubState>,
+    AuthUser(session): AuthUser,
+    JsonBody(req): JsonBody<UpdateAokHeadRequest>,
+) -> Result<Json<ComputeAokHead>, HubError> {
+    let head = db::put_aok_head(&state.pool, &session.account_id, &req).await?;
+    Ok(Json(head))
 }
 
 fn extract_pairing_client_ip(

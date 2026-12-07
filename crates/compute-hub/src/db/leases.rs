@@ -1227,6 +1227,7 @@ mod tests {
                 blake3_hex: "a".repeat(64),
                 size_bytes: 128,
             },
+            sealed_root_cap: None,
         })
         .expect("serialize ref");
 

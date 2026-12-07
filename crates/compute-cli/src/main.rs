@@ -22,6 +22,7 @@ use compute_core::dag::DagPlan;
 use compute_core::policy::{normalize_mac_address, validate_quiet_hours};
 use compute_core::workflows::{find_workload_preset, workload_presets};
 use compute_crypto::{DeviceKeys, DevicePublic, ManifestInputFile, sign_scoped_worker_cert};
+use compute_node::aok::{AokStore, rotate_aok};
 use compute_node::approval::current_device_state;
 use compute_node::cache::CasStore;
 use compute_node::client::{
@@ -32,7 +33,7 @@ use compute_node::client_ops::{
     LoginDeviceRequest, SignUpDeviceRequest, SubmitEncryptedShardsParams, collect_sync_dir,
     compute_workspace_fingerprint, format_submit_sync_summary, load_saved_job_key, login_device,
     logout_device, resend_account_verification, resolve_data_dir, scan_and_plan_test_run,
-    signup_device, submit_encrypted_shards_with_clients_and_stats, validate_scope_id,
+    signup_device, submit_encrypted_shards_with_aok_and_stats, validate_scope_id,
     verify_account_email,
 };
 use compute_node::daemon::{NodeDaemonOptions, start_node_daemon_exclusive};
@@ -54,9 +55,9 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use cli::{
-    Cli, Commands, DagSpecFile, DeviceAction, FanoutSpecFile, HubSubcommand, LimitsSubcommand,
-    McpAction, NodeSubcommand, QueueSubcommand, ShareToggle, SpecShardInput, SubmitPlacementArgs,
-    WorkerSubcommand, parse_byte_size, parse_edge_arg, parse_shard_arg,
+    Cli, Commands, DagSpecFile, DeviceAction, FanoutSpecFile, HubSubcommand, KeysSubcommand,
+    LimitsSubcommand, McpAction, NodeSubcommand, QueueSubcommand, ShareToggle, SpecShardInput,
+    SubmitPlacementArgs, WorkerSubcommand, parse_byte_size, parse_edge_arg, parse_shard_arg,
 };
 
 #[tokio::main]
@@ -303,6 +304,15 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     ceiling.allowed_politeness_modes.push(mode);
                 }
                 let role: DeviceRole = init.role.into();
+                if role == DeviceRole::Node {
+                    AokStore::for_config_dir(&config_dir).delete()?;
+                    if let Ok(Some(identity)) = FileKeyStore::new(&keystore_path).load()
+                        && let Ok(hub) =
+                            HubHttpClient::new(&identity.hub_url, &identity.session_token)
+                    {
+                        let _ = hub.delete_submitter_claim().await;
+                    }
+                }
                 let share = role.can_share();
                 let target_dir_str = target_data_dir.to_string_lossy().into_owned();
                 let _ = mgr
@@ -1599,6 +1609,36 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 );
             }
         },
+        Commands::Keys(keys_args) => match keys_args.action {
+            KeysSubcommand::Rotate => {
+                let store = FileKeyStore::new(&keystore_path);
+                let identity = store
+                    .load()?
+                    .ok_or("not signed in; run `orbyn-compute login` first")?;
+                let role = compute_node::policy::load_policy(&policy_path)
+                    .map(|p| p.role)
+                    .unwrap_or(DeviceRole::Client);
+                if role == DeviceRole::Node {
+                    return Err("role=node devices do not hold or rotate AOK".into());
+                }
+                let engine = HttpEngineClient::new(&identity.engine_url)?;
+                let hub = HubHttpClient::new(&identity.hub_url, &identity.session_token)?;
+                let new_aok = rotate_aok(&config_dir, &identity, role, &engine, &hub).await?;
+                print_output(
+                    json_mode,
+                    &serde_json::json!({
+                        "rotated": true,
+                        "zone": compute_crypto::COMPUTE_OBJECTS_ZONE,
+                        "key_id_b64": new_aok.key_id_b64(),
+                    }),
+                    &format!(
+                        "rotated {} AOK (key_id={})",
+                        compute_crypto::COMPUTE_OBJECTS_ZONE,
+                        new_aok.key_id_b64()
+                    ),
+                );
+            }
+        },
         Commands::Mcp(args) => match args.action {
             Some(McpAction::PrintConfig) => {
                 println!("{}", compute_mcp::MCP_CLIENT_CONFIG_JSON);
@@ -1747,9 +1787,10 @@ async fn submit_encrypted_job_with_local_config(
         .unwrap_or_else(|| Path::new("."))
         .join("known-peers.json");
     let key_dir = resolve_data_dir(policy_path, data_dir);
-    let (resp, job_key, sync_stats) = submit_encrypted_shards_with_clients_and_stats(
+    let (resp, job_key, sync_stats) = submit_encrypted_shards_with_aok_and_stats(
         &identity,
         &engine,
+        Some(&engine),
         &hub,
         &peer_cache_path,
         &key_dir,

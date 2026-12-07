@@ -569,9 +569,7 @@ export function SettingsView({
               <div className="bh">
                 <b>{webMode ? "Compute Hub Session" : "Orbyn Engine"}</b>
                 <span>
-                  {webMode
-                    ? "Session token stays in memory only and clears when you close this tab"
-                    : "OPAQUE + Ed25519/X25519 keys stay inside Rust & OS storage"}
+                  {webMode ? "Memory only · clears on tab close" : "OPAQUE · local OS storage"}
                 </span>
               </div>
 
@@ -731,11 +729,7 @@ export function SettingsView({
                   </div>
                   <div className="card settings-card">
                     <div className="kv settings-row">
-                      <span>
-                        {webMode
-                          ? "Clear the ephemeral session bearer token from browser memory."
-                          : "Clear local session and device keys on this machine."}
-                      </span>
+                      <span>{webMode ? "Memory-only token" : "Local session & keys"}</span>
                       <button
                         type="button"
                         className="danger"
@@ -758,7 +752,6 @@ export function SettingsView({
                 <>
                   <div className="bh">
                     <b>Connect Web Dashboard</b>
-                    <span>Session stays in memory only and clears when you close this tab</span>
                   </div>
                   <form className="card auth-form" onSubmit={(e) => void handleConnectWeb(e)}>
                     <div className="auth-form-grid">
@@ -842,9 +835,7 @@ export function SettingsView({
                       <div className="t3" style={{ fontSize: "var(--fs-12)", marginTop: "2px" }}>
                         {effectivePendingEmail
                           ? `Enter the 8-character verification code sent to ${effectivePendingEmail}`
-                          : authMode === "signup"
-                            ? "Runs OPAQUE registration natively inside Rust; credentials are never stored in browser storage"
-                            : "Runs OPAQUE login natively inside Rust; credentials are never stored in browser storage"}
+                          : "OPAQUE auth · credentials stay in Rust"}
                       </div>
                     </div>
                     {!effectivePendingEmail && (
@@ -1092,7 +1083,7 @@ export function SettingsView({
 
                   <div className="card">
                     <p className="t2" style={{ fontSize: "var(--fs-12-5)" }}>
-                      Or authenticate from a terminal using the CLI:
+                      CLI fallback
                     </p>
                     <pre className="term">
                       {effectivePendingEmail
@@ -1111,7 +1102,6 @@ export function SettingsView({
             <>
               <div className="bh">
                 <b>Appearance</b>
-                <span>Synced with the Orbyn product lineup</span>
               </div>
 
               <div className="card settings-card">
@@ -1161,11 +1151,6 @@ export function SettingsView({
                   </div>
                 )}
               </div>
-
-              <span className="inline-note">
-                Choose Light, Dark, Dim, or follow your OS preference. Dark and Dim also set the
-                palette used when Theme is set to System.
-              </span>
             </>
           )}
 
@@ -1173,13 +1158,12 @@ export function SettingsView({
             <>
               <div className="bh">
                 <b>One-Click Agent Setup</b>
-                <span>Install Orbyn Compute MCP safely without touching existing servers</span>
               </div>
 
               {webMode ? (
                 <div className="card settings-card">
                   <div className="kv settings-row">
-                    <span>One-click local agent config is available in the Desktop app.</span>
+                    <span>One-click MCP setup</span>
                     <span className="pillx">Desktop only</span>
                   </div>
                 </div>
@@ -1263,7 +1247,6 @@ export function SettingsView({
 
               <div className="bh">
                 <b>MCP Server Configuration</b>
-                <span>Connect AI coding agents via stdio or loopback HTTP</span>
               </div>
 
               <div className="card settings-card">
@@ -1301,9 +1284,6 @@ export function SettingsView({
             <>
               <div className="bh">
                 <b>About Orbyn Compute</b>
-                <span>
-                  {webMode ? "Remote fleet & queue web dashboard" : "Desktop & local daemon controller"}
-                </span>
               </div>
 
               <div className="card settings-card">
@@ -1330,14 +1310,8 @@ export function SettingsView({
                   <span className="pillx">Local authority</span>
                 </div>
                 <p className="t2" style={{ fontSize: "var(--fs-12-5)" }}>
-                  Each machine chooses its <span className="mono">DeviceRole</span> (
-                  <span className="mono">client</span>, <span className="mono">node</span>, or{" "}
-                  <span className="mono">both</span>) and hard resource ceilings locally. Remote
-                  callers can pause, drain, or lower active budgets within your local ceiling, but
-                  can never enable sharing on a <span className="mono">client</span> machine or
-                  raise local limits. Job inputs, commands, logs, and artifacts are end-to-end
-                  encrypted with <span className="mono">XChaCha20-Poly1305</span> before leaving
-                  your device.
+                  Device roles, resource ceilings, and <span className="mono">XChaCha20-Poly1305</span>{" "}
+                  encryption stay local; remote callers can only pause, drain, or tighten budgets.
                 </p>
               </div>
             </>

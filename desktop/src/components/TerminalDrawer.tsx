@@ -274,9 +274,7 @@ export function TerminalDrawer({
           aria-label="Terminal output"
         >
           {output ||
-            (connecting
-              ? "Establishing E2E-encrypted X25519 shell session…"
-              : "Connected. Type a command and press Enter (↑/↓ for history).")}
+            (connecting ? "Connecting…" : "Connected · ↑/↓ for history")}
         </pre>
 
         {closedMessage && (

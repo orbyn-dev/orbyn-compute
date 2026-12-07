@@ -184,11 +184,6 @@ export function FleetView({
     <>
       <div className="ph">
         <h1>Fleet</h1>
-        <span className="sub">
-          {loggedIn
-            ? `${nodes.length} node${nodes.length === 1 ? "" : "s"} on ${daemon?.auth.hub_url ?? "Hub"}`
-            : "Signed out"}
-        </span>
         <div className="acts">
           {loggedIn && (
             <span className="pillx on" aria-label="Live fleet updates">
@@ -210,22 +205,10 @@ export function FleetView({
 
       {!loggedIn ? (
         <div className="empty">
-          <h3>
-            {webMode ? "Connect to Compute Hub to inspect your fleet" : "Sign in to view your compute fleet"}
-          </h3>
-          <p>
-            {webMode ? (
-              "Connect with a session bearer token in memory (never written to browser storage) to monitor nodes, toggle sharing limits, and send Wake-on-LAN."
-            ) : (
-              <>
-                Authenticate locally with <span className="mono">orbyn-compute login</span> to list
-                registered nodes, inspect capacity, and pause or drain workers across your account.
-              </>
-            )}
-          </p>
-          {webMode && onConnectHub && (
+          <h3>{webMode ? "Connect to view fleet" : "Sign in to view fleet"}</h3>
+          {onConnectHub && (
             <button type="button" className="btn" onClick={onConnectHub}>
-              Connect to Compute Hub
+              {webMode ? "Connect" : "Sign In"}
             </button>
           )}
         </div>
@@ -281,18 +264,13 @@ export function FleetView({
 
           {nodes.length === 0 && !error ? (
             <div className="empty">
-              <h3>No nodes registered yet</h3>
-              <p>
-                Initialize a machine as <span className="mono">node</span> or{" "}
-                <span className="mono">both</span> and start the daemon with{" "}
-                <span className="mono">orbyn-compute node start</span>.
-              </p>
+              <h3>No nodes registered</h3>
+              <p className="mono">orbyn-compute node start</p>
             </div>
           ) : (
             <div className="blk">
               <div className="bh">
-                <b>Connected &amp; Registered Machines</b>
-                <span>Remote controls obey each node&apos;s local ceiling</span>
+                <b>Machines</b>
               </div>
               <div className="table-wrap">
                 <table className="data-table fleet-table">

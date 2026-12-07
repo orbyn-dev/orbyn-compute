@@ -727,6 +727,7 @@ mod tests {
                 write_ms: 3,
                 materialize_ms: 15,
             }),
+            snapshot: None,
         };
         let full_json = serde_json::to_string(&full).expect("serialize full sync stats");
         assert_eq!(
@@ -969,6 +970,35 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<BisectResult>(bis_val).expect("de bisect"),
             bis
+        );
+    }
+
+    #[test]
+    fn phase4_snapshot_lineage_serde_compat_and_omits_none() {
+        let empty = SyncStats::default();
+        let val = serde_json::to_value(&empty).expect("ser empty sync stats");
+        assert!(
+            !val.as_object().expect("obj").contains_key("snapshot"),
+            "snapshot: None must be omitted on wire"
+        );
+
+        let with_snap = SyncStats {
+            job_id: Some("job_1".into()),
+            snapshot: Some(SnapshotLineage {
+                snapshot_id: "snap_9d1e04".into(),
+                parent_snapshot_id: Some("snap_8a4f2c".into()),
+                git_commit_sha: Some("a".repeat(40)),
+                changed_files: 14,
+                bytes_transferred: 18_400_000,
+                bytes_saved: 1_420_000_000,
+                created_at_unix: 1_750_000_000,
+            }),
+            ..SyncStats::default()
+        };
+        let encoded = serde_json::to_string(&with_snap).expect("ser snapshot");
+        assert_eq!(
+            serde_json::from_str::<SyncStats>(&encoded).expect("de snapshot"),
+            with_snap
         );
     }
 }

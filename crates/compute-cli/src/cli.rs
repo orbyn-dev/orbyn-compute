@@ -95,6 +95,27 @@ pub enum Commands {
     Mcp(McpArgs),
     /// Run a parallel fleet git bisect across a commit range without mutating the working tree.
     Bisect(BisectArgs),
+    /// Inspect local client-side incremental workspace snapshot lineage.
+    Snapshots(SnapshotsArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct SnapshotsArgs {
+    #[command(subcommand)]
+    pub action: SnapshotsSubcommand,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SnapshotsSubcommand {
+    /// List recorded client-side incremental workspace snapshots newest-first.
+    List {
+        /// Optional workspace directory to filter snapshots by.
+        #[arg(long, value_name = "DIR")]
+        dir: Option<PathBuf>,
+        /// Maximum number of snapshots to display.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -1852,6 +1873,43 @@ mod tests {
             Cli::try_parse_from(["orbyn-compute", "test", "."]).expect("parse default test");
         match test_default.command {
             Commands::Test(t) => assert!(t.sparse.is_empty()),
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_phase4_snapshots_list_command() {
+        let default_list = Cli::try_parse_from(["orbyn-compute", "snapshots", "list"])
+            .expect("parse snapshots list");
+        match default_list.command {
+            Commands::Snapshots(s) => match s.action {
+                SnapshotsSubcommand::List { dir, limit } => {
+                    assert!(dir.is_none());
+                    assert_eq!(limit, 20);
+                }
+            },
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let filtered = Cli::try_parse_from([
+            "orbyn-compute",
+            "--json",
+            "snapshots",
+            "list",
+            "--dir",
+            "/tmp/my-repo",
+            "--limit",
+            "5",
+        ])
+        .expect("parse snapshots list --dir --limit");
+        assert!(filtered.json);
+        match filtered.command {
+            Commands::Snapshots(s) => match s.action {
+                SnapshotsSubcommand::List { dir, limit } => {
+                    assert_eq!(dir, Some(PathBuf::from("/tmp/my-repo")));
+                    assert_eq!(limit, 5);
+                }
+            },
             other => panic!("unexpected: {other:?}"),
         }
     }

@@ -3,6 +3,7 @@
 pub mod affected;
 pub mod bisect;
 pub mod dag;
+pub mod derived;
 pub mod policy;
 pub mod scheduler;
 pub mod sparse;

@@ -504,8 +504,8 @@ export function SettingsView({
     };
 
   return (
-    <div className="split">
-      <div className="l" aria-label="Settings categories">
+    <div className="split settings-split">
+      <div className="l settings-nav" aria-label="Settings categories">
         <label className="search">
           <Icon name="search" small />
           <input
@@ -520,20 +520,22 @@ export function SettingsView({
             No matching settings
           </p>
         ) : (
-          shown.map((item) => {
-            const active = section === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                className={active ? "nav on" : "nav"}
-                aria-current={active ? "true" : undefined}
-                onClick={() => selectSection(item.id)}
-              >
-                {item.label}
-              </button>
-            );
-          })
+          <div className="settings-nav-tabs">
+            {shown.map((item) => {
+              const active = section === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={active ? "nav on" : "nav"}
+                  aria-current={active ? "true" : undefined}
+                  onClick={() => selectSection(item.id)}
+                >
+                  {item.label}
+                </button>
+              );
+            })}
+          </div>
         )}
       </div>
 

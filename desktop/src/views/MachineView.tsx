@@ -213,11 +213,9 @@ export function MachineView({
       <>
         <div className="ph">
           <h1>This Machine</h1>
-          <span className="sub">Loading local node policy…</span>
         </div>
         <div className="empty">
           <h3>Loading machine policy…</h3>
-          <p>Inspecting local node daemon IPC and hardware capabilities.</p>
         </div>
       </>
     );
@@ -689,7 +687,7 @@ export function MachineView({
             <b>Role &amp; Sharing</b>
             <span>{roleLabel(daemon.role)}</span>
           </div>
-          <div className="srow">
+          <div className="srow srow-toggle">
             <div className="lab2">
               <b>Share local compute</b>
               {(isClient || !daemon.running) && (
@@ -707,7 +705,7 @@ export function MachineView({
             </div>
           </div>
 
-          <div className="srow">
+          <div className="srow srow-toggle">
             <div className="lab2">
               <b>Start daemon on login</b>
               <small>
@@ -763,7 +761,7 @@ export function MachineView({
                 Max {ceilingCpuMax} {ceilingCpuMax === 1 ? "core" : "cores"}
               </small>
             </div>
-            <div className="ctrl" style={{ width: "260px" }}>
+            <div className="ctrl slider-row">
               <input
                 aria-label="CPU cores"
                 className="range"
@@ -792,7 +790,7 @@ export function MachineView({
               <b>CPU Share (%)</b>
               <small>Max {ceilingCpuPctMax}%</small>
             </div>
-            <div className="ctrl" style={{ width: "260px" }}>
+            <div className="ctrl slider-row">
               <input
                 aria-label="CPU percent"
                 className="range"
@@ -823,7 +821,7 @@ export function MachineView({
               <b>Memory Cap</b>
               <small>Max {formatBytes(ceiling.max_memory_bytes)}</small>
             </div>
-            <div className="ctrl" style={{ width: "260px" }}>
+            <div className="ctrl slider-row">
               <input
                 aria-label="Memory GiB"
                 className="range"
@@ -855,7 +853,7 @@ export function MachineView({
               <b>Storage Cache Quota</b>
               <small>Max {formatBytes(ceiling.max_storage_bytes)}</small>
             </div>
-            <div className="ctrl" style={{ width: "260px" }}>
+            <div className="ctrl slider-row">
               <input
                 aria-label="Storage GiB"
                 className="range"
@@ -889,7 +887,7 @@ export function MachineView({
                 Max {ceilingLeasesMax} {ceilingLeasesMax === 1 ? "lease" : "leases"}
               </small>
             </div>
-            <div className="ctrl" style={{ width: "260px" }}>
+            <div className="ctrl slider-row">
               <input
                 aria-label="Max concurrent leases"
                 className="range"
@@ -963,7 +961,7 @@ export function MachineView({
             </div>
           </div>
 
-          <div style={{ display: "flex", gap: "8px", alignItems: "center", paddingTop: "8px" }}>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "center", paddingTop: "8px" }}>
             <button
               type="button"
               className="btn"
@@ -992,7 +990,7 @@ export function MachineView({
             <b>Quiet Hours &amp; Wake-on-LAN</b>
           </div>
           <form className="card" onSubmit={(e) => void handleSaveScheduleAndWol(e)}>
-            <div className="srow" style={{ borderTop: 0, paddingTop: 0 }}>
+            <div className="srow srow-toggle" style={{ borderTop: 0, paddingTop: 0 }}>
               <div className="lab2">
                 <b>Enable quiet hours</b>
               </div>
@@ -1118,9 +1116,7 @@ export function MachineView({
             </div>
             <div className="kv">
               <span>Directory</span>
-              <b className="mono" style={{ maxWidth: "220px", overflow: "hidden", textOverflow: "ellipsis" }}>
-                {daemon.cache.data_dir}
-              </b>
+              <b className="mono path-wrap">{daemon.cache.data_dir}</b>
             </div>
           </div>
 

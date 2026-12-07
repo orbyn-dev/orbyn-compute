@@ -597,16 +597,15 @@ export function JobsView({
         <div className="acts">
           {loggedIn && (
             <form
+              className="inspect-form"
               onSubmit={(e) => void handleInspectLookup(e)}
-              style={{ display: "flex", alignItems: "center", gap: "6px" }}
             >
               <input
                 aria-label="Inspect job ID"
-                className="field mono"
+                className="field mono inspect-input"
                 placeholder="job_..."
                 value={lookupId}
                 onChange={(e) => setLookupId(e.target.value)}
-                style={{ width: "180px", height: "30px" }}
               />
               <button type="submit" className="ghost" disabled={loading || !lookupId.trim()}>
                 Inspect
@@ -702,7 +701,7 @@ export function JobsView({
               <p className="mono">orbyn-compute run</p>
             </div>
           ) : (
-            <div className="split">
+            <div className="split jobs-split">
               <div className="l" aria-label="Tracked jobs">
                 {jobs.map((job) => {
                   const doneCount = job.shards.filter((s) => s.state === "completed").length;
@@ -759,7 +758,7 @@ export function JobsView({
                             {statusLabel(selectedJob.failure_policy)}
                           </div>
                         </div>
-                        <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
+                        <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
                           {(selectedJob.state === "queued" ||
                             selectedJob.state === "waiting_for_node") && (
                             <select
@@ -841,21 +840,23 @@ export function JobsView({
                               const sTone = shardStateTone(shard.state);
                               return (
                                 <tr className="data-row" key={shard.shard_id}>
-                                  <td className="mono truncate">{shard.shard_id}</td>
-                                  <td>
+                                  <td data-label="Shard" className="mono truncate">
+                                    {shard.shard_id}
+                                  </td>
+                                  <td data-label="State">
                                     <span className={`pillx ${sTone === "neutral" ? "" : sTone}`}>
                                       {statusLabel(shard.state)}
                                     </span>
                                   </td>
-                                  <td className="mono t3 truncate">
+                                  <td data-label="Worker" className="mono t3 truncate">
                                     {shard.assigned_device_id
                                       ? shortId(shard.assigned_device_id, 12)
                                       : "—"}
                                   </td>
-                                  <td className="mono">
+                                  <td data-label="Attempt" className="mono">
                                     {shard.attempt}/{shard.max_attempts}
                                   </td>
-                                  <td className="mono col-right">
+                                  <td data-label="Exit" className="mono col-right">
                                     {shard.exit_code !== undefined ? shard.exit_code : "—"}
                                   </td>
                                 </tr>

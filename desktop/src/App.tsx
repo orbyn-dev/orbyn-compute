@@ -29,6 +29,14 @@ export const SIDEBAR_WIDTH_KEY = "orbyn-compute-sidebar-width";
 export const SIDEBAR_DEFAULT_WIDTH = 224;
 export const SIDEBAR_MIN_WIDTH = 180;
 export const SIDEBAR_MAX_WIDTH = 420;
+const NARROW_MEDIA_QUERY = "(max-width: 767px)";
+
+function readIsNarrowViewport(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return false;
+  }
+  return window.matchMedia(NARROW_MEDIA_QUERY).matches;
+}
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: IconName }> = [
   { id: "fleet", label: "Fleet", icon: "cpu" },
@@ -110,7 +118,8 @@ export function App({
   const [daemonError, setDaemonError] = useState<string | null>(null);
   const [themeChoice, setThemeChoice] = useState<ThemeChoice>(() => readStoredChoice());
   const [darkTheme, setDarkThemeState] = useState<DarkTheme>(() => readDarkTheme());
-  const [sidebarHidden, setSidebarHidden] = useState(false);
+  const [narrowViewport, setNarrowViewport] = useState<boolean>(() => readIsNarrowViewport());
+  const [sidebarHidden, setSidebarHidden] = useState<boolean>(() => readIsNarrowViewport());
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => readStoredSidebarWidth());
   const [draggingRail, setDraggingRail] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -125,6 +134,7 @@ export function App({
   >([]);
 
   const sheetRef = useRef<HTMLElement>(null);
+  const sidebarToggleRef = useRef<HTMLButtonElement>(null);
   const paletteInputRef = useRef<HTMLInputElement>(null);
   const refreshInFlightRef = useRef(false);
   const daemonSeqRef = useRef(0);
@@ -277,14 +287,49 @@ export function App({
     };
   }, [refreshDaemon]);
 
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const mql = window.matchMedia(NARROW_MEDIA_QUERY);
+    const onChange = (ev: MediaQueryListEvent) => {
+      setNarrowViewport(ev.matches);
+      setSidebarHidden(ev.matches);
+    };
+    setNarrowViewport(mql.matches);
+    if (typeof mql.addEventListener === "function") {
+      mql.addEventListener("change", onChange);
+      return () => mql.removeEventListener("change", onChange);
+    }
+    if (typeof mql.addListener === "function") {
+      mql.addListener(onChange);
+      return () => mql.removeListener(onChange);
+    }
+    return undefined;
+  }, []);
+
   const toggleSidebar = useCallback(() => {
     dragCleanupRef.current?.();
     setSidebarHidden((prev) => !prev);
   }, []);
 
+  const closeMobileDrawer = useCallback(
+    (returnFocus = false) => {
+      if (!narrowViewport) return;
+      setSidebarHidden(true);
+      if (returnFocus) {
+        sidebarToggleRef.current?.focus();
+      }
+    },
+    [narrowViewport],
+  );
+
   const openPalette = useCallback(() => {
+    if (narrowViewport) {
+      setSidebarHidden(true);
+    }
     setPaletteOpen(true);
-  }, []);
+  }, [narrowViewport]);
 
   useEffect(() => {
     if (paletteOpen) {
@@ -302,6 +347,12 @@ export function App({
         return;
       }
 
+      if (!paletteOpen && narrowViewport && !sidebarHidden && e.key === "Escape") {
+        e.preventDefault();
+        closeMobileDrawer(true);
+        return;
+      }
+
       if (
         (e.metaKey || e.ctrlKey) &&
         !e.shiftKey &&
@@ -309,6 +360,9 @@ export function App({
         e.key.toLowerCase() === "k"
       ) {
         e.preventDefault();
+        if (narrowViewport) {
+          setSidebarHidden(true);
+        }
         setPaletteOpen((prev) => !prev);
         return;
       }
@@ -327,7 +381,7 @@ export function App({
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [paletteOpen, toggleSidebar]);
+  }, [closeMobileDrawer, narrowViewport, paletteOpen, sidebarHidden, toggleSidebar]);
 
   const handleThemeChange = (choice: ThemeChoice) => {
     chooseTheme(choice);
@@ -659,7 +713,8 @@ export function App({
   const openAccountSettings = useCallback(() => {
     setSettingsNavRequest((prev) => ({ section: "account", nonce: prev.nonce + 1 }));
     setTab("settings");
-  }, []);
+    closeMobileDrawer();
+  }, [closeMobileDrawer]);
   const browserPreview = effectiveMode === "demo";
   const activeLeaseCount = daemon
     ? (daemon.capabilities.active_lease_count ?? daemon.active_leases.length)
@@ -690,11 +745,12 @@ export function App({
 
   return (
     <div
-      className={`app${sidebarHidden ? " side-hidden" : ""}`}
+      className={`app${sidebarHidden ? " side-hidden" : ""}${narrowViewport ? " side-narrow" : ""}`}
       style={{ "--side-w": `${sidebarWidth}px` } as React.CSSProperties}
     >
       <div className="tb" data-tauri-drag-region="">
         <button
+          ref={sidebarToggleRef}
           type="button"
           className="tbi"
           aria-label="Toggle sidebar"
@@ -705,6 +761,16 @@ export function App({
           <Icon name="sidebar" size={16} />
         </button>
       </div>
+
+      {narrowViewport && !sidebarHidden && (
+        <button
+          type="button"
+          className="side-backdrop"
+          aria-label="Close navigation drawer"
+          tabIndex={-1}
+          onClick={() => closeMobileDrawer(true)}
+        />
+      )}
 
       <aside className="side" aria-label="Primary navigation">
         <button
@@ -728,7 +794,10 @@ export function App({
                 type="button"
                 className={`nav ${active ? "on" : ""}`}
                 aria-current={active ? "page" : undefined}
-                onClick={() => setTab(item.id)}
+                onClick={() => {
+                  setTab(item.id);
+                  closeMobileDrawer();
+                }}
               >
                 <Icon name={item.icon} />
                 <span className="lbl">{item.label}</span>
@@ -748,7 +817,10 @@ export function App({
             type="button"
             className={`nav bottom ${tab === SETTINGS_ITEM.id ? "on" : ""}`}
             aria-current={tab === SETTINGS_ITEM.id ? "page" : undefined}
-            onClick={() => setTab(SETTINGS_ITEM.id)}
+            onClick={() => {
+              setTab(SETTINGS_ITEM.id);
+              closeMobileDrawer();
+            }}
           >
             <Icon name={SETTINGS_ITEM.icon} />
             <span className="lbl">{SETTINGS_ITEM.label}</span>

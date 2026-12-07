@@ -41,7 +41,7 @@ const PAIRING_REDEEM_MAX_ATTEMPTS: usize = 10;
 const PAIRING_RATE_LIMIT_MAX_KEYS: usize = 4096;
 const WAKE_COOLDOWN: Duration = Duration::from_secs(5);
 const WAKE_COOLDOWN_MAX_KEYS: usize = 4096;
-const WEB_CSP: &str = "default-src 'self'; script-src 'self'; font-src 'self' data:; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self' https: http://127.0.0.1:* http://localhost:* http://[::1]:*; object-src 'none'; form-action 'self'; frame-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+const WEB_CSP: &str = "default-src 'self'; script-src 'self'; font-src 'self' data:; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self' https: http://127.0.0.1:* http://localhost:*; object-src 'none'; form-action 'self'; frame-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 fn validated_web_dist_dir(path: Option<&std::path::Path>) -> Option<PathBuf> {
     let dir = path?;
@@ -1006,6 +1006,11 @@ mod tests {
         assert!(csp.contains("font-src 'self' data:"), "{csp}");
         assert!(csp.contains("img-src 'self' data:"), "{csp}");
         assert!(csp.contains("style-src 'self' 'unsafe-inline'"), "{csp}");
+        assert!(
+            csp.contains("connect-src 'self' https: http://127.0.0.1:* http://localhost:*;"),
+            "{csp}"
+        );
+        assert!(!csp.contains("http://[::1]:*"), "{csp}");
         assert!(csp.contains("object-src 'none'"), "{csp}");
         assert!(csp.contains("form-action 'self'"), "{csp}");
         assert!(csp.contains("frame-src 'none'"), "{csp}");

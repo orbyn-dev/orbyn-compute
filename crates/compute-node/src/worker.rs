@@ -5,17 +5,17 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use chrono::Timelike as _;
 use compute_contracts::{
     ActiveLeaseRef, CasDigest, DeviceRole, JobSpec, JobStatusResponse, LeaseGrant,
-    LogsPageResponse, MerkleManifest, NodeBudget, NodeClientMessage, NodeConnectProof,
-    NodeControlAction, NodeServerMessage, PolitenessMode, ScopedWorkerCert, ScopedWorkerView,
-    ShardEdge, ShardFailureKind, ShardOutputRef, ShardSpec, ShardState, SubmitJobRequest,
-    WrappedKeyEnvelope,
+    LogsPageResponse, MaterializeSyncStats, MerkleManifest, NodeBudget, NodeClientMessage,
+    NodeConnectProof, NodeControlAction, NodeServerMessage, PolitenessMode, ScopedWorkerCert,
+    ScopedWorkerView, ShardEdge, ShardFailureKind, ShardOutputRef, ShardSpec, ShardState,
+    SubmitJobRequest, SubmitSyncStats, WrappedKeyEnvelope,
 };
 use compute_core::dag::DagPlan;
 use compute_core::policy::{build_wol_magic_packet, is_within_quiet_hours};
@@ -489,6 +489,130 @@ pub fn populate_action_key_hashes(
     Ok(())
 }
 
+pub(crate) fn duration_ms(dur: Duration) -> u64 {
+    u64::try_from(dur.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Accumulates sub-millisecond durations and counts while materializing a shard workspace.
+#[derive(Debug)]
+pub(crate) struct MaterializeStatsAccumulator {
+    started_at: Instant,
+    chunks_needed: u64,
+    chunks_local_hit: u64,
+    chunks_lan_hit: u64,
+    chunks_hub_fetched: u64,
+    bytes_fetched_lan: u64,
+    bytes_fetched_hub: u64,
+    fetch_dur: Duration,
+    verify_decrypt_dur: Duration,
+    write_dur: Duration,
+}
+
+impl Default for MaterializeStatsAccumulator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MaterializeStatsAccumulator {
+    pub(crate) fn new() -> Self {
+        Self {
+            started_at: Instant::now(),
+            chunks_needed: 0,
+            chunks_local_hit: 0,
+            chunks_lan_hit: 0,
+            chunks_hub_fetched: 0,
+            bytes_fetched_lan: 0,
+            bytes_fetched_hub: 0,
+            fetch_dur: Duration::ZERO,
+            verify_decrypt_dur: Duration::ZERO,
+            write_dur: Duration::ZERO,
+        }
+    }
+
+    pub(crate) fn record_local_hit(&mut self, verify_dur: Duration) {
+        self.chunks_needed = self.chunks_needed.saturating_add(1);
+        self.chunks_local_hit = self.chunks_local_hit.saturating_add(1);
+        self.verify_decrypt_dur += verify_dur;
+    }
+
+    pub(crate) fn record_lan_hit(
+        &mut self,
+        ciphertext_bytes: u64,
+        fetch_dur: Duration,
+        verify_decrypt_dur: Duration,
+    ) {
+        self.chunks_needed = self.chunks_needed.saturating_add(1);
+        self.chunks_lan_hit = self.chunks_lan_hit.saturating_add(1);
+        self.bytes_fetched_lan = self.bytes_fetched_lan.saturating_add(ciphertext_bytes);
+        self.fetch_dur += fetch_dur;
+        self.verify_decrypt_dur += verify_decrypt_dur;
+    }
+
+    pub(crate) fn record_hub_fetch(
+        &mut self,
+        ciphertext_bytes: u64,
+        fetch_dur: Duration,
+        verify_decrypt_dur: Duration,
+    ) {
+        self.chunks_needed = self.chunks_needed.saturating_add(1);
+        self.chunks_hub_fetched = self.chunks_hub_fetched.saturating_add(1);
+        self.bytes_fetched_hub = self.bytes_fetched_hub.saturating_add(ciphertext_bytes);
+        self.fetch_dur += fetch_dur;
+        self.verify_decrypt_dur += verify_decrypt_dur;
+    }
+
+    pub(crate) fn record_verify_decrypt(&mut self, dur: Duration) {
+        self.verify_decrypt_dur += dur;
+    }
+
+    pub(crate) fn record_write(&mut self, dur: Duration) {
+        self.write_dur += dur;
+    }
+
+    pub(crate) fn finish(&self) -> MaterializeSyncStats {
+        MaterializeSyncStats {
+            chunks_needed: self.chunks_needed,
+            chunks_local_hit: self.chunks_local_hit,
+            chunks_lan_hit: self.chunks_lan_hit,
+            chunks_hub_fetched: self.chunks_hub_fetched,
+            bytes_fetched_lan: self.bytes_fetched_lan,
+            bytes_fetched_hub: self.bytes_fetched_hub,
+            fetch_ms: duration_ms(self.fetch_dur),
+            verify_decrypt_ms: duration_ms(self.verify_decrypt_dur),
+            write_ms: duration_ms(self.write_dur),
+            materialize_ms: duration_ms(self.started_at.elapsed()),
+        }
+    }
+}
+
+/// Emits one structured `tracing` event (`target = "compute::sync_stats"`) with counts, bytes,
+/// and durations only (never plaintext paths or file names).
+pub(crate) fn emit_materialize_sync_stats(
+    job_id: &str,
+    shard_id: &str,
+    lease_id: u64,
+    stats: &MaterializeSyncStats,
+) {
+    tracing::info!(
+        target: "compute::sync_stats",
+        job_id = %job_id,
+        shard_id = %shard_id,
+        lease_id = lease_id,
+        chunks_needed = stats.chunks_needed,
+        chunks_local_hit = stats.chunks_local_hit,
+        chunks_lan_hit = stats.chunks_lan_hit,
+        chunks_hub_fetched = stats.chunks_hub_fetched,
+        bytes_fetched_lan = stats.bytes_fetched_lan,
+        bytes_fetched_hub = stats.bytes_fetched_hub,
+        fetch_ms = stats.fetch_ms,
+        verify_decrypt_ms = stats.verify_decrypt_ms,
+        write_ms = stats.write_ms,
+        materialize_ms = stats.materialize_ms,
+        "sync_stats"
+    );
+}
+
 /// Builds, encrypts, and uploads workspace + command chunks for a [`SubmitJobRequest`].
 ///
 /// The Hub receives only `JobSpec`, per-recipient `WrappedKeyEnvelope`s, and sealed ciphertext.
@@ -500,6 +624,34 @@ pub async fn prepare_and_upload_job(
     shard_commands: &HashMap<String, EncryptedShardCommand>,
     cas: &dyn CasTransport,
 ) -> Result<(SubmitJobRequest, JobKey, MerkleManifest), NodeError> {
+    let (req, job_key, manifest, _stats) = prepare_and_upload_job_with_stats(
+        job,
+        submitter_keys,
+        recipients,
+        workspace_files,
+        shard_commands,
+        cas,
+    )
+    .await?;
+    Ok((req, job_key, manifest))
+}
+
+/// Builds, encrypts, and uploads workspace + command chunks while recording [`SubmitSyncStats`].
+pub async fn prepare_and_upload_job_with_stats(
+    job: &JobSpec,
+    submitter_keys: &DeviceKeys,
+    recipients: &[(String, DevicePublic)],
+    workspace_files: &[ManifestInputFile<'_>],
+    shard_commands: &HashMap<String, EncryptedShardCommand>,
+    cas: &dyn CasTransport,
+) -> Result<(SubmitJobRequest, JobKey, MerkleManifest, SubmitSyncStats), NodeError> {
+    let total_start = Instant::now();
+    let files_scanned = u64::try_from(workspace_files.len()).unwrap_or(u64::MAX);
+    let bytes_scanned = workspace_files
+        .iter()
+        .fold(0u64, |acc, f| acc.saturating_add(f.data.len() as u64));
+
+    let hash_start = Instant::now();
     let mut job_with_manifest = job.clone();
     if job_with_manifest
         .shards
@@ -531,6 +683,8 @@ pub async fn prepare_and_upload_job(
     }
 
     let (manifest, plain_chunks) = build_merkle_manifest(&all_files, MAX_CHUNK_BYTES)?;
+    let hash_dur = hash_start.elapsed();
+
     let job_key = JobKey::generate()?;
 
     job_with_manifest.manifest_digest = Some(CasDigest {
@@ -540,6 +694,10 @@ pub async fn prepare_and_upload_job(
     job_with_manifest.wrapped_key_recipients =
         recipients.iter().map(|(id, _)| id.clone()).collect();
 
+    let mut seal_dur = Duration::ZERO;
+    let mut upload_dur = Duration::ZERO;
+
+    let wrap_start = Instant::now();
     let sender_signing_b64 = B64.encode(submitter_keys.public().signing);
     let mut wrapped_keys = Vec::with_capacity(recipients.len());
     for (device_id, recipient_pub) in recipients {
@@ -558,48 +716,89 @@ pub async fn prepare_and_upload_job(
             signature: B64.encode(wrapped.signature),
         });
     }
+    seal_dur += wrap_start.elapsed();
+
+    let chunks_total = u64::try_from(plain_chunks.len()).unwrap_or(u64::MAX);
+    let mut chunks_missing = 0u64;
+    let mut chunks_skipped = 0u64;
+    let mut bytes_uploaded = 0u64;
 
     if !plain_chunks.is_empty() {
         let candidate_hashes: Vec<String> = plain_chunks
             .iter()
             .map(|c| c.digest.blake3_hex.clone())
             .collect();
+        let missing_start = Instant::now();
         let missing: HashSet<String> = cas
             .missing_chunks_scoped(&job_with_manifest.job_id, candidate_hashes)
             .await?
             .into_iter()
             .collect();
+        upload_dur += missing_start.elapsed();
+
         for chunk in plain_chunks {
             if missing.contains(&chunk.digest.blake3_hex) {
+                let seal_start = Instant::now();
                 let sealed = job_key.seal_chunk(
                     &job_with_manifest.account_id,
                     &job_with_manifest.job_id,
                     &chunk.data,
                 )?;
+                let sealed_bytes = sealed.payload.to_bytes();
+                seal_dur += seal_start.elapsed();
+
+                let sealed_len = u64::try_from(sealed_bytes.len()).unwrap_or(u64::MAX);
+                let put_start = Instant::now();
                 cas.put_chunk_scoped(
                     &job_with_manifest.job_id,
                     &chunk.digest.blake3_hex,
-                    sealed.payload.to_bytes(),
+                    sealed_bytes,
                 )
                 .await?;
+                upload_dur += put_start.elapsed();
+
+                chunks_missing = chunks_missing.saturating_add(1);
+                bytes_uploaded = bytes_uploaded.saturating_add(sealed_len);
+            } else {
+                chunks_skipped = chunks_skipped.saturating_add(1);
             }
         }
     }
 
+    let seal_manifest_start = Instant::now();
     let sealed_manifest = job_key.seal_manifest(
         &job_with_manifest.account_id,
         &job_with_manifest.job_id,
         &manifest,
     )?;
+    let sealed_manifest_bytes = sealed_manifest.to_bytes();
+    let sealed_manifest_b64 = B64.encode(&sealed_manifest_bytes);
+    seal_dur += seal_manifest_start.elapsed();
+
+    let stats = SubmitSyncStats {
+        files_scanned,
+        bytes_scanned,
+        manifest_bytes: u64::try_from(sealed_manifest_bytes.len()).unwrap_or(u64::MAX),
+        chunks_total,
+        chunks_missing,
+        chunks_skipped,
+        bytes_uploaded,
+        scan_ms: 0,
+        hash_ms: duration_ms(hash_dur),
+        seal_ms: duration_ms(seal_dur),
+        upload_ms: duration_ms(upload_dur),
+        total_ms: duration_ms(total_start.elapsed()),
+    };
 
     Ok((
         SubmitJobRequest {
             job: job_with_manifest,
             wrapped_keys,
-            sealed_manifest: B64.encode(sealed_manifest.to_bytes()),
+            sealed_manifest: sealed_manifest_b64,
         },
         job_key,
         manifest,
+        stats,
     ))
 }
 
@@ -1653,6 +1852,7 @@ impl WorkerRuntime {
         })?;
 
         let mut pinned_hashes = Vec::new();
+        let mut mat_acc = MaterializeStatsAccumulator::new();
         let stage_res = async {
             let cmd = self
                 .stage_manifest(
@@ -1664,14 +1864,17 @@ impl WorkerRuntime {
                     &workspace_dir,
                     policy.ceiling.max_storage_bytes,
                     &mut pinned_hashes,
+                    &mut mat_acc,
                 )
                 .await?;
             if (sealed_manifest_bytes.len() as u64) <= policy.ceiling.max_storage_bytes {
+                let write_start = Instant::now();
                 let _ = self.cache.put_unverified_blob(
                     &manifest_digest.blake3_hex,
                     &sealed_manifest_bytes,
                     policy.ceiling.max_storage_bytes,
                 );
+                mat_acc.record_write(write_start.elapsed());
             }
             if !parent_outputs.is_empty() {
                 self.stage_parent_outputs(
@@ -1683,6 +1886,7 @@ impl WorkerRuntime {
                     &workspace_dir,
                     policy.ceiling.max_storage_bytes,
                     &mut pinned_hashes,
+                    &mut mat_acc,
                 )
                 .await?;
             }
@@ -1691,7 +1895,16 @@ impl WorkerRuntime {
         .await;
 
         let exec_cmd = match stage_res {
-            Ok(cmd) => cmd,
+            Ok(cmd) => {
+                let mat_stats = mat_acc.finish();
+                emit_materialize_sync_stats(
+                    &lease.job_id,
+                    &lease.shard_id,
+                    lease.lease_id,
+                    &mat_stats,
+                );
+                cmd
+            }
             Err(err) => {
                 for h in pinned_hashes {
                     let _ = self.cache.unpin(&h);
@@ -1811,7 +2024,10 @@ impl WorkerRuntime {
         Ok(final_outcome)
     }
 
-    async fn try_fetch_chunk_from_lan(&self, blake3_hex: &str) -> Option<Vec<u8>> {
+    async fn try_fetch_chunk_from_lan_with_stats(
+        &self,
+        blake3_hex: &str,
+    ) -> Option<crate::lan::LanChunkFetch> {
         if self.config.lan_peers.is_empty() {
             return None;
         }
@@ -1820,11 +2036,11 @@ impl WorkerRuntime {
             .ok()?
             .with_peer_keys(self.peer_keys.clone());
         for hint in &self.config.lan_peers {
-            if let Ok(plaintext) = client
-                .fetch_cas_chunk_verified(&hint.endpoint, &hint.device_id, blake3_hex)
+            if let Ok(fetched) = client
+                .fetch_cas_chunk_verified_with_stats(&hint.endpoint, &hint.device_id, blake3_hex)
                 .await
             {
-                return Some(plaintext);
+                return Some(fetched);
             }
         }
         None
@@ -1841,6 +2057,7 @@ impl WorkerRuntime {
         max_storage_bytes: u64,
         pinned_hashes: &mut Vec<String>,
         command_spec_path: Option<&str>,
+        stats: &mut MaterializeStatsAccumulator,
     ) -> Result<Option<EncryptedShardCommand>, NodeError> {
         let mut command_spec: Option<EncryptedShardCommand> = None;
 
@@ -1851,22 +2068,37 @@ impl WorkerRuntime {
                 pinned_hashes.push(chunk_digest.blake3_hex.clone());
 
                 let plaintext = if self.cache.contains(&chunk_digest.blake3_hex) {
-                    self.cache.get_verified(&chunk_digest.blake3_hex)?
-                } else if let Some(lan_plain) = self
-                    .try_fetch_chunk_from_lan(&chunk_digest.blake3_hex)
+                    let (bytes, read_dur, verify_dur) =
+                        self.cache.get_verified_timed(&chunk_digest.blake3_hex)?;
+                    stats.record_local_hit(read_dur + verify_dur);
+                    bytes
+                } else if let Some(lan_fetch) = self
+                    .try_fetch_chunk_from_lan_with_stats(&chunk_digest.blake3_hex)
                     .await
                 {
+                    stats.record_lan_hit(
+                        lan_fetch.ciphertext_bytes,
+                        lan_fetch.fetch_dur,
+                        lan_fetch.verify_decrypt_dur,
+                    );
+                    let write_start = Instant::now();
                     self.cache.put_verified(
                         &chunk_digest.blake3_hex,
-                        &lan_plain,
+                        &lan_fetch.plaintext,
                         max_storage_bytes,
                     )?;
-                    lan_plain
+                    stats.record_write(write_start.elapsed());
+                    lan_fetch.plaintext
                 } else {
+                    let fetch_start = Instant::now();
                     let sealed_bytes = self
                         .cas_transport
                         .get_chunk_scoped(scope_job_id, &chunk_digest.blake3_hex)
                         .await?;
+                    let fetch_dur = fetch_start.elapsed();
+                    let ciphertext_bytes = u64::try_from(sealed_bytes.len()).unwrap_or(u64::MAX);
+
+                    let dec_start = Instant::now();
                     let sealed = SealedPayload::from_bytes(&sealed_bytes)?;
                     let opened = scope_key.open_chunk(
                         account_id,
@@ -1874,17 +2106,23 @@ impl WorkerRuntime {
                         &chunk_digest.blake3_hex,
                         &sealed,
                     )?;
+                    let dec_dur = dec_start.elapsed();
+                    stats.record_hub_fetch(ciphertext_bytes, fetch_dur, dec_dur);
+
+                    let write_start = Instant::now();
                     self.cache.put_verified(
                         &chunk_digest.blake3_hex,
                         &opened,
                         max_storage_bytes,
                     )?;
+                    stats.record_write(write_start.elapsed());
                     opened
                 };
                 chunk_bufs.push(plaintext);
             }
 
             if command_spec_path == Some(entry.path.as_str()) {
+                let dec_start = Instant::now();
                 let chunk_refs: Vec<&[u8]> = chunk_bufs.iter().map(Vec::as_slice).collect();
                 verify_file_chunks(entry, &chunk_refs)?;
                 let mut combined = Vec::new();
@@ -1892,13 +2130,16 @@ impl WorkerRuntime {
                     combined.extend_from_slice(buf);
                 }
                 command_spec = Some(serde_json::from_slice(&combined)?);
+                stats.record_verify_decrypt(dec_start.elapsed());
                 continue;
             }
             if command_spec_path.is_some() && entry.path.starts_with(".orbyn/shards/") {
                 continue;
             }
 
+            let write_start = Instant::now();
             write_verified_entry(target_dir, entry, chunk_bufs)?;
+            stats.record_write(write_start.elapsed());
         }
 
         Ok(command_spec)
@@ -1915,6 +2156,7 @@ impl WorkerRuntime {
         workspace_dir: &Path,
         max_storage_bytes: u64,
         pinned_hashes: &mut Vec<String>,
+        stats: &mut MaterializeStatsAccumulator,
     ) -> Result<EncryptedShardCommand, NodeError> {
         let cmd_path = shard_command_manifest_path(shard_id);
         let command_spec = self
@@ -1927,6 +2169,7 @@ impl WorkerRuntime {
                 max_storage_bytes,
                 pinned_hashes,
                 Some(&cmd_path),
+                stats,
             )
             .await?;
 
@@ -1948,6 +2191,7 @@ impl WorkerRuntime {
         workspace_dir: &Path,
         max_storage_bytes: u64,
         pinned_hashes: &mut Vec<String>,
+        stats: &mut MaterializeStatsAccumulator,
     ) -> Result<(), NodeError> {
         let deps_root = workspace_dir.join(".orbyn-deps");
         for parent_ref in parent_outputs {
@@ -1999,6 +2243,7 @@ impl WorkerRuntime {
                 })
             });
 
+            let fetch_start = Instant::now();
             let parent_manifest = if let Some(m) = cached_manifest {
                 m
             } else {
@@ -2006,15 +2251,24 @@ impl WorkerRuntime {
                     .cas_transport
                     .get_chunk_scoped(scope_job_id, manifest_hex)
                     .await?;
+                stats.record_hub_fetch(
+                    u64::try_from(sealed_bytes.len()).unwrap_or(u64::MAX),
+                    fetch_start.elapsed(),
+                    Duration::ZERO,
+                );
+                let dec_start = Instant::now();
                 let sealed = SealedPayload::from_bytes(&sealed_bytes)?;
                 let opened =
                     parent_key.open_manifest(account_id, scope_job_id, manifest_hex, &sealed)?;
+                stats.record_verify_decrypt(dec_start.elapsed());
                 if (sealed_bytes.len() as u64) <= max_storage_bytes {
+                    let write_start = Instant::now();
                     let _ = self.cache.put_unverified_blob(
                         manifest_hex,
                         &sealed_bytes,
                         max_storage_bytes,
                     );
+                    stats.record_write(write_start.elapsed());
                 }
                 opened
             };
@@ -2045,6 +2299,7 @@ impl WorkerRuntime {
                 max_storage_bytes,
                 pinned_hashes,
                 None,
+                stats,
             )
             .await?;
         }
@@ -2311,11 +2566,36 @@ pub(crate) async fn fetch_and_verify_entry_chunks(
     effective_key: &JobKey,
     entry: &compute_contracts::MerkleEntry,
 ) -> Result<Vec<Vec<u8>>, NodeError> {
+    let mut stats = MaterializeStatsAccumulator::new();
+    fetch_and_verify_entry_chunks_with_stats(
+        cas,
+        account_id,
+        scope_job_id,
+        effective_key,
+        entry,
+        &mut stats,
+    )
+    .await
+}
+
+pub(crate) async fn fetch_and_verify_entry_chunks_with_stats(
+    cas: &dyn CasTransport,
+    account_id: &str,
+    scope_job_id: &str,
+    effective_key: &JobKey,
+    entry: &compute_contracts::MerkleEntry,
+    stats: &mut MaterializeStatsAccumulator,
+) -> Result<Vec<Vec<u8>>, NodeError> {
     let mut chunk_bufs: Vec<Vec<u8>> = Vec::with_capacity(entry.chunks.len());
     for chunk_digest in &entry.chunks {
+        let fetch_start = Instant::now();
         let sealed_bytes = cas
             .get_chunk_scoped(scope_job_id, &chunk_digest.blake3_hex)
             .await?;
+        let fetch_dur = fetch_start.elapsed();
+        let ciphertext_bytes = u64::try_from(sealed_bytes.len()).unwrap_or(u64::MAX);
+
+        let dec_start = Instant::now();
         let sealed = SealedPayload::from_bytes(&sealed_bytes)?;
         let opened = effective_key.open_chunk(
             account_id,
@@ -2323,10 +2603,13 @@ pub(crate) async fn fetch_and_verify_entry_chunks(
             &chunk_digest.blake3_hex,
             &sealed,
         )?;
+        stats.record_hub_fetch(ciphertext_bytes, fetch_dur, dec_start.elapsed());
         chunk_bufs.push(opened);
     }
+    let verify_start = Instant::now();
     let chunk_refs: Vec<&[u8]> = chunk_bufs.iter().map(Vec::as_slice).collect();
     verify_file_chunks(entry, &chunk_refs)?;
+    stats.record_verify_decrypt(verify_start.elapsed());
     Ok(chunk_bufs)
 }
 
@@ -4133,6 +4416,7 @@ mod tests {
             source_submitter_device_id: Some("sub-1".into()),
             source_wrapped_key: Some(node_env),
         }];
+        let mut mat_acc = MaterializeStatsAccumulator::new();
         runtime
             .stage_parent_outputs(
                 &worker_keys,
@@ -4143,6 +4427,7 @@ mod tests {
                 &ws_dir,
                 10 * 1024 * 1024,
                 &mut pinned,
+                &mut mat_acc,
             )
             .await
             .expect("stage parent outputs");
@@ -4169,6 +4454,7 @@ mod tests {
                     &ws_dir,
                     10 * 1024 * 1024,
                     &mut pinned,
+                    &mut mat_acc,
                 )
                 .await
                 .is_err()
@@ -4732,6 +5018,7 @@ mod tests {
         let stage_dir = dir.join("staged");
         std::fs::create_dir_all(&stage_dir).expect("mkdir stage");
         let mut pins = Vec::new();
+        let mut mat_acc = MaterializeStatsAccumulator::new();
         runtime
             .materialize_manifest_entries(
                 "acct-1",
@@ -4742,9 +5029,17 @@ mod tests {
                 10 * 1024 * 1024,
                 &mut pins,
                 None,
+                &mut mat_acc,
             )
             .await
             .expect("materialize from LAN + Hub fallback");
+        let mat_stats = mat_acc.finish();
+        assert_eq!(mat_stats.chunks_needed, 2);
+        assert_eq!(mat_stats.chunks_lan_hit, 1);
+        assert_eq!(mat_stats.chunks_hub_fetched, 1);
+        assert_eq!(mat_stats.chunks_local_hit, 0);
+        assert!(mat_stats.bytes_fetched_lan > 0);
+        assert!(mat_stats.bytes_fetched_hub > 0);
 
         assert_eq!(std::fs::read(stage_dir.join("a.txt")).expect("a"), lan_data);
         assert_eq!(std::fs::read(stage_dir.join("b.txt")).expect("b"), hub_data);
@@ -5180,6 +5475,261 @@ mod tests {
                 ..
             })
         ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn phase0_submit_and_materialize_sync_stats_accounting_invariants() {
+        let dir = std::env::temp_dir().join(format!("orbyn-sync-stats-test-{}", Uuid::new_v4()));
+        let cas = Arc::new(MemoryCas::default());
+        let sub_keys = DeviceKeys::generate().expect("sub keys");
+        let worker_keys = DeviceKeys::generate().expect("worker keys");
+        let recipients = vec![("worker-1".to_string(), worker_keys.public())];
+
+        let file_a = b"alpha-secret-file-contents".to_vec();
+        let file_b = b"beta-unchanged-file-contents".to_vec();
+        let workspace_files = [
+            ManifestInputFile {
+                path: "secret_dir/alpha_secret_name.rs",
+                executable: false,
+                data: &file_a,
+            },
+            ManifestInputFile {
+                path: "nested/beta.txt",
+                executable: true,
+                data: &file_b,
+            },
+        ];
+        let cmds = HashMap::from([(
+            "shard-0".to_string(),
+            EncryptedShardCommand {
+                image: Some("alpine:3.20".into()),
+                command: vec!["true".into()],
+                env: Vec::new(),
+            },
+        )]);
+
+        let job1 = JobSpec {
+            job_id: "job-sync-1".into(),
+            account_id: "acct-sync".into(),
+            submitter_device_id: "sub-1".into(),
+            shards: vec![ShardSpec {
+                shard_id: "shard-0".into(),
+                ..ShardSpec::default()
+            }],
+            ..JobSpec::default()
+        };
+
+        // 1. Cold submit: all chunks missing and uploaded.
+        let (req1, job_key1, manifest1, sub1) = prepare_and_upload_job_with_stats(
+            &job1,
+            &sub_keys,
+            &recipients,
+            &workspace_files,
+            &cmds,
+            cas.as_ref(),
+        )
+        .await
+        .expect("cold prepare_and_upload_job_with_stats");
+        assert_eq!(sub1.files_scanned, 2);
+        assert_eq!(sub1.bytes_scanned, (file_a.len() + file_b.len()) as u64);
+        assert!(sub1.manifest_bytes > 0);
+        assert_eq!(sub1.chunks_total, 3);
+        assert_eq!(sub1.chunks_missing, 3);
+        assert_eq!(sub1.chunks_skipped, 0);
+        assert_eq!(sub1.chunks_missing + sub1.chunks_skipped, sub1.chunks_total);
+        assert!(sub1.bytes_uploaded > 0);
+
+        // 2. Warm submit with identical workspace: only command chunk if different? Same job_key?
+        // Command JSON is deterministic, so all 3 chunks already exist in CAS!
+        let job2 = JobSpec {
+            job_id: "job-sync-2".into(),
+            ..job1.clone()
+        };
+        let (_req2, _job_key2, _manifest2, sub2) = prepare_and_upload_job_with_stats(
+            &job2,
+            &sub_keys,
+            &recipients,
+            &workspace_files,
+            &cmds,
+            cas.as_ref(),
+        )
+        .await
+        .expect("warm prepare_and_upload_job_with_stats");
+        assert_eq!(sub2.chunks_total, 3);
+        assert_eq!(sub2.chunks_missing, 0);
+        assert_eq!(sub2.chunks_skipped, 3);
+        assert_eq!(sub2.chunks_missing + sub2.chunks_skipped, sub2.chunks_total);
+        assert_eq!(sub2.bytes_uploaded, 0);
+
+        // 3. Partial edit (1 file changed): exactly 1 chunk missing, 2 skipped.
+        let file_a_v2 = b"alpha-secret-file-contents-v2".to_vec();
+        let workspace_v2 = [
+            ManifestInputFile {
+                path: "secret_dir/alpha_secret_name.rs",
+                executable: false,
+                data: &file_a_v2,
+            },
+            ManifestInputFile {
+                path: "nested/beta.txt",
+                executable: true,
+                data: &file_b,
+            },
+        ];
+        let job3 = JobSpec {
+            job_id: "job-sync-3".into(),
+            ..job1.clone()
+        };
+        let (_req3, _job_key3, _manifest3, sub3) = prepare_and_upload_job_with_stats(
+            &job3,
+            &sub_keys,
+            &recipients,
+            &workspace_v2,
+            &cmds,
+            cas.as_ref(),
+        )
+        .await
+        .expect("partial prepare_and_upload_job_with_stats");
+        assert_eq!(sub3.chunks_total, 3);
+        assert_eq!(sub3.chunks_missing, 1);
+        assert_eq!(sub3.chunks_skipped, 2);
+        assert_eq!(sub3.chunks_missing + sub3.chunks_skipped, sub3.chunks_total);
+        assert!(sub3.bytes_uploaded > 0);
+
+        // 4. Materialize cold (empty node CAS -> all chunks fetched from Hub) then warm (all local hits).
+        let w_dir = dir.join("worker");
+        let w_cache = CasStore::open(w_dir.join("cas")).expect("cache");
+        let mut pol = crate::policy::default_policy(w_dir.to_string_lossy().into_owned());
+        pol.role = DeviceRole::Node;
+        pol.sharing_enabled = true;
+        pol.ceiling.max_storage_bytes = 100 * 1024 * 1024;
+        pol.active_budget.sharing_enabled = true;
+        pol.active_budget.max_storage_bytes = 100 * 1024 * 1024;
+        let w_policy = PolicyManager::from_policy(w_dir.join("policy.toml"), pol).expect("policy");
+        let resolver = Arc::new(StaticPeerResolver::from_public_keys([(
+            "sub-1".to_string(),
+            sub_keys.public(),
+        )]));
+        let runtime = WorkerRuntime::new(
+            test_identity(&worker_keys, "https://compute.orbyn.dev"),
+            w_policy,
+            w_cache,
+            cas,
+            resolver,
+            Arc::new(FakeRunner::new(FakeRunPlan::default())),
+            WorkerConfig::default(),
+            w_dir.join("work"),
+        );
+
+        let stage1 = dir.join("stage1");
+        std::fs::create_dir_all(&stage1).expect("mkdir stage1");
+        let mut pins1 = Vec::new();
+        let mut acc_cold = MaterializeStatsAccumulator::new();
+        let cmd1 = runtime
+            .stage_manifest(
+                &req1.job.account_id,
+                &req1.job.job_id,
+                "shard-0",
+                &job_key1,
+                &manifest1,
+                &stage1,
+                100 * 1024 * 1024,
+                &mut pins1,
+                &mut acc_cold,
+            )
+            .await
+            .expect("cold stage");
+        assert_eq!(cmd1.command, vec!["true"]);
+        let mat_cold = acc_cold.finish();
+        assert_eq!(mat_cold.chunks_needed, 3);
+        assert_eq!(mat_cold.chunks_hub_fetched, 3);
+        assert_eq!(mat_cold.chunks_local_hit, 0);
+        assert_eq!(mat_cold.chunks_lan_hit, 0);
+        assert_eq!(
+            mat_cold.chunks_local_hit + mat_cold.chunks_lan_hit + mat_cold.chunks_hub_fetched,
+            mat_cold.chunks_needed
+        );
+        assert!(mat_cold.bytes_fetched_hub > 0);
+        assert_eq!(mat_cold.bytes_fetched_lan, 0);
+
+        let stage2 = dir.join("stage2");
+        std::fs::create_dir_all(&stage2).expect("mkdir stage2");
+        let mut pins2 = Vec::new();
+        let mut acc_warm = MaterializeStatsAccumulator::new();
+        let _ = runtime
+            .stage_manifest(
+                &req1.job.account_id,
+                &req1.job.job_id,
+                "shard-0",
+                &job_key1,
+                &manifest1,
+                &stage2,
+                100 * 1024 * 1024,
+                &mut pins2,
+                &mut acc_warm,
+            )
+            .await
+            .expect("warm stage");
+        let mat_warm = acc_warm.finish();
+        assert_eq!(mat_warm.chunks_needed, 3);
+        assert_eq!(mat_warm.chunks_local_hit, 3);
+        assert_eq!(mat_warm.chunks_lan_hit, 0);
+        assert_eq!(mat_warm.chunks_hub_fetched, 0);
+        assert_eq!(
+            mat_warm.chunks_local_hit + mat_warm.chunks_lan_hit + mat_warm.chunks_hub_fetched,
+            mat_warm.chunks_needed
+        );
+        assert_eq!(mat_warm.bytes_fetched_hub, 0);
+        assert_eq!(mat_warm.bytes_fetched_lan, 0);
+
+        // Verify emitted tracing event target and that no plaintext file paths appear.
+        #[derive(Default)]
+        struct CaptureSubscriber {
+            events: Arc<Mutex<Vec<(String, String)>>>,
+        }
+        struct FieldFmt(String);
+        impl tracing::field::Visit for FieldFmt {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+                self.0.push_str(&format!(" {}={value:?}", field.name()));
+            }
+        }
+        impl tracing::Subscriber for CaptureSubscriber {
+            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut v = FieldFmt(String::new());
+                event.record(&mut v);
+                self.events
+                    .lock()
+                    .expect("lock")
+                    .push((event.metadata().target().to_owned(), v.0));
+            }
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = CaptureSubscriber {
+            events: events.clone(),
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            emit_materialize_sync_stats(&req1.job.job_id, "shard-0", 1, &mat_cold);
+        });
+        let captured = events.lock().expect("lock");
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].0, "compute::sync_stats");
+        assert!(captured[0].1.contains("chunks_needed=3"));
+        assert!(captured[0].1.contains("chunks_hub_fetched=3"));
+        assert!(!captured[0].1.contains("alpha_secret_name.rs"));
+        assert!(!captured[0].1.contains("secret_dir"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

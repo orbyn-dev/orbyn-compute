@@ -5,7 +5,7 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Extension, Path as AxumPath, Request, State};
@@ -18,6 +18,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use compute_contracts::{
     ApiError, CasDigest, DeviceRole, JobSpec, MerkleManifest, SealedLogFrameView, SubmitJobRequest,
+    SubmitSyncStats,
 };
 use compute_crypto::{
     CasIntegrityError, DeviceKeys, DevicePublic, JobKey, MAX_CHUNK_BYTES, ManifestInputFile,
@@ -36,8 +37,9 @@ use crate::error::NodeError;
 use crate::policy::PolicyManager;
 use crate::runner::{LogChunk, RunJobRequest, RunOutcome, SandboxRunner};
 use crate::worker::{
-    DecryptedLogEntry, EncryptedShardCommand, PeerKeyResolver, collect_workspace_files,
-    now_unix_secs, prepare_and_upload_job, shard_command_manifest_path, unwrap_envelope,
+    DecryptedLogEntry, EncryptedShardCommand, MaterializeStatsAccumulator, PeerKeyResolver,
+    collect_workspace_files, emit_materialize_sync_stats, now_unix_secs,
+    prepare_and_upload_job_with_stats, shard_command_manifest_path, unwrap_envelope,
     validate_single_segment, write_verified_entry,
 };
 
@@ -754,22 +756,33 @@ fn stage_lan_manifest(
 ) -> Result<EncryptedShardCommand, NodeError> {
     let cmd_path = shard_command_manifest_path(shard_id);
     let mut command_spec: Option<EncryptedShardCommand> = None;
+    let mut stats = MaterializeStatsAccumulator::new();
 
     for entry in &manifest.entries {
         let mut chunk_bufs = Vec::with_capacity(entry.chunks.len());
         for digest in &entry.chunks {
             let plaintext = if let Some(b64) = inline_chunks.get(&digest.blake3_hex) {
+                let dec_start = Instant::now();
                 let sealed_bytes = B64
                     .decode(b64.trim())
                     .map_err(|_| NodeError::InvalidInput("invalid inline chunk base64".into()))?;
                 let sealed = SealedPayload::from_bytes(&sealed_bytes)?;
                 let opened = job_key.open_chunk(account_id, job_id, &digest.blake3_hex, &sealed)?;
+                stats.record_lan_hit(
+                    u64::try_from(sealed_bytes.len()).unwrap_or(u64::MAX),
+                    Duration::ZERO,
+                    dec_start.elapsed(),
+                );
                 if (opened.len() as u64) <= max_storage_bytes {
+                    let write_start = Instant::now();
                     let _ = cache.put_verified(&digest.blake3_hex, &opened, max_storage_bytes);
+                    stats.record_write(write_start.elapsed());
                 }
                 opened
             } else if cache.contains(&digest.blake3_hex) {
-                cache.get_verified(&digest.blake3_hex)?
+                let (bytes, read_dur, verify_dur) = cache.get_verified_timed(&digest.blake3_hex)?;
+                stats.record_local_hit(read_dur + verify_dur);
+                bytes
             } else {
                 return Err(NodeError::InvalidInput(format!(
                     "missing inline chunk `{}` for offline LAN run",
@@ -780,6 +793,7 @@ fn stage_lan_manifest(
         }
 
         if entry.path == cmd_path {
+            let dec_start = Instant::now();
             let refs: Vec<&[u8]> = chunk_bufs.iter().map(Vec::as_slice).collect();
             verify_file_chunks(entry, &refs)?;
             let mut combined = Vec::new();
@@ -787,19 +801,25 @@ fn stage_lan_manifest(
                 combined.extend_from_slice(buf);
             }
             command_spec = Some(serde_json::from_slice(&combined)?);
+            stats.record_verify_decrypt(dec_start.elapsed());
             continue;
         }
         if entry.path.starts_with(".orbyn/shards/") {
             continue;
         }
+        let write_start = Instant::now();
         write_verified_entry(workspace_dir, entry, chunk_bufs)?;
+        stats.record_write(write_start.elapsed());
     }
 
-    command_spec.ok_or_else(|| {
+    let cmd = command_spec.ok_or_else(|| {
         NodeError::InvalidInput(format!(
             "sealed manifest missing encrypted execution spec `{cmd_path}`"
         ))
-    })
+    })?;
+    let mat_stats = stats.finish();
+    emit_materialize_sync_stats(job_id, shard_id, 1, &mat_stats);
+    Ok(cmd)
 }
 
 fn seal_lan_outputs(
@@ -929,6 +949,15 @@ fn parse_lan_error(status: u16, body: &[u8]) -> NodeError {
     }
 }
 
+/// Verified plaintext chunk fetched from a LAN peer together with wire byte and timing metrics.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LanChunkFetch {
+    pub plaintext: Vec<u8>,
+    pub ciphertext_bytes: u64,
+    pub fetch_dur: Duration,
+    pub verify_decrypt_dur: Duration,
+}
+
 impl LanPeerClient {
     pub fn new(device_id: impl Into<String>, keys: DeviceKeys) -> Result<Self, NodeError> {
         let client = reqwest::Client::builder()
@@ -1029,6 +1058,18 @@ impl LanPeerClient {
         expected_peer_device_id: &str,
         blake3_hex: &str,
     ) -> Result<Vec<u8>, NodeError> {
+        self.fetch_cas_chunk_verified_with_stats(lan_endpoint, expected_peer_device_id, blake3_hex)
+            .await
+            .map(|f| f.plaintext)
+    }
+
+    /// Variant of [`Self::fetch_cas_chunk_verified`] returning wire byte count and fetch/decrypt timings.
+    pub async fn fetch_cas_chunk_verified_with_stats(
+        &self,
+        lan_endpoint: &str,
+        expected_peer_device_id: &str,
+        blake3_hex: &str,
+    ) -> Result<LanChunkFetch, NodeError> {
         if !is_valid_blake3_hex(blake3_hex) {
             return Err(NodeError::InvalidInput("invalid BLAKE3 hex digest".into()));
         }
@@ -1039,6 +1080,7 @@ impl LanPeerClient {
         let empty_hash = blake3::hash(&[]).to_hex().to_string();
         let sig = sign_lan_request(&self.keys, "GET", &path, ts, &nonce, &empty_hash);
 
+        let fetch_start = Instant::now();
         let resp = self
             .client
             .get(format!("{base}{path}"))
@@ -1052,9 +1094,13 @@ impl LanPeerClient {
         let status = resp.status().as_u16();
         let resp_headers = resp.headers().clone();
         let body = read_bounded_bytes(resp, MAX_LAN_CAS_RESPONSE_BYTES).await?;
+        let fetch_dur = fetch_start.elapsed();
         if !(200..300).contains(&status) {
             return Err(parse_lan_error(status, &body));
         }
+
+        let ciphertext_bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
+        let dec_start = Instant::now();
         self.verify_response_auth(
             &resp_headers,
             &path,
@@ -1079,7 +1125,13 @@ impl LanPeerClient {
             }
             .into());
         }
-        Ok(plaintext)
+        let verify_decrypt_dur = dec_start.elapsed();
+        Ok(LanChunkFetch {
+            plaintext,
+            ciphertext_bytes,
+            fetch_dur,
+            verify_decrypt_dur,
+        })
     }
 
     /// Submits and executes a single-shard E2E-encrypted job directly on a trusted LAN peer with zero Hub connectivity.
@@ -1179,12 +1231,33 @@ pub async fn prepare_lan_job_request(
     workspace_files: &[ManifestInputFile<'_>],
     shard_commands: &HashMap<String, EncryptedShardCommand>,
 ) -> Result<(LanRunJobRequest, JobKey, MerkleManifest), NodeError> {
+    let (req, job_key, manifest, _stats) = prepare_lan_job_request_with_stats(
+        job,
+        submitter_keys,
+        peer_device_id,
+        peer_public,
+        workspace_files,
+        shard_commands,
+    )
+    .await?;
+    Ok((req, job_key, manifest))
+}
+
+/// Variant of [`prepare_lan_job_request`] also returning [`SubmitSyncStats`].
+pub async fn prepare_lan_job_request_with_stats(
+    job: &JobSpec,
+    submitter_keys: &DeviceKeys,
+    peer_device_id: &str,
+    peer_public: DevicePublic,
+    workspace_files: &[ManifestInputFile<'_>],
+    shard_commands: &HashMap<String, EncryptedShardCommand>,
+) -> Result<(LanRunJobRequest, JobKey, MerkleManifest, SubmitSyncStats), NodeError> {
     let collector = InlineCasCollector::default();
     let recipients = vec![
         (peer_device_id.to_owned(), peer_public),
         (job.submitter_device_id.clone(), submitter_keys.public()),
     ];
-    let (submit, job_key, manifest) = prepare_and_upload_job(
+    let (submit, job_key, manifest, stats) = prepare_and_upload_job_with_stats(
         job,
         submitter_keys,
         &recipients,
@@ -1205,6 +1278,7 @@ pub async fn prepare_lan_job_request(
         },
         job_key,
         manifest,
+        stats,
     ))
 }
 

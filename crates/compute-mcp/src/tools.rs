@@ -4,21 +4,22 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use compute_contracts::{
     DeviceRole, FailurePolicy, JobKind, JobPriority, JobSpec, JobState, JobStatusResponse,
     McpTaskHandle, McpTaskStatus, RegisteredNode, RetryPolicy, SandboxKind, ShardConstraints,
-    ShardEdge, ShardSpec,
+    ShardEdge, ShardSpec, SyncStats,
 };
 use compute_core::dag::DagPlan;
 use compute_core::scheduler::{AdmissionError, admit_job, order_shards_lpt, select_node};
 use compute_crypto::{JobKey, ManifestInputFile, SealedPayload, validate_relative_path};
 use compute_node::client::FileJobKeyStore;
 use compute_node::worker::{
-    EncryptedShardCommand, download_and_verify_artifacts_with_keys, prepare_and_upload_job,
-    unwrap_envelope,
+    EncryptedShardCommand, download_and_verify_artifacts_with_keys,
+    prepare_and_upload_job_with_stats, unwrap_envelope,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -818,11 +819,13 @@ async fn submit_prepared_job(
     edges: Vec<ShardEdge>,
     cmds: HashMap<String, EncryptedShardCommand>,
 ) -> Result<(McpTaskHandle, usize), McpError> {
+    let total_start = Instant::now();
     let shard_count = shards.len();
     let identity = backend.load_identity()?;
     let keys = identity.decode_keys()?;
     let recipients = backend.list_trusted_recipients().await?;
 
+    let scan_start = Instant::now();
     let mut synced: Vec<(String, bool, Vec<u8>)> = Vec::new();
     if let Some(root) = sync_root {
         let root_path = Path::new(root);
@@ -833,6 +836,11 @@ async fn submit_prepared_job(
         }
         collect_sync_dir(root_path, root_path, &mut synced)?;
     }
+    let scan_ms = if sync_root.is_some() {
+        u64::try_from(scan_start.elapsed().as_millis()).unwrap_or(u64::MAX)
+    } else {
+        0
+    };
     let input_refs: Vec<ManifestInputFile<'_>> = synced
         .iter()
         .map(|(path, exec, bytes)| ManifestInputFile {
@@ -859,11 +867,20 @@ async fn submit_prepared_job(
     };
 
     let cas = backend.cas_transport()?;
-    let (submit_req, job_key, _manifest) =
-        prepare_and_upload_job(&job, &keys, &recipients, &input_refs, &cmds, cas.as_ref()).await?;
+    let (submit_req, job_key, _manifest, mut submit_stats) = prepare_and_upload_job_with_stats(
+        &job,
+        &keys,
+        &recipients,
+        &input_refs,
+        &cmds,
+        cas.as_ref(),
+    )
+    .await?;
 
     key_store.insert(&job.job_id, job_key).await;
     let resp = backend.submit_job(&submit_req).await?;
+    submit_stats.scan_ms = scan_ms;
+    submit_stats.total_ms = u64::try_from(total_start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     let handle = McpTaskHandle {
         task_id: resp.job_id.clone(),
@@ -873,6 +890,12 @@ async fn submit_prepared_job(
         ttl_ms: Some(DEFAULT_TASK_TTL_MS),
         poll_interval_ms: Some(DEFAULT_POLL_INTERVAL_MS),
         artifacts_manifest: None,
+        sync_stats: Some(SyncStats {
+            job_id: Some(resp.job_id.clone()),
+            shard_id: None,
+            submit: Some(submit_stats),
+            materialize: None,
+        }),
     };
     tasks.upsert(handle.clone()).await;
     Ok((handle, shard_count))

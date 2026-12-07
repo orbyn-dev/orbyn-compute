@@ -7,7 +7,7 @@ use std::io::Write as _;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
@@ -15,7 +15,7 @@ use clap::Parser;
 use compute_contracts::{
     DeviceRole, FailurePolicy, JobKind, JobPriority, JobSpec, JobState, LocalIpcRequest,
     LocalIpcResponse, NodeBudget, NodeControlAction, RegisteredNode, RetryPolicy, ScopedWorkerCert,
-    ShardConstraints, ShardEdge, ShardSpec,
+    ShardConstraints, ShardEdge, ShardSpec, SyncStats,
 };
 use compute_core::dag::DagPlan;
 use compute_core::policy::{normalize_mac_address, validate_quiet_hours};
@@ -28,14 +28,16 @@ use compute_node::client::{
 };
 use compute_node::client_ops::{
     LoginDeviceRequest, SignUpDeviceRequest, SubmitEncryptedShardsParams, collect_sync_dir,
-    compute_workspace_fingerprint, load_saved_job_key, login_device, logout_device,
-    resend_account_verification, resolve_data_dir, scan_and_plan_test_run, signup_device,
-    submit_encrypted_shards_with_clients, validate_scope_id, verify_account_email,
+    compute_workspace_fingerprint, format_submit_sync_summary, load_saved_job_key, login_device,
+    logout_device, resend_account_verification, resolve_data_dir, scan_and_plan_test_run,
+    signup_device, submit_encrypted_shards_with_clients_and_stats, validate_scope_id,
+    verify_account_email,
 };
 use compute_node::daemon::{NodeDaemonOptions, start_node_daemon_exclusive};
 use compute_node::ipc::send_ipc_request;
 use compute_node::lan::{
-    LanPeerClient, decrypt_lan_logs, extract_verified_lan_outputs, prepare_lan_job_request,
+    LanPeerClient, decrypt_lan_logs, extract_verified_lan_outputs,
+    prepare_lan_job_request_with_stats,
 };
 use compute_node::platform::{default_config_dir, default_data_dir, default_ipc_endpoint};
 use compute_node::policy::{PolicyManager, validate_node_name};
@@ -807,6 +809,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     lan_peer_device,
                     args.lan_output.as_deref(),
                     placement.sync.as_deref(),
+                    placement.stats_json.as_deref(),
                     shard,
                     cmds,
                 )
@@ -842,6 +845,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 if placement.no_wait { 0 } else { placement.wait },
                 placement.idempotency_key.clone(),
                 placement.sync.as_deref(),
+                placement.stats_json.as_deref(),
                 vec![shard],
                 Vec::new(),
                 cmds,
@@ -912,7 +916,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     },
                 );
             }
-            let (resp, job_key, hub) = submit_encrypted_job_with_local_config(
+            let (resp, job_key, hub, sync_stats) = submit_encrypted_job_with_local_config(
                 &keystore_path,
                 &policy_path,
                 &data_dir,
@@ -937,6 +941,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 resp.shards.len(),
                 plan.image
             );
+            report_submit_sync_stats(&sync_stats, args.stats_json.as_deref())?;
             let final_status =
                 stream_job_logs(json_mode, true, &hub, &resp.job_id, &job_key).await?;
             let Some(status) = final_status else {
@@ -1007,13 +1012,14 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                         shard_commands: cmds,
                     },
                 );
-                let (resp, job_key, hub) = tokio::select! {
+                let (resp, job_key, hub, sync_stats) = tokio::select! {
                     _ = tokio::signal::ctrl_c() => {
                         eprintln!("[watch] stopped");
                         return Ok(ExitCode::SUCCESS);
                     }
                     res = submit_fut => res?,
                 };
+                report_submit_sync_stats(&sync_stats, args.stats_json.as_deref())?;
                 eprintln!(
                     "[watch] running job {} (fingerprint {})",
                     resp.job_id,
@@ -1171,6 +1177,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 queue_timeout_secs,
                 idempotency_key,
                 sync_root.as_deref(),
+                args.placement.stats_json.as_deref(),
                 shards,
                 Vec::new(),
                 cmds,
@@ -1241,6 +1248,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 queue_timeout_secs,
                 idempotency_key,
                 sync_root.as_deref(),
+                args.placement.stats_json.as_deref(),
                 shards,
                 edges,
                 cmds,
@@ -1698,6 +1706,26 @@ async fn stream_job_logs(
     Ok(terminal_status)
 }
 
+fn report_submit_sync_stats(
+    stats: &SyncStats,
+    stats_json: Option<&Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(submit) = &stats.submit {
+        eprintln!("{}", format_submit_sync_summary(submit));
+    }
+    if let Some(path) = stats_json {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut bytes = serde_json::to_vec_pretty(stats)?;
+        bytes.push(b'\n');
+        std::fs::write(path, bytes)?;
+    }
+    Ok(())
+}
+
 async fn submit_encrypted_job_with_local_config(
     keystore_path: &Path,
     policy_path: &Path,
@@ -1708,6 +1736,7 @@ async fn submit_encrypted_job_with_local_config(
         compute_contracts::SubmitJobResponse,
         compute_crypto::JobKey,
         HubHttpClient,
+        SyncStats,
     ),
     Box<dyn std::error::Error>,
 > {
@@ -1722,7 +1751,7 @@ async fn submit_encrypted_job_with_local_config(
         .unwrap_or_else(|| Path::new("."))
         .join("known-peers.json");
     let key_dir = resolve_data_dir(policy_path, data_dir);
-    let (resp, job_key) = submit_encrypted_shards_with_clients(
+    let (resp, job_key, sync_stats) = submit_encrypted_shards_with_clients_and_stats(
         &identity,
         &engine,
         &hub,
@@ -1731,7 +1760,7 @@ async fn submit_encrypted_job_with_local_config(
         params,
     )
     .await?;
-    Ok((resp, job_key, hub))
+    Ok((resp, job_key, hub, sync_stats))
 }
 
 type PreparedShards = (Vec<ShardSpec>, HashMap<String, EncryptedShardCommand>);
@@ -1832,6 +1861,7 @@ async fn submit_cli_job(
     queue_timeout_secs: u64,
     idempotency_key: Option<String>,
     sync_root: Option<&Path>,
+    stats_json: Option<&Path>,
     shards: Vec<ShardSpec>,
     edges: Vec<ShardEdge>,
     cmds: HashMap<String, EncryptedShardCommand>,
@@ -1848,9 +1878,10 @@ async fn submit_cli_job(
         edges,
         shard_commands: cmds,
     };
-    let (resp, _, _) =
+    let (resp, _, _, sync_stats) =
         submit_encrypted_job_with_local_config(keystore_path, policy_path, data_dir, params)
             .await?;
+    report_submit_sync_stats(&sync_stats, stats_json)?;
     print_output(
         json_mode,
         &resp,
@@ -1876,9 +1907,11 @@ async fn run_offline_lan_job(
     lan_peer_device: &str,
     lan_output: Option<&Path>,
     sync_root: Option<&Path>,
+    stats_json: Option<&Path>,
     shard: ShardSpec,
     cmds: HashMap<String, EncryptedShardCommand>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let total_start = Instant::now();
     let store = FileKeyStore::new(keystore_path);
     let identity = store
         .load()?
@@ -1916,10 +1949,16 @@ async fn run_offline_lan_job(
             .map_err(|_| "invalid cached peer agreement key")?,
     };
 
+    let scan_start = Instant::now();
     let mut synced: Vec<(String, bool, Vec<u8>)> = Vec::new();
     if let Some(sync_dir) = sync_root {
         collect_sync_dir(sync_dir, sync_dir, &mut synced)?;
     }
+    let scan_ms = if sync_root.is_some() {
+        u64::try_from(scan_start.elapsed().as_millis()).unwrap_or(u64::MAX)
+    } else {
+        0
+    };
     let input_refs: Vec<ManifestInputFile<'_>> = synced
         .iter()
         .map(|(path, exec, bytes)| ManifestInputFile {
@@ -1943,7 +1982,7 @@ async fn run_offline_lan_job(
         ..JobSpec::default()
     };
 
-    let (lan_req, job_key, _) = prepare_lan_job_request(
+    let (lan_req, job_key, _, mut submit_stats) = prepare_lan_job_request_with_stats(
         &job,
         &keys,
         lan_peer_device,
@@ -1952,6 +1991,15 @@ async fn run_offline_lan_job(
         &cmds,
     )
     .await?;
+    submit_stats.scan_ms = scan_ms;
+    submit_stats.total_ms = u64::try_from(total_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let sync_stats = SyncStats {
+        job_id: Some(job_id.clone()),
+        shard_id: None,
+        submit: Some(submit_stats),
+        materialize: None,
+    };
+    report_submit_sync_stats(&sync_stats, stats_json)?;
 
     let resolver = Arc::new(StaticPeerResolver::from_public_keys([(
         lan_peer_device.to_owned(),
@@ -2102,10 +2150,13 @@ fn print_output<T: Serialize>(json_mode: bool, value: &T, human_text: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_nodes_human, resolve_cli_password};
+    use super::{format_nodes_human, report_submit_sync_stats, resolve_cli_password};
     use crate::cli::{Cli, CliRole, Commands, NodeSubcommand};
     use clap::Parser;
-    use compute_contracts::{DeviceRole, NodeBudget, NodeCapabilities, NodeStatus, RegisteredNode};
+    use compute_contracts::{
+        DeviceRole, NodeBudget, NodeCapabilities, NodeStatus, RegisteredNode, SyncStats,
+    };
+    use uuid::Uuid;
 
     #[test]
     fn unit10_node_wake_quiet_hours_and_wol_cli_args_parse() {
@@ -2381,5 +2432,35 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn report_submit_sync_stats_writes_pretty_json() {
+        let dir = std::env::temp_dir().join(format!("orbyn-stats-json-test-{}", Uuid::new_v4()));
+        let out_path = dir.join("nested").join("stats.json");
+        let stats = SyncStats {
+            job_id: Some("job_test_1".into()),
+            shard_id: None,
+            submit: Some(compute_contracts::SubmitSyncStats {
+                files_scanned: 5,
+                bytes_scanned: 1024,
+                manifest_bytes: 256,
+                chunks_total: 2,
+                chunks_missing: 1,
+                chunks_skipped: 1,
+                bytes_uploaded: 512,
+                scan_ms: 1,
+                hash_ms: 2,
+                seal_ms: 3,
+                upload_ms: 4,
+                total_ms: 10,
+            }),
+            materialize: None,
+        };
+        report_submit_sync_stats(&stats, Some(&out_path)).expect("write stats json");
+        let raw = std::fs::read_to_string(&out_path).expect("read stats json");
+        let parsed: SyncStats = serde_json::from_str(&raw).expect("parse stats json");
+        assert_eq!(parsed, stats);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

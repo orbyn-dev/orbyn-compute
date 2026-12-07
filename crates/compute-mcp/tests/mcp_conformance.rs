@@ -489,6 +489,16 @@ async fn stdio_lifecycle_plan_run_tasks_cancel_and_dag_validation() {
         .expect("taskId")
         .to_owned();
     assert_eq!(run_resp["result"]["task"]["status"], "working");
+    let mcp_submit_stats = &run_resp["result"]["structuredContent"]["sync_stats"]["submit"];
+    assert_eq!(mcp_submit_stats["chunks_total"], 1);
+    assert_eq!(mcp_submit_stats["chunks_missing"], 1);
+    assert_eq!(mcp_submit_stats["chunks_skipped"], 0);
+    assert!(
+        mcp_submit_stats["bytes_uploaded"]
+            .as_u64()
+            .expect("bytes_uploaded")
+            > 0
+    );
 
     // 6. tasks/get and tasks/list work.
     send_stdio_line(

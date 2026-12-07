@@ -199,7 +199,20 @@ impl CasStore {
     /// Reads plaintext blob bytes and verifies `blake3::hash(bytes) == expected_hex`.
     /// Drops corrupted blobs automatically before returning [`CasIntegrityError::DigestMismatch`].
     pub fn get_verified(&self, expected_hex: &str) -> Result<Vec<u8>, NodeError> {
+        self.get_verified_timed(expected_hex)
+            .map(|(bytes, _, _)| bytes)
+    }
+
+    /// Reads and verifies plaintext blob bytes, returning `(bytes, read_duration, verify_duration)`.
+    pub fn get_verified_timed(
+        &self,
+        expected_hex: &str,
+    ) -> Result<(Vec<u8>, std::time::Duration, std::time::Duration), NodeError> {
+        let read_start = std::time::Instant::now();
         let bytes = self.get_raw(expected_hex)?;
+        let read_dur = read_start.elapsed();
+
+        let verify_start = std::time::Instant::now();
         let actual = blake3::hash(&bytes).to_hex().to_string();
         if actual != expected_hex {
             let _ = self.remove_blob(expected_hex);
@@ -209,7 +222,8 @@ impl CasStore {
             }
             .into());
         }
-        Ok(bytes)
+        let verify_dur = verify_start.elapsed();
+        Ok((bytes, read_dur, verify_dur))
     }
 
     /// Reads raw bytes for `blake3_hex` and refreshes its LRU timestamp.

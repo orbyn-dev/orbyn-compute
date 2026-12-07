@@ -6,12 +6,12 @@ use std::fmt;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use compute_contracts::{
     FailurePolicy, JobKind, JobPriority, JobSpec, JobStatusResponse, LocalIpcRequest,
     LocalIpcResponse, RetryPolicy, SandboxKind, ShardConstraints, ShardEdge, ShardSpec,
-    SubmitJobResponse,
+    SubmitJobResponse, SubmitSyncStats, SyncStats,
 };
 use compute_core::workflows::{
     CargoDiscovery, ShardedTestPlan, TestDiscoveryInput, TestFramework, TestTarget,
@@ -32,8 +32,9 @@ use crate::ipc::send_ipc_request;
 use crate::policy::{load_policy, validate_node_name};
 use crate::worker::{
     DownloadedShardArtifacts, EncryptedShardCommand, EnginePeerResolver, PeerKeyResolver,
-    download_and_verify_artifacts_with_keys, fetch_and_verify_entry_chunks, prepare_and_upload_job,
-    resolve_shard_output_manifest, trusted_recipients_from_devices, verified_scoped_recipients,
+    download_and_verify_artifacts_with_keys, duration_ms, fetch_and_verify_entry_chunks,
+    prepare_and_upload_job_with_stats, resolve_shard_output_manifest,
+    trusted_recipients_from_devices, verified_scoped_recipients,
 };
 
 pub const MAX_ID_LEN: usize = 128;
@@ -316,6 +317,25 @@ fn load_identity_required(config_dir: &Path) -> Result<StoredDeviceIdentity, Nod
         .ok_or_else(|| NodeError::Auth("not signed in; run `orbyn-compute login` first".into()))
 }
 
+/// Formats a concise one-line human summary for submit-side [`SubmitSyncStats`].
+pub fn format_submit_sync_summary(stats: &SubmitSyncStats) -> String {
+    format!(
+        "sync: files={} bytes={} manifest={}B chunks={}/{} uploaded ({} skipped, {}B tx) scan={}ms hash={}ms seal={}ms upload={}ms total={}ms",
+        stats.files_scanned,
+        stats.bytes_scanned,
+        stats.manifest_bytes,
+        stats.chunks_missing,
+        stats.chunks_total,
+        stats.chunks_skipped,
+        stats.bytes_uploaded,
+        stats.scan_ms,
+        stats.hash_ms,
+        stats.seal_ms,
+        stats.upload_ms,
+        stats.total_ms,
+    )
+}
+
 /// Encrypts, uploads, and submits a multi-shard or single-shard job using resolved client dependencies,
 /// persisting the generated [`JobKey`] under `key_dir`.
 pub async fn submit_encrypted_shards_with_clients(
@@ -326,6 +346,28 @@ pub async fn submit_encrypted_shards_with_clients(
     key_dir: &Path,
     params: SubmitEncryptedShardsParams<'_>,
 ) -> Result<(SubmitJobResponse, JobKey), NodeError> {
+    let (resp, job_key, _stats) = submit_encrypted_shards_with_clients_and_stats(
+        identity,
+        engine,
+        hub,
+        peer_cache_path,
+        key_dir,
+        params,
+    )
+    .await?;
+    Ok((resp, job_key))
+}
+
+/// Variant of [`submit_encrypted_shards_with_clients`] also returning phase-0 [`SyncStats`].
+pub async fn submit_encrypted_shards_with_clients_and_stats(
+    identity: &StoredDeviceIdentity,
+    engine: &dyn EngineAuthClient,
+    hub: &HubHttpClient,
+    peer_cache_path: &Path,
+    key_dir: &Path,
+    params: SubmitEncryptedShardsParams<'_>,
+) -> Result<(SubmitJobResponse, JobKey, SyncStats), NodeError> {
+    let total_start = Instant::now();
     let keys = identity.decode_keys()?;
     let devices = engine.list_devices(&identity.session_token).await?;
     let peer_cache_owned = peer_cache_path.to_path_buf();
@@ -354,6 +396,7 @@ pub async fn submit_encrypted_shards_with_clients(
         }
     }
 
+    let scan_start = Instant::now();
     let synced: Vec<(String, bool, Vec<u8>)> = if let Some(sync_dir) = params.sync_dir {
         let sync_owned = sync_dir.to_path_buf();
         run_blocking_io("collect sync workspace", move || {
@@ -365,6 +408,12 @@ pub async fn submit_encrypted_shards_with_clients(
     } else {
         Vec::new()
     };
+    let scan_dur = if params.sync_dir.is_some() {
+        scan_start.elapsed()
+    } else {
+        std::time::Duration::ZERO
+    };
+
     let input_refs: Vec<ManifestInputFile<'_>> = synced
         .iter()
         .map(|(path, exec, bytes)| ManifestInputFile {
@@ -390,7 +439,7 @@ pub async fn submit_encrypted_shards_with_clients(
         ..JobSpec::default()
     };
 
-    let (submit_req, job_key, _) = prepare_and_upload_job(
+    let (submit_req, job_key, _, mut submit_stats) = prepare_and_upload_job_with_stats(
         &job,
         &keys,
         &recipients,
@@ -400,6 +449,9 @@ pub async fn submit_encrypted_shards_with_clients(
     )
     .await?;
     let resp = hub.submit_job(&submit_req).await?;
+    submit_stats.scan_ms = duration_ms(scan_dur);
+    submit_stats.total_ms = duration_ms(total_start.elapsed());
+
     let key_dir_owned = key_dir.to_path_buf();
     let job_id_saved = resp.job_id.clone();
     let job_key_saved = job_key.clone();
@@ -407,7 +459,14 @@ pub async fn submit_encrypted_shards_with_clients(
         FileJobKeyStore::new(key_dir_owned).save_key(&job_id_saved, &job_key_saved)
     })
     .await?;
-    Ok((resp, job_key))
+
+    let stats = SyncStats {
+        job_id: Some(resp.job_id.clone()),
+        shard_id: None,
+        submit: Some(submit_stats),
+        materialize: None,
+    };
+    Ok((resp, job_key, stats))
 }
 
 /// Encrypts, uploads, and submits a job using local credentials under `config_dir`, storing the

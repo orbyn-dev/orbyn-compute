@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::SyncStats;
+
 /// Status of an `io.modelcontextprotocol/tasks` task handle.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -35,6 +37,9 @@ pub struct McpTaskHandle {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub artifacts_manifest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub sync_stats: Option<SyncStats>,
 }
 
 /// Standard error body returned by the Hub and local daemon HTTP/IPC endpoints.

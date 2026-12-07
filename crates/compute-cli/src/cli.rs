@@ -566,6 +566,9 @@ pub struct SubmitPlacementArgs {
     pub retry_policy: CliRetryPolicy,
     #[arg(long)]
     pub idempotency_key: Option<String>,
+    /// Write full submit-side sync telemetry JSON to this file path.
+    #[arg(long, value_name = "PATH")]
+    pub stats_json: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -602,6 +605,9 @@ pub struct RunArgs {
     pub retry_policy: CliRetryPolicy,
     #[arg(long)]
     pub idempotency_key: Option<String>,
+    /// Write full submit-side sync telemetry JSON to this file path.
+    #[arg(long, value_name = "PATH")]
+    pub stats_json: Option<PathBuf>,
     /// Optional direct LAN peer endpoint URL for offline execution with zero Hub connectivity.
     #[arg(long, requires = "lan_peer_device", value_name = "URL")]
     pub lan_peer: Option<String>,
@@ -633,6 +639,7 @@ impl RunArgs {
             priority: self.priority,
             retry_policy: self.retry_policy,
             idempotency_key: self.idempotency_key.clone(),
+            stats_json: self.stats_json.clone(),
         }
     }
 }
@@ -680,6 +687,9 @@ pub struct TestArgs {
     /// Disable E2E action cache hits for this test run.
     #[arg(long)]
     pub no_cache: bool,
+    /// Write full submit-side sync telemetry JSON to this file path.
+    #[arg(long, value_name = "PATH")]
+    pub stats_json: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -705,6 +715,9 @@ pub struct WatchArgs {
     /// Run one cycle immediately and exit with the job's exit status (for CI / deterministic tests).
     #[arg(long)]
     pub once: bool,
+    /// Write full submit-side sync telemetry JSON to this file path.
+    #[arg(long, value_name = "PATH")]
+    pub stats_json: Option<PathBuf>,
     /// Command executed inside the encrypted container whenever files change.
     #[arg(last = true, required = true)]
     pub command: Vec<String>,
@@ -1499,5 +1512,63 @@ mod tests {
                 .command,
             Commands::Presets
         ));
+    }
+
+    #[test]
+    fn parses_stats_json_flag_on_submit_commands() {
+        let run_cli = Cli::try_parse_from([
+            "orbyn-compute",
+            "run",
+            "--sync",
+            ".",
+            "--stats-json",
+            "/tmp/run-stats.json",
+            "--",
+            "true",
+        ])
+        .expect("parse run --stats-json");
+        match run_cli.command {
+            Commands::Run(r) => {
+                assert_eq!(r.stats_json, Some(PathBuf::from("/tmp/run-stats.json")));
+                assert_eq!(
+                    r.placement().stats_json,
+                    Some(PathBuf::from("/tmp/run-stats.json"))
+                );
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let test_cli = Cli::try_parse_from([
+            "orbyn-compute",
+            "test",
+            ".",
+            "--stats-json",
+            "/tmp/test-stats.json",
+        ])
+        .expect("parse test --stats-json");
+        match test_cli.command {
+            Commands::Test(t) => {
+                assert_eq!(t.stats_json, Some(PathBuf::from("/tmp/test-stats.json")));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let watch_cli = Cli::try_parse_from([
+            "orbyn-compute",
+            "watch",
+            ".",
+            "--once",
+            "--stats-json",
+            "/tmp/watch-stats.json",
+            "--",
+            "true",
+        ])
+        .expect("parse watch --stats-json");
+        match watch_cli.command {
+            Commands::Watch(w) => {
+                assert_eq!(w.stats_json, Some(PathBuf::from("/tmp/watch-stats.json")));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 }

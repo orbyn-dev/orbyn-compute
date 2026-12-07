@@ -59,3 +59,91 @@ impl Default for MerkleManifest {
         }
     }
 }
+
+/// Submit-side workspace scan, chunking, sealing, and CAS upload telemetry.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct SubmitSyncStats {
+    #[ts(type = "number")]
+    pub files_scanned: u64,
+    #[ts(type = "number")]
+    pub bytes_scanned: u64,
+    /// Sealed [`MerkleManifest`] ciphertext size in bytes.
+    #[ts(type = "number")]
+    pub manifest_bytes: u64,
+    /// Total unique chunks in the job manifest.
+    #[ts(type = "number")]
+    pub chunks_total: u64,
+    /// Unique chunks reported missing by CAS and uploaded.
+    #[ts(type = "number")]
+    pub chunks_missing: u64,
+    /// Unique chunks already present in CAS and skipped (`chunks_total - chunks_missing`).
+    #[ts(type = "number")]
+    pub chunks_skipped: u64,
+    /// Total sealed chunk ciphertext bytes uploaded to CAS.
+    #[ts(type = "number")]
+    pub bytes_uploaded: u64,
+    #[ts(type = "number")]
+    pub scan_ms: u64,
+    #[ts(type = "number")]
+    pub hash_ms: u64,
+    #[ts(type = "number")]
+    pub seal_ms: u64,
+    #[ts(type = "number")]
+    pub upload_ms: u64,
+    #[ts(type = "number")]
+    pub total_ms: u64,
+}
+
+/// Node-side shard workspace materialization telemetry.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct MaterializeSyncStats {
+    /// Total chunk reads required across manifest entries (`local + lan + hub`).
+    #[ts(type = "number")]
+    pub chunks_needed: u64,
+    #[ts(type = "number")]
+    pub chunks_local_hit: u64,
+    #[ts(type = "number")]
+    pub chunks_lan_hit: u64,
+    #[ts(type = "number")]
+    pub chunks_hub_fetched: u64,
+    /// Ciphertext bytes fetched from LAN peers.
+    #[ts(type = "number")]
+    pub bytes_fetched_lan: u64,
+    /// Ciphertext bytes fetched from Compute Hub CAS.
+    #[ts(type = "number")]
+    pub bytes_fetched_hub: u64,
+    #[ts(type = "number")]
+    pub fetch_ms: u64,
+    /// Time spent verifying digests and decrypting/opening payloads (excludes local CAS disk reads).
+    #[ts(type = "number")]
+    pub verify_decrypt_ms: u64,
+    #[ts(type = "number")]
+    pub write_ms: u64,
+    /// Total wall-clock shard materialization time (including local CAS disk reads).
+    #[ts(type = "number")]
+    pub materialize_ms: u64,
+}
+
+/// Phase-0 source-plane sync and materialization telemetry (counts, bytes, and durations only;
+/// never carries plaintext paths or file names).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct SyncStats {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub shard_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub submit: Option<SubmitSyncStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub materialize: Option<MaterializeSyncStats>,
+}

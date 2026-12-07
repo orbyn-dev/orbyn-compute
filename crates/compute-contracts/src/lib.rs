@@ -672,4 +672,65 @@ mod tests {
             node_closed
         );
     }
+
+    #[test]
+    fn sync_stats_optional_fields_omit_none_and_round_trip() {
+        let empty = SyncStats::default();
+        let empty_val = serde_json::to_value(&empty).expect("serialize empty sync stats");
+        let empty_obj = empty_val.as_object().expect("object");
+        for key in ["job_id", "shard_id", "submit", "materialize"] {
+            assert!(
+                !empty_obj.contains_key(key),
+                "key `{key}` should be omitted"
+            );
+        }
+        assert_eq!(
+            serde_json::from_value::<SyncStats>(empty_val).expect("roundtrip empty"),
+            empty
+        );
+
+        let full = SyncStats {
+            job_id: Some("job_123".into()),
+            shard_id: Some("shard-0".into()),
+            submit: Some(SubmitSyncStats {
+                files_scanned: 10,
+                bytes_scanned: 4096,
+                manifest_bytes: 512,
+                chunks_total: 4,
+                chunks_missing: 1,
+                chunks_skipped: 3,
+                bytes_uploaded: 1088,
+                scan_ms: 2,
+                hash_ms: 3,
+                seal_ms: 1,
+                upload_ms: 14,
+                total_ms: 21,
+            }),
+            materialize: Some(MaterializeSyncStats {
+                chunks_needed: 4,
+                chunks_local_hit: 2,
+                chunks_lan_hit: 1,
+                chunks_hub_fetched: 1,
+                bytes_fetched_lan: 1080,
+                bytes_fetched_hub: 1088,
+                fetch_ms: 9,
+                verify_decrypt_ms: 2,
+                write_ms: 3,
+                materialize_ms: 15,
+            }),
+        };
+        let full_json = serde_json::to_string(&full).expect("serialize full sync stats");
+        assert_eq!(
+            serde_json::from_str::<SyncStats>(&full_json).expect("roundtrip full"),
+            full
+        );
+
+        let handle_val = serde_json::to_value(McpTaskHandle::default()).expect("handle");
+        assert!(
+            !handle_val
+                .as_object()
+                .expect("object")
+                .contains_key("sync_stats")
+        );
+    }
 }

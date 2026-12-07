@@ -7,8 +7,9 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use compute_contracts::{
-    CasDigest, DeviceRole, JobState, JobStatusResponse, LogsPageResponse, NodeBudget,
-    NodeCapabilities, NodeListResponse, NodeStatus, PolitenessMode, RegisteredNode, SandboxKind,
+    CacheTierStats, CasDigest, DeviceRole, JobListResponse, JobPriority, JobState,
+    JobStatusResponse, JobSummaryView, LogsPageResponse, NodeBudget, NodeCapabilities,
+    NodeListResponse, NodeStatus, PolitenessMode, QueueStatusResponse, RegisteredNode, SandboxKind,
     SealedLogFrameView, ShardState, ShardStatusView, SubmitJobRequest, SubmitJobResponse,
     WrappedKeyEnvelope,
 };
@@ -34,6 +35,8 @@ const GIB: u64 = 1024 * 1024 * 1024;
 struct FakeHubState {
     nodes: Vec<RegisteredNode>,
     jobs: HashMap<String, JobStatusResponse>,
+    job_summaries: Vec<JobSummaryView>,
+    queue_status: Option<QueueStatusResponse>,
     submitted_reqs: HashMap<String, SubmitJobRequest>,
     logs: HashMap<String, Vec<SealedLogFrameView>>,
     cas: HashMap<String, Vec<u8>>,
@@ -182,6 +185,88 @@ impl McpHubBackend for FakeBackend {
             Ok(NodeListResponse {
                 nodes: guard.nodes.clone(),
             })
+        })
+    }
+
+    fn get_queue_status(&self) -> BoxFuture<'_, Result<QueueStatusResponse, McpError>> {
+        Box::pin(async move {
+            let guard = self.state.lock().expect("lock");
+            if let Some(q) = &guard.queue_status {
+                return Ok(q.clone());
+            }
+            let queued_jobs = u32::try_from(
+                guard
+                    .jobs
+                    .values()
+                    .filter(|j| matches!(j.state, JobState::Queued | JobState::WaitingForNode))
+                    .count(),
+            )
+            .unwrap_or(0);
+            Ok(QueueStatusResponse {
+                paused: false,
+                max_queued_jobs: 64,
+                queued_jobs,
+                queued_shards: queued_jobs,
+                running_shards: 0,
+                active_nodes: u32::try_from(
+                    guard
+                        .nodes
+                        .iter()
+                        .filter(|n| n.status == NodeStatus::Ready)
+                        .count(),
+                )
+                .unwrap_or(0),
+                total_node_slots: 16,
+                used_node_slots: 0,
+            })
+        })
+    }
+
+    fn list_jobs(&self, limit: Option<usize>) -> BoxFuture<'_, Result<JobListResponse, McpError>> {
+        Box::pin(async move {
+            let guard = self.state.lock().expect("lock");
+            let mut jobs = if guard.job_summaries.is_empty() {
+                guard
+                    .jobs
+                    .values()
+                    .map(|j| JobSummaryView {
+                        job_id: j.job_id.clone(),
+                        state: j.state,
+                        kind: j.kind,
+                        priority: j.priority,
+                        shard_count: u32::try_from(j.shards.len()).unwrap_or(0),
+                        completed_shards: u32::try_from(
+                            j.shards
+                                .iter()
+                                .filter(|s| s.state == ShardState::Completed)
+                                .count(),
+                        )
+                        .unwrap_or(0),
+                        failed_shards: u32::try_from(
+                            j.shards
+                                .iter()
+                                .filter(|s| {
+                                    matches!(
+                                        s.state,
+                                        ShardState::Failed
+                                            | ShardState::TimedOut
+                                            | ShardState::UnknownOutcome
+                                    )
+                                })
+                                .count(),
+                        )
+                        .unwrap_or(0),
+                        created_at: j.created_at.clone(),
+                        completed_at: j.completed_at.clone(),
+                    })
+                    .collect()
+            } else {
+                guard.job_summaries.clone()
+            };
+            if let Some(lim) = limit {
+                jobs.truncate(lim);
+            }
+            Ok(JobListResponse { jobs })
         })
     }
 
@@ -1629,4 +1714,222 @@ async fn mcp_exposes_and_runs_compute_affected_tests_and_compute_bisect() {
     );
 
     let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[tokio::test]
+async fn compute_telemetry_summary_detects_cache_tier_regression_and_bounds_window() {
+    use chrono::{Duration as ChronoDuration, Utc};
+
+    let backend = Arc::new(FakeBackend::new());
+    let now = Utc::now();
+
+    {
+        let mut guard = backend.state.lock().expect("lock");
+        // Seed healthy node + degraded node experiencing LAN circuit opens and elevated errors.
+        guard.nodes[0].name = "mac-studio".into();
+        guard.nodes[0].capabilities.cpu_usage_percent = Some(28);
+        guard.nodes[0].capabilities.memory_used_bytes = Some(16 * GIB);
+        guard.nodes[0].capabilities.active_lease_count = Some(2);
+        guard.nodes[0].capabilities.cache_tier_stats = Some(CacheTierStats {
+            local_hits: 180,
+            lan_hits: 15,
+            hub_fetches: 5,
+            lan_failures: 0,
+            lan_circuit_opens: 0,
+            bytes_local: 900 * 1024 * 1024,
+            bytes_lan: 64 * 1024 * 1024,
+            bytes_hub: 12 * 1024 * 1024,
+        });
+
+        let mut degraded = guard.nodes[0].clone();
+        degraded.device_id = "linux-lan-degraded".into();
+        degraded.name = "linux-worker-02".into();
+        degraded.capabilities.cpu_usage_percent = Some(72);
+        degraded.capabilities.memory_used_bytes = Some(24 * GIB);
+        degraded.capabilities.active_lease_count = Some(1);
+        degraded.capabilities.cache_tier_stats = Some(CacheTierStats {
+            local_hits: 10,
+            lan_hits: 2,
+            hub_fetches: 18,
+            lan_failures: 7,
+            lan_circuit_opens: 3,
+            bytes_local: 40 * 1024 * 1024,
+            bytes_lan: 4 * 1024 * 1024,
+            bytes_hub: 140 * 1024 * 1024,
+        });
+        guard.nodes.push(degraded);
+
+        guard.queue_status = Some(QueueStatusResponse {
+            paused: false,
+            max_queued_jobs: 64,
+            queued_jobs: 2,
+            queued_shards: 3,
+            running_shards: 3,
+            active_nodes: 2,
+            total_node_slots: 16,
+            used_node_slots: 3,
+        });
+
+        guard.job_summaries = vec![
+            JobSummaryView {
+                job_id: "job-q-old".into(),
+                state: JobState::Queued,
+                kind: compute_contracts::JobKind::Fanout,
+                priority: JobPriority::Interactive,
+                shard_count: 4,
+                completed_shards: 0,
+                failed_shards: 0,
+                created_at: (now - ChronoDuration::seconds(45)).to_rfc3339(),
+                completed_at: None,
+            },
+            JobSummaryView {
+                job_id: "job-q-new".into(),
+                state: JobState::WaitingForNode,
+                kind: compute_contracts::JobKind::Single,
+                priority: JobPriority::Batch,
+                shard_count: 1,
+                completed_shards: 0,
+                failed_shards: 0,
+                created_at: (now - ChronoDuration::seconds(10)).to_rfc3339(),
+                completed_at: None,
+            },
+            JobSummaryView {
+                job_id: "job-fail-recent".into(),
+                state: JobState::Failed,
+                kind: compute_contracts::JobKind::Single,
+                priority: JobPriority::Batch,
+                shard_count: 1,
+                completed_shards: 0,
+                failed_shards: 1,
+                created_at: (now - ChronoDuration::seconds(150)).to_rfc3339(),
+                completed_at: Some((now - ChronoDuration::seconds(60)).to_rfc3339()),
+            },
+            JobSummaryView {
+                job_id: "job-timeout-recent".into(),
+                state: JobState::TimedOut,
+                kind: compute_contracts::JobKind::Single,
+                priority: JobPriority::Batch,
+                shard_count: 1,
+                completed_shards: 0,
+                failed_shards: 1,
+                created_at: (now - ChronoDuration::seconds(200)).to_rfc3339(),
+                completed_at: Some((now - ChronoDuration::seconds(120)).to_rfc3339()),
+            },
+            JobSummaryView {
+                job_id: "job-fail-stale".into(),
+                state: JobState::Failed,
+                kind: compute_contracts::JobKind::Single,
+                priority: JobPriority::Background,
+                shard_count: 1,
+                completed_shards: 0,
+                failed_shards: 1,
+                created_at: (now - ChronoDuration::seconds(3600)).to_rfc3339(),
+                completed_at: Some((now - ChronoDuration::seconds(3500)).to_rfc3339()),
+            },
+        ];
+    }
+
+    let server = McpServer::new(backend);
+
+    // 1. tools/list includes read-only compute_telemetry_summary.
+    let list_resp = server
+        .handle_request(compute_mcp::JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(1)),
+            method: "tools/list".into(),
+            params: None,
+        })
+        .await
+        .expect("tools/list");
+    let tools = list_resp.result.expect("result")["tools"]
+        .as_array()
+        .expect("tools array")
+        .clone();
+    assert!(
+        tools
+            .iter()
+            .any(|t| t["name"] == "compute_telemetry_summary")
+    );
+
+    // 2. Out-of-bounds window_secs and unknown fields return -32602.
+    for bad_args in [
+        json!({ "window_secs": 9 }),
+        json!({ "window_secs": 86_401 }),
+        json!({ "extra_field": true }),
+    ] {
+        let bad_resp = server
+            .handle_request(compute_mcp::JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(2)),
+                method: "tools/call".into(),
+                params: Some(json!({
+                    "name": "compute_telemetry_summary",
+                    "arguments": bad_args
+                })),
+            })
+            .await
+            .expect("bad window response");
+        assert_eq!(
+            bad_resp.error.as_ref().map(|e| e.code),
+            Some(-32602),
+            "expected -32602 for {bad_args}"
+        );
+    }
+
+    // 3. Default window (300s) returns full Eng 2 summary, detects degraded LAN tier, and excludes stale failure.
+    let ok_resp = server
+        .handle_request(compute_mcp::JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(3)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "compute_telemetry_summary",
+                "arguments": {}
+            })),
+        })
+        .await
+        .expect("telemetry ok");
+    assert!(ok_resp.error.is_none(), "err: {:?}", ok_resp.error);
+    let sc = &ok_resp.result.expect("res")["structuredContent"];
+    assert!(sc["generated_at"].as_str().is_some_and(|s| s.contains('T')));
+    assert_eq!(sc["window_secs"], 300);
+    assert_eq!(sc["queue_depth"], 2);
+    assert!(sc["oldest_queued_secs"].as_u64().unwrap_or(0) >= 44);
+    assert!(sc["queue_wait_p95_ms"].as_u64().unwrap_or(0) >= 44_000);
+    assert_eq!(sc["active_leases"], 3);
+
+    assert_eq!(sc["cache_tiers"]["local_hits"], 190);
+    assert_eq!(sc["cache_tiers"]["lan_hits"], 17);
+    assert_eq!(sc["cache_tiers"]["hub_fetches"], 23);
+    assert_eq!(sc["cache_tiers"]["misses"], 23);
+    assert_eq!(sc["cache_tiers"]["errors"], 7);
+    assert_eq!(sc["cache_tiers"]["lan_circuit_open_count"], 3);
+    assert_eq!(sc["cache_tiers"]["bytes_local"], 940 * 1024 * 1024);
+    assert_eq!(sc["cache_tiers"]["bytes_lan"], 68 * 1024 * 1024);
+    assert_eq!(sc["cache_tiers"]["bytes_hub"], 152 * 1024 * 1024);
+
+    let nodes = sc["nodes"].as_array().expect("nodes array");
+    assert_eq!(nodes.len(), 2);
+    let degraded_node = nodes
+        .iter()
+        .find(|n| n["node_id"] == "linux-lan-degraded")
+        .expect("degraded node");
+    assert_eq!(degraded_node["display_name"], "linux-worker-02");
+    assert_eq!(degraded_node["cpu_pct"], 72.0);
+    assert_eq!(degraded_node["ram_pct"], 75.0);
+    assert!(
+        degraded_node["cache_hit_rate_lan"].as_f64().unwrap_or(1.0) < 0.1,
+        "expected degraded LAN hit rate, got {}",
+        degraded_node["cache_hit_rate_lan"]
+    );
+
+    let failures = sc["recent_failures"].as_array().expect("recent_failures");
+    let failure_ids: Vec<&str> = failures
+        .iter()
+        .filter_map(|f| f["job_id"].as_str())
+        .collect();
+    assert_eq!(failure_ids, vec!["job-fail-recent", "job-timeout-recent"]);
+    assert_eq!(failures[0]["category"], "shard_failed");
+    assert_eq!(failures[1]["category"], "timed_out");
+    assert!(!failure_ids.contains(&"job-fail-stale"));
 }

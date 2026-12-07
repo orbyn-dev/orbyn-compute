@@ -66,13 +66,14 @@ Source: `desktop/src-tauri/src/lib.rs`, `desktop/src/App.tsx`, `desktop/src/styl
 - **Active Resource Budget sliders & Sandbox:** CPU cores, CPU %, RAM GiB, GPU & VRAM caps, Max concurrent leases (`1..=64`), dedicated CAS storage / min free disk, politeness mode (`dedicated`, `shared`, `idle_only`), container vs process sandbox (note: remote callers can tighten but never exceed local `ceiling`).
 - **Quiet Hours & Wake-on-LAN (`.quiet-wol-grid`):** `Enable quiet hours` toggle, `Start Hour` / `End Hour` (`00:00..23:00` selects), optional `Wake-on-LAN MAC` (`AA:BB:CC:DD:EE:FF`), `Save Schedule & WoL`.
 - **Local CAS Cache & Active Leases:** Cache utilization + `Prune Cache` (`reclaimed_bytes`), plus active lease fencing table.
+- **Cache Layers (`#compute-telemetry-cache-layers`, `.grid3`):** 3 `.tele-card` sparkline cards (`This Machine CAS`, `LAN Peer Cache`, `Hub Cache`) displaying live hit-rate percentages, hit/fetch counts (plus `lan_circuit_opens` status badge when non-zero), rolling `<Sparkline>` trend from `capabilities.cache_tier_stats`, and bytes served/transferred.
 
 ### `JobsView` (`desktop/src/views/JobsView.tsx`)
 
 - **Account Queue Bar (`.queue-bar`):** Account queue status pill (`Active` green dot / `Paused` amber dot), `<queued> / <max> queued`, `<used> / <total> slots`, and `Pause Queue` / `Resume Queue` control.
 - **2-Pane Master-Detail (`.split`):**
   - Left pane (`.l`): Tracked jobs list (`.job-item`) with short ID, priority badge (`Urgent` amber for `interactive`, neutral `Background` for `background`), status `.pillx`, job kind (`single`/`fanout`/`dag`), and shard completion counter (`done/total shards`).
-  - Right pane (`.r`): Job detail header (Cancel / Priority selector), Shard status table (`.shards-table`), **Artifacts** panel (file list, destination path `~/Downloads/orbyn-compute-<id>`, `Download All` with BLAKE3 integrity verification), and **Decrypted Output Logs** (paged `<= 64 KiB` slices, Desktop/CLI only).
+  - Right pane (`.r`): Job detail header (Cancel / Priority selector), **Source Snapshot** card (`#compute-job-snapshot-lineage`: `from → to` snapshot IDs, delta changed file count, transferred/saved bytes, monochrome `This machine` / `LAN peer` / `Hub` source pills), optional **Bisect Timeline** rail (`#compute-bisect-timeline`: multi-machine commit rail highlighting the first bad commit with `--red` semantic tokens and an advisory `"Suggest revert in Orbyn Engineering ↗"` copy action that never runs `git revert` or pushes), Shard status table (`.shards-table`), **Artifacts** panel (file list, destination path `~/Downloads/orbyn-compute-<id>`, `Download All` with BLAKE3 integrity verification), and **Decrypted Output Logs** (paged `<= 64 KiB` slices, Desktop/CLI only).
 - **Run Encrypted Job modal (`Desktop only`):**
   - **6 Workload Presets (`.preset-pills`):** `Rust Test`, `Pytest`, `Vitest`, `Whisper`, `PyTorch GPU`, `llama.cpp`
   - **Command & `sh -c` toggle**, **4 Container Image quick-pills** (`alpine:3.20`, `node:22-alpine`, `python:3.12-slim`, `rust:1.86-slim`), GPU toggle + Min VRAM GiB, Priority, Target Node pin, and Submit.
@@ -121,7 +122,7 @@ Built from the same Vite bundle (`npm --prefix desktop run build:web` -> `deskto
 - **Responsive breakpoints (`desktop/src/styles/app.css`):**
   - `@container (max-width: 719px)` -> `FleetView` table collapses cleanly into stacked 2-col cards.
   - `@container (max-width: 640px)` -> `.shards-table` switches to stacked shard cards with mobile labels.
-  - `@media (max-width: 960px)` -> `.grid4` switches 4-up to 2-up; `.grid2` switches to 1-up.
+  - `@media (max-width: 960px)` -> `.grid4` switches 4-up to 2-up; `.grid3` and `.grid2` switch to 1-up.
   - `@media (max-width: 860px)` -> `.split.jobs-split` switches side-by-side panes to top job selector + full-width job log detail.
   - `@media (max-width: 767px)` -> mobile overlay `.side` drawer (`side-narrow`), `44px` minimum mobile tap targets, wrapped `.split.settings-split` / `.settings-nav-tabs` category pills, and wrapped `.settings-row`.
   - `@media (max-width: 640px)` -> `.srow:not(.srow-toggle)` stacks label above control; `.form-row`, `.modal-box`, `.kv`, `.card-h`, and `.ask` switch to single-column/wrapped layouts.

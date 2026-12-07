@@ -1001,4 +1001,56 @@ mod tests {
             with_snap
         );
     }
+
+    #[test]
+    fn phase6_telemetry_summary_serde_compat() {
+        let summary = TelemetrySummary {
+            generated_at: "2026-12-07T14:30:00Z".into(),
+            window_secs: 300,
+            queue_depth: 3,
+            oldest_queued_secs: 42,
+            queue_wait_p95_ms: 42_000,
+            active_leases: 2,
+            nodes: vec![TelemetryNodeSummary {
+                node_id: "node-1".into(),
+                display_name: "mac-studio".into(),
+                status: NodeStatus::Ready,
+                cpu_pct: 24.0,
+                ram_pct: 50.0,
+                disk_free_gb: 120.5,
+                disk_free_pct: 80.0,
+                cache_hit_rate_local: 0.75,
+                cache_hit_rate_lan: 0.2,
+                cache_hit_rate_hub: 0.05,
+            }],
+            cache_tiers: TelemetryCacheTiers {
+                local_hits: 75,
+                lan_hits: 20,
+                hub_fetches: 5,
+                misses: 5,
+                errors: 1,
+                lan_circuit_open_count: 1,
+                bytes_local: 1_000_000,
+                bytes_lan: 200_000,
+                bytes_hub: 50_000,
+            },
+            recent_failures: vec![TelemetryFailureItem {
+                job_id: "job-fail-1".into(),
+                node_id: None,
+                category: "shard_failed".into(),
+                age_secs: 90,
+            }],
+        };
+
+        let val = serde_json::to_value(&summary).expect("ser telemetry");
+        let failure_obj = val["recent_failures"][0].as_object().expect("failure obj");
+        assert!(
+            !failure_obj.contains_key("node_id"),
+            "node_id: None must be omitted"
+        );
+        assert_eq!(
+            serde_json::from_value::<TelemetrySummary>(val).expect("de telemetry"),
+            summary
+        );
+    }
 }

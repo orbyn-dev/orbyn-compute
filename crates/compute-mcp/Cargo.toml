@@ -10,6 +10,7 @@ description = "Local Model Context Protocol (MCP) server for Orbyn Compute with 
 [dependencies]
 axum.workspace = true
 base64.workspace = true
+chrono.workspace = true
 compute-contracts.workspace = true
 compute-core.workspace = true
 compute-crypto.workspace = true

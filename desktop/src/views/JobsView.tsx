@@ -14,8 +14,11 @@ import type {
   DecryptedLogEntry,
   DownloadArtifactsResult,
   JobArtifactEntry,
+  JobBisectTimelineView,
   JobPriority,
+  JobSourceSnapshotView,
   JobStatusResponse,
+  JobTelemetryPreview,
   QueueStatusResponse,
   RegisteredNode,
   RuntimeMode,
@@ -156,12 +159,16 @@ export function JobsView({
   openRunModalSignal = 0,
   runtimeMode,
   onConnectHub,
+  sourceSnapshot,
+  bisectTimeline,
 }: {
   daemon: DaemonStatusView | null;
   bridgeApi?: ComputeBridge;
   openRunModalSignal?: number;
   runtimeMode?: RuntimeMode;
   onConnectHub?: () => void;
+  sourceSnapshot?: JobSourceSnapshotView | null;
+  bisectTimeline?: JobBisectTimelineView | null;
 }) {
   const effectiveMode: RuntimeMode =
     runtimeMode ?? (bridgeApi === bridge ? getRuntimeMode() : "desktop");
@@ -204,9 +211,12 @@ export function JobsView({
   const [fleetNodes, setFleetNodes] = useState<RegisteredNode[]>([]);
   const [runBusy, setRunBusy] = useState(false);
   const [runError, setRunError] = useState<string | null>(null);
+  const [previewData, setPreviewData] = useState<JobTelemetryPreview | null>(null);
+  const [revertNotice, setRevertNotice] = useState<string | null>(null);
 
   const refreshSeqRef = useRef(0);
   const detailSeqRef = useRef(0);
+  const previewSeqRef = useRef(0);
   const attemptedHydrateIdsRef = useRef<Set<string>>(new Set());
   const lastOpenSignalRef = useRef(0);
   const runBusyRef = useRef(false);
@@ -381,6 +391,23 @@ export function JobsView({
     setDownloadingArtifacts(false);
     setDownloadResult(null);
     setDownloadError(null);
+    setPreviewData(null);
+    setRevertNotice(null);
+    const previewSeq = ++previewSeqRef.current;
+    if (selectedId && loggedIn && bridgeApi.getJobTelemetryPreview) {
+      void bridgeApi
+        .getJobTelemetryPreview(selectedId)
+        .then((res) => {
+          if (previewSeqRef.current === previewSeq) {
+            setPreviewData(res);
+          }
+        })
+        .catch(() => {
+          if (previewSeqRef.current === previewSeq) {
+            setPreviewData(null);
+          }
+        });
+    }
     if (selectedId && loggedIn && !webMode) {
       void loadLogs(selectedId, false);
       void loadArtifacts(selectedId);
@@ -389,8 +416,9 @@ export function JobsView({
       logRequestIdRef.current += 1;
       artifactRequestIdRef.current += 1;
       downloadRequestIdRef.current += 1;
+      previewSeqRef.current += 1;
     };
-  }, [selectedId, loggedIn, loadLogs, loadArtifacts, webMode]);
+  }, [selectedId, loggedIn, loadLogs, loadArtifacts, webMode, bridgeApi]);
 
   const openRunModal = useCallback(() => {
     if (!loggedIn || webMode) return;
@@ -461,6 +489,19 @@ export function JobsView({
     } finally {
       setCancelling(false);
     }
+  };
+
+  const handleCopyRevertCommand = async (cmd: string) => {
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(cmd);
+        setRevertNotice("Copied advisory command — never auto-runs git revert.");
+        return;
+      }
+    } catch {
+      // Fallback status message when clipboard permission is unavailable.
+    }
+    setRevertNotice("Advisory command ready — never auto-runs git revert.");
   };
 
   const handleToggleQueue = async () => {
@@ -811,6 +852,152 @@ export function JobsView({
                         </div>
                       )}
                     </div>
+
+                    {(() => {
+                      const activeSnapshot =
+                        sourceSnapshot !== undefined ? sourceSnapshot : (previewData?.snapshot ?? null);
+                      const activeBisect =
+                        bisectTimeline !== undefined ? bisectTimeline : (previewData?.bisect ?? null);
+                      const revertCmd =
+                        activeBisect?.suggested_revert_cmd ??
+                        (activeBisect?.first_bad_sha
+                          ? `git revert --no-edit ${activeBisect.first_bad_sha}`
+                          : null);
+
+                      return (
+                        <>
+                          {activeSnapshot && (
+                            <div className="card" id="compute-job-snapshot-lineage">
+                              <div className="card-h">
+                                <h3>Source Snapshot</h3>
+                                <span className="pillx mono">
+                                  {activeSnapshot.from_snapshot_id
+                                    ? `${activeSnapshot.from_snapshot_id} → ${activeSnapshot.to_snapshot_id}`
+                                    : activeSnapshot.to_snapshot_id}
+                                </span>
+                              </div>
+                              <div className="kv">
+                                <span>Delta</span>
+                                <b className="mono">
+                                  {activeSnapshot.changed_files} changed{" "}
+                                  {activeSnapshot.changed_files === 1 ? "file" : "files"}
+                                </b>
+                              </div>
+                              <div className="kv">
+                                <span>Transfer</span>
+                                <b className="mono">
+                                  {formatBytes(activeSnapshot.bytes_transferred)} transferred ·{" "}
+                                  {formatBytes(activeSnapshot.bytes_saved)} saved
+                                </b>
+                              </div>
+                              <div className="source-pills" aria-label="Source cache origins">
+                                <span className="pillx">
+                                  This machine
+                                  {activeSnapshot.local_bytes !== undefined
+                                    ? ` · ${formatBytes(activeSnapshot.local_bytes)}`
+                                    : ""}
+                                </span>
+                                <span className="pillx">
+                                  LAN peer
+                                  {activeSnapshot.lan_bytes !== undefined
+                                    ? ` · ${formatBytes(activeSnapshot.lan_bytes)}`
+                                    : ""}
+                                </span>
+                                <span className="pillx">
+                                  Hub
+                                  {activeSnapshot.hub_bytes !== undefined
+                                    ? ` · ${formatBytes(activeSnapshot.hub_bytes)}`
+                                    : ""}
+                                </span>
+                              </div>
+                            </div>
+                          )}
+
+                          {activeBisect && (
+                            <div className="card" id="compute-bisect-timeline">
+                              <div className="card-h">
+                                <h3>Bisect Timeline</h3>
+                                <span className="mono t3">
+                                  {activeBisect.good_rev}..{activeBisect.bad_rev} ·{" "}
+                                  {activeBisect.rounds} rounds
+                                </span>
+                              </div>
+                              <div className="bisect-rail" role="list" aria-label="Bisect commits">
+                                {activeBisect.commits.map((commit) => {
+                                  const isFirstBad =
+                                    activeBisect.first_bad_sha === commit.sha ||
+                                    (commit.outcome === "bad" &&
+                                      !activeBisect.first_bad_sha);
+                                  return (
+                                    <div
+                                      key={commit.sha}
+                                      role="listitem"
+                                      className={`bisect-step${isFirstBad ? " bad" : ""}`}
+                                    >
+                                      <div className="bisect-step-main">
+                                        <span
+                                          className={`bisect-dot ${commit.outcome}`}
+                                          aria-hidden="true"
+                                        />
+                                        <span className="mono">{shortId(commit.sha, 10)}</span>
+                                        {commit.subject && (
+                                          <span className="t2 truncate">{commit.subject}</span>
+                                        )}
+                                      </div>
+                                      <div className="bisect-step-meta">
+                                        {commit.machine_name && (
+                                          <span className="t3 mono">{commit.machine_name}</span>
+                                        )}
+                                        {isFirstBad ? (
+                                          <span className="pillx red">First bad</span>
+                                        ) : (
+                                          <span
+                                            className={`pillx${
+                                              commit.outcome === "good"
+                                                ? " on"
+                                                : commit.outcome === "skip"
+                                                  ? " amber"
+                                                  : commit.outcome === "error" ||
+                                                      commit.outcome === "bad"
+                                                    ? " red"
+                                                    : ""
+                                            }`}
+                                          >
+                                            {commit.outcome}
+                                          </span>
+                                        )}
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                              {revertCmd && (
+                                <div className="bisect-revert">
+                                  <code className="mono truncate">{revertCmd}</code>
+                                  <button
+                                    type="button"
+                                    className="ghost"
+                                    onClick={() => void handleCopyRevertCommand(revertCmd)}
+                                  >
+                                    <Icon name="copy" small />
+                                    Suggest revert in Orbyn Engineering ↗
+                                  </button>
+                                </div>
+                              )}
+                              {revertNotice && (
+                                <div className="ask" role="status">
+                                  <span className="lab">
+                                    <Icon name="ok" small />
+                                    Advisory
+                                  </span>
+                                  <span className="msg">{revertNotice}</span>
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </>
+                      );
+                    })()}
 
                     <div className="blk">
                       <div className="bh">

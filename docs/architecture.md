@@ -248,7 +248,7 @@ Every device after the first signs in `pending` (`orbyn-core/src/accounts/login.
 - `orbyn-compute hub migrate|serve`
 
 **MCP server (`compute-mcp`):**
-- Synchronous inspection tools: `compute_nodes` (fleet capacities, limits, health), `compute_plan` (dry-run placement & shard preview without executing).
+- Synchronous inspection tools: `compute_nodes` (fleet capacities, limits, health), `compute_plan` (dry-run placement & shard preview without executing), `compute_telemetry_summary` (read-only fleet, queue depth/p95 wait, CAS cache-tier hit/error/circuit-open counters, and bounded recent failure IDs over `window_secs = 10..=86_400`, default `300`; never exposes plaintext paths, commands, logs, or secrets).
 - Asynchronous tools implementing **MCP Tasks (`io.modelcontextprotocol/tasks`)** + `notifications/progress` + explicit fallback handle tools: `compute_run`, `compute_fanout`, `compute_dag`, `compute_affected_tests`, `compute_bisect` (advisory-only `suggested_revert_cmd`; never runs `git revert` or pushes), `compute_status`, `compute_logs` (bounded byte/line window <= 64 KiB per call so logs cannot flood agent context), `compute_artifacts`, `compute_cancel` (`tasks/cancel`).
 
 ### Representative end-to-end call and result

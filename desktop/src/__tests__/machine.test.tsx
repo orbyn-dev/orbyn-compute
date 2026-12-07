@@ -391,4 +391,59 @@ describe("MachineView role guards, ceiling clamping, and local IPC", () => {
     await userEvent.click(screen.getByRole("button", { name: "Apply Budget" }));
     expect(vi.mocked(bridgeApi.updateBudget).mock.calls[0]![0].max_concurrent_leases).toBe(3);
   });
+
+  it("renders Cache Layers telemetry cards, rolling sparklines, and LAN circuit-open status", async () => {
+    const first = makeDaemonStatus({
+      capabilities: {
+        ...makeDaemonStatus().capabilities,
+        cache_tier_stats: {
+          local_hits: 80,
+          lan_hits: 15,
+          hub_fetches: 5,
+          lan_failures: 0,
+          lan_circuit_opens: 0,
+          bytes_local: 512 * 1024 * 1024,
+          bytes_lan: 64 * 1024 * 1024,
+          bytes_hub: 16 * 1024 * 1024,
+        },
+      },
+    });
+    const bridgeApi = makeMockBridge(first);
+    const { container, rerender } = render(
+      <MachineView daemon={first} onDaemonChange={vi.fn()} bridgeApi={bridgeApi} />,
+    );
+
+    const layersBlock = container.querySelector("#compute-telemetry-cache-layers") as HTMLElement;
+    expect(layersBlock).toBeInTheDocument();
+    expect(within(layersBlock).getByText("This Machine CAS")).toBeInTheDocument();
+    expect(within(layersBlock).getByText("LAN Peer Cache")).toBeInTheDocument();
+    expect(within(layersBlock).getByText("Hub Cache")).toBeInTheDocument();
+    expect(within(layersBlock).getByText("80%")).toBeInTheDocument();
+    expect(within(layersBlock).getByText("15%")).toBeInTheDocument();
+    expect(within(layersBlock).getByText("5%")).toBeInTheDocument();
+    expect(within(layersBlock).getByText("512 MiB served")).toBeInTheDocument();
+
+    // Second sample triggers rolling Sparkline SVG rendering + circuit-open pill.
+    const second = makeDaemonStatus({
+      capabilities: {
+        ...makeDaemonStatus().capabilities,
+        cache_tier_stats: {
+          local_hits: 82,
+          lan_hits: 15,
+          hub_fetches: 13,
+          lan_failures: 2,
+          lan_circuit_opens: 1,
+          bytes_local: 600 * 1024 * 1024,
+          bytes_lan: 64 * 1024 * 1024,
+          bytes_hub: 32 * 1024 * 1024,
+        },
+      },
+    });
+    rerender(<MachineView daemon={second} onDaemonChange={vi.fn()} bridgeApi={bridgeApi} />);
+
+    expect(within(layersBlock).getByText("1 circuit open")).toBeInTheDocument();
+    expect(
+      within(layersBlock).getByRole("img", { name: "This Machine CAS hit rate trend" }).tagName.toLowerCase(),
+    ).toBe("svg");
+  });
 });

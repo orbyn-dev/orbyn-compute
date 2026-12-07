@@ -8,10 +8,12 @@ use std::time::Instant;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use chrono::{DateTime, Utc};
 use compute_contracts::{
     DeviceRole, FailurePolicy, JobKind, JobPriority, JobSpec, JobState, JobStatusResponse,
-    McpTaskHandle, McpTaskStatus, RegisteredNode, RetryPolicy, SandboxKind, ShardConstraints,
-    ShardEdge, ShardSpec, SyncStats,
+    JobSummaryView, McpTaskHandle, McpTaskStatus, QueueStatusResponse, RegisteredNode, RetryPolicy,
+    SandboxKind, ShardConstraints, ShardEdge, ShardSpec, SyncStats, TelemetryCacheTiers,
+    TelemetryFailureItem, TelemetryNodeSummary, TelemetrySummary,
 };
 use compute_core::dag::DagPlan;
 use compute_core::scheduler::{AdmissionError, admit_job, order_shards_lpt, select_node};
@@ -35,6 +37,12 @@ pub const MAX_DECODED_LOG_BYTES: usize = 64 * 1024;
 /// Maximum decoded log lines returned by a single `compute_logs` call.
 pub const MAX_DECODED_LOG_LINES: usize = 400;
 
+/// Default and allowed bounds for `compute_telemetry_summary.window_secs`.
+pub const DEFAULT_TELEMETRY_WINDOW_SECS: u64 = 300;
+pub const MIN_TELEMETRY_WINDOW_SECS: u64 = 10;
+pub const MAX_TELEMETRY_WINDOW_SECS: u64 = 86_400;
+const MAX_TELEMETRY_RECENT_FAILURES: usize = 20;
+const TELEMETRY_JOBS_SCAN_LIMIT: usize = 100;
 /// Default MCP Task TTL (1 hour) and poll interval (2s) matching `docs/architecture.md`.
 pub const DEFAULT_TASK_TTL_MS: u64 = 3_600_000;
 pub const DEFAULT_POLL_INTERVAL_MS: u64 = 2_000;
@@ -197,6 +205,22 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             input_schema: json!({
                 "type": "object",
                 "properties": {},
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "compute_telemetry_summary".into(),
+            description: "Read-only fleet, queue, and CAS cache-tier telemetry summary (counts, hit rates, byte totals, and opaque failure IDs only; never exposes paths, commands, logs, or secrets).".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "window_secs": {
+                        "type": "integer",
+                        "minimum": MIN_TELEMETRY_WINDOW_SECS,
+                        "maximum": MAX_TELEMETRY_WINDOW_SECS,
+                        "default": DEFAULT_TELEMETRY_WINDOW_SECS
+                    }
+                },
                 "additionalProperties": false
             }),
         },
@@ -557,9 +581,228 @@ struct ArtifactsInput {
     output_dir: String,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct TelemetrySummaryInput {
+    window_secs: Option<u64>,
+}
+
 pub async fn handle_compute_nodes(backend: &dyn McpHubBackend) -> Result<Value, McpError> {
     let nodes = backend.list_nodes().await?;
     Ok(serde_json::to_value(nodes)?)
+}
+
+fn round_metric(value: f64, decimals: i32) -> f64 {
+    let factor = 10f64.powi(decimals);
+    (value * factor).round() / factor
+}
+
+/// Pure telemetry aggregator over live Hub node, queue, and job summary snapshots.
+///
+/// Emits strictly read-only counts, rates, byte totals, queue timings, and opaque identifiers.
+pub fn compute_telemetry_summary_from_snapshots(
+    now: DateTime<Utc>,
+    window_secs: u64,
+    nodes: &[RegisteredNode],
+    queue: &QueueStatusResponse,
+    jobs: &[JobSummaryView],
+) -> TelemetrySummary {
+    const GIB_F64: f64 = 1024.0 * 1024.0 * 1024.0;
+
+    let mut total_local_hits = 0u64;
+    let mut total_lan_hits = 0u64;
+    let mut total_hub_fetches = 0u64;
+    let mut total_lan_failures = 0u64;
+    let mut total_lan_circuit_opens = 0u64;
+    let mut total_bytes_local = 0u64;
+    let mut total_bytes_lan = 0u64;
+    let mut total_bytes_hub = 0u64;
+    let mut node_active_leases = 0u64;
+
+    let node_summaries: Vec<TelemetryNodeSummary> = nodes
+        .iter()
+        .map(|node| {
+            node_active_leases = node_active_leases
+                .saturating_add(u64::from(node.capabilities.active_lease_count.unwrap_or(0)));
+
+            let cpu_pct = node
+                .capabilities
+                .cpu_usage_percent
+                .map(|p| f64::from(p.min(100)))
+                .unwrap_or(0.0);
+            let ram_pct = match (
+                node.capabilities.memory_used_bytes,
+                node.capabilities.total_memory_bytes,
+            ) {
+                (Some(used), total) if total > 0 => {
+                    round_metric(((used as f64 / total as f64) * 100.0).clamp(0.0, 100.0), 2)
+                }
+                _ => 0.0,
+            };
+            let disk_free_gb = round_metric(node.budget.free_storage_bytes as f64 / GIB_F64, 2);
+            let disk_free_pct = if node.budget.max_storage_bytes > 0 {
+                round_metric(
+                    ((node.budget.free_storage_bytes as f64
+                        / node.budget.max_storage_bytes as f64)
+                        * 100.0)
+                        .clamp(0.0, 100.0),
+                    2,
+                )
+            } else {
+                0.0
+            };
+
+            let (rate_local, rate_lan, rate_hub) =
+                if let Some(stats) = node.capabilities.cache_tier_stats {
+                    total_local_hits = total_local_hits.saturating_add(stats.local_hits);
+                    total_lan_hits = total_lan_hits.saturating_add(stats.lan_hits);
+                    total_hub_fetches = total_hub_fetches.saturating_add(stats.hub_fetches);
+                    total_lan_failures = total_lan_failures.saturating_add(stats.lan_failures);
+                    total_lan_circuit_opens =
+                        total_lan_circuit_opens.saturating_add(stats.lan_circuit_opens);
+                    total_bytes_local = total_bytes_local.saturating_add(stats.bytes_local);
+                    total_bytes_lan = total_bytes_lan.saturating_add(stats.bytes_lan);
+                    total_bytes_hub = total_bytes_hub.saturating_add(stats.bytes_hub);
+
+                    let total_reads = stats
+                        .local_hits
+                        .saturating_add(stats.lan_hits)
+                        .saturating_add(stats.hub_fetches);
+                    if total_reads > 0 {
+                        let denom = total_reads as f64;
+                        (
+                            round_metric(stats.local_hits as f64 / denom, 4),
+                            round_metric(stats.lan_hits as f64 / denom, 4),
+                            round_metric(stats.hub_fetches as f64 / denom, 4),
+                        )
+                    } else {
+                        (0.0, 0.0, 0.0)
+                    }
+                } else {
+                    (0.0, 0.0, 0.0)
+                };
+
+            TelemetryNodeSummary {
+                node_id: node.device_id.clone(),
+                display_name: node.name.clone(),
+                status: node.status,
+                cpu_pct,
+                ram_pct,
+                disk_free_gb,
+                disk_free_pct,
+                cache_hit_rate_local: rate_local,
+                cache_hit_rate_lan: rate_lan,
+                cache_hit_rate_hub: rate_hub,
+            }
+        })
+        .collect();
+
+    let mut oldest_queued_secs = 0u64;
+    let mut queued_waits_ms: Vec<u64> = Vec::new();
+    let mut recent_failures: Vec<TelemetryFailureItem> = Vec::new();
+
+    for job in jobs {
+        if matches!(job.state, JobState::Queued | JobState::WaitingForNode)
+            && let Ok(created) = DateTime::parse_from_rfc3339(&job.created_at)
+        {
+            let wait_ms = u64::try_from(
+                now.signed_duration_since(created.with_timezone(&Utc))
+                    .num_milliseconds()
+                    .max(0),
+            )
+            .unwrap_or(0);
+            oldest_queued_secs = oldest_queued_secs.max(wait_ms / 1000);
+            queued_waits_ms.push(wait_ms);
+        }
+
+        if matches!(job.state, JobState::Failed | JobState::TimedOut) || job.failed_shards > 0 {
+            let ref_ts = job.completed_at.as_deref().unwrap_or(&job.created_at);
+            if let Ok(parsed) = DateTime::parse_from_rfc3339(ref_ts) {
+                let age_secs = u64::try_from(
+                    now.signed_duration_since(parsed.with_timezone(&Utc))
+                        .num_seconds()
+                        .max(0),
+                )
+                .unwrap_or(u64::MAX);
+                if age_secs <= window_secs {
+                    let category = if job.state == JobState::TimedOut {
+                        "timed_out"
+                    } else {
+                        "shard_failed"
+                    };
+                    recent_failures.push(TelemetryFailureItem {
+                        job_id: job.job_id.clone(),
+                        node_id: None,
+                        category: category.to_owned(),
+                        age_secs,
+                    });
+                }
+            }
+        }
+    }
+
+    queued_waits_ms.sort_unstable();
+    let queue_wait_p95_ms = if queued_waits_ms.is_empty() {
+        0
+    } else {
+        let idx = ((queued_waits_ms.len() * 95).div_ceil(100)).saturating_sub(1);
+        queued_waits_ms[idx]
+    };
+
+    recent_failures.sort_by_key(|f| f.age_secs);
+    recent_failures.truncate(MAX_TELEMETRY_RECENT_FAILURES);
+
+    TelemetrySummary {
+        generated_at: now.to_rfc3339(),
+        window_secs,
+        queue_depth: u64::from(queue.queued_jobs),
+        oldest_queued_secs,
+        queue_wait_p95_ms,
+        active_leases: u64::from(queue.running_shards).max(node_active_leases),
+        nodes: node_summaries,
+        cache_tiers: TelemetryCacheTiers {
+            local_hits: total_local_hits,
+            lan_hits: total_lan_hits,
+            hub_fetches: total_hub_fetches,
+            misses: total_hub_fetches,
+            errors: total_lan_failures,
+            lan_circuit_open_count: total_lan_circuit_opens,
+            bytes_local: total_bytes_local,
+            bytes_lan: total_bytes_lan,
+            bytes_hub: total_bytes_hub,
+        },
+        recent_failures,
+    }
+}
+
+/// Handles `compute_telemetry_summary` (`window_secs` in `10..=86_400`, default `300`).
+pub async fn handle_compute_telemetry_summary(
+    backend: &dyn McpHubBackend,
+    args: Value,
+) -> Result<Value, McpError> {
+    let input: TelemetrySummaryInput =
+        serde_json::from_value(args).map_err(|e| McpError::InvalidParams(e.to_string()))?;
+    let window_secs = input.window_secs.unwrap_or(DEFAULT_TELEMETRY_WINDOW_SECS);
+    if !(MIN_TELEMETRY_WINDOW_SECS..=MAX_TELEMETRY_WINDOW_SECS).contains(&window_secs) {
+        return Err(McpError::InvalidParams(format!(
+            "window_secs must be between {MIN_TELEMETRY_WINDOW_SECS} and {MAX_TELEMETRY_WINDOW_SECS}, got {window_secs}"
+        )));
+    }
+
+    let (nodes_resp, queue_resp, jobs_resp) = tokio::try_join!(
+        backend.list_nodes(),
+        backend.get_queue_status(),
+        backend.list_jobs(Some(TELEMETRY_JOBS_SCAN_LIMIT)),
+    )?;
+
+    let summary = compute_telemetry_summary_from_snapshots(
+        Utc::now(),
+        window_secs,
+        &nodes_resp.nodes,
+        &queue_resp,
+        &jobs_resp.jobs,
+    );
+    serde_json::to_value(summary).map_err(|e| McpError::Internal(e.to_string()))
 }
 
 pub async fn handle_compute_plan(

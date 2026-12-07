@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
 use compute_contracts::{
-    JobStatusResponse, LogsPageResponse, NodeListResponse, SubmitJobRequest, SubmitJobResponse,
+    JobListResponse, JobStatusResponse, LogsPageResponse, NodeListResponse, QueueStatusResponse,
+    SubmitJobRequest, SubmitJobResponse,
 };
 use compute_crypto::DevicePublic;
 use compute_node::NodeError;
@@ -29,6 +30,10 @@ pub trait McpHubBackend: Send + Sync {
     ) -> BoxFuture<'_, Result<Vec<(String, DevicePublic)>, McpError>>;
 
     fn list_nodes(&self) -> BoxFuture<'_, Result<NodeListResponse, McpError>>;
+
+    fn get_queue_status(&self) -> BoxFuture<'_, Result<QueueStatusResponse, McpError>>;
+
+    fn list_jobs(&self, limit: Option<usize>) -> BoxFuture<'_, Result<JobListResponse, McpError>>;
 
     fn submit_job<'a>(
         &'a self,
@@ -149,6 +154,20 @@ impl McpHubBackend for LiveHubBackend {
         Box::pin(async move {
             let hub = self.hub_client()?;
             Ok(hub.list_nodes().await?)
+        })
+    }
+
+    fn get_queue_status(&self) -> BoxFuture<'_, Result<QueueStatusResponse, McpError>> {
+        Box::pin(async move {
+            let hub = self.hub_client()?;
+            Ok(hub.get_queue_status().await?)
+        })
+    }
+
+    fn list_jobs(&self, limit: Option<usize>) -> BoxFuture<'_, Result<JobListResponse, McpError>> {
+        Box::pin(async move {
+            let hub = self.hub_client()?;
+            Ok(hub.list_jobs(limit).await?)
         })
     }
 

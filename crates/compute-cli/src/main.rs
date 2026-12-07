@@ -859,6 +859,107 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             .await?;
         }
         Commands::Test(args) => {
+            if args.affected {
+                let scan_dir = args.dir.clone();
+                let runner_filter = args
+                    .framework
+                    .into_override()
+                    .map(|f| f.as_str().to_owned());
+                let cfg = compute_node::affected::AffectedRunConfig {
+                    base_ref: args.base_ref.clone(),
+                    runner_filter,
+                    features: args.features.clone(),
+                    include_clippy: args.include_clippy,
+                    image: args.image.clone(),
+                    priority: args.priority.into(),
+                    dry_run: args.dry_run,
+                    no_cache: args.no_cache,
+                    timeout_secs: None,
+                };
+                let cfg_for_plan = cfg.clone();
+                let mut result = tokio::task::spawn_blocking(move || {
+                    compute_node::affected::plan_affected_tests_for_workspace(
+                        &scan_dir,
+                        &cfg_for_plan,
+                    )
+                })
+                .await
+                .map_err(|e| format!("affected test planner task failed: {e}"))??;
+
+                if args.dry_run || result.affected_targets.is_empty() {
+                    let rows = result
+                        .affected_targets
+                        .iter()
+                        .map(|t| {
+                            format!(
+                                "  [{}] {}  cmd=`{}`",
+                                t.runner,
+                                t.target,
+                                t.command.join(" ")
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let human = format!(
+                        "base_ref={} changed={} targets={} fallback_full_suite={} status={}\n{}",
+                        result.base_ref,
+                        result.changed_files.len(),
+                        result.affected_targets.len(),
+                        result.fallback_full_suite,
+                        result.status,
+                        rows
+                    );
+                    print_output(json_mode, &result, &human);
+                    return Ok(ExitCode::SUCCESS);
+                }
+
+                let (job, cmds) = compute_node::affected::build_affected_job_spec(
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    &result.affected_targets,
+                    &cfg,
+                );
+                let (resp, job_key, hub, sync_stats) = submit_encrypted_job_with_local_config(
+                    &keystore_path,
+                    &policy_path,
+                    &data_dir,
+                    SubmitEncryptedShardsParams {
+                        kind: job.kind,
+                        priority: job.priority,
+                        retry_policy: job.retry_policy,
+                        failure_policy: job.failure_policy,
+                        queue_timeout_secs: job.queue_timeout_secs,
+                        idempotency_key: None,
+                        sync_dir: Some(&args.dir),
+                        shards: job.shards,
+                        edges: Vec::new(),
+                        shard_commands: cmds,
+                    },
+                )
+                .await?;
+                result.job_id = Some(resp.job_id.clone());
+                result.status = "submitted".into();
+                report_submit_sync_stats(&sync_stats, args.stats_json.as_deref())?;
+                let final_status =
+                    stream_job_logs(json_mode, true, &hub, &resp.job_id, &job_key).await?;
+                let Some(status) = final_status else {
+                    return Ok(ExitCode::FAILURE);
+                };
+                result.status = if status.state == JobState::Completed {
+                    "completed".into()
+                } else {
+                    "failed".into()
+                };
+                if json_mode {
+                    print_output(true, &result, "");
+                }
+                if status.state != JobState::Completed {
+                    return Ok(ExitCode::FAILURE);
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+
             let scan_dir = args.dir.clone();
             let framework_override = args.framework.into_override();
             let shards_cap = usize::from(args.shards);
@@ -1639,6 +1740,150 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 );
             }
         },
+        Commands::Bisect(args) => {
+            let cfg = compute_node::bisect::BisectRunConfig {
+                good_rev: args.good.clone(),
+                bad_rev: args.bad.clone(),
+                command: args.command.clone(),
+                first_parent: args.first_parent,
+                max_parallel: usize::from(args.max_parallel),
+                retries: args.retries,
+                timeout_secs: args.timeout_secs,
+                skip_exit_codes: args.skip_exit_codes.clone(),
+                image: args.image.clone(),
+                dry_run: args.dry_run,
+            };
+            if args.dry_run {
+                let dir = args.dir.clone();
+                let cfg_clone = cfg.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    compute_node::bisect::plan_bisect_dry_run(&dir, &cfg_clone)
+                })
+                .await
+                .map_err(|e| format!("bisect planner task failed: {e}"))??;
+                let human = format!(
+                    "bisect_id={} commits_total={} status={} first_round_probes={}",
+                    result.bisect_id,
+                    result.commits_total,
+                    result.status,
+                    result.remaining_suspects.join(", ")
+                );
+                print_output(json_mode, &result, &human);
+                return Ok(ExitCode::SUCCESS);
+            }
+
+            let ks = keystore_path.clone();
+            let pp = policy_path.clone();
+            let dd = data_dir.clone();
+            let cmd_template = args.command.clone();
+            let img_override = args.image.clone();
+            let timeout_secs = args.timeout_secs;
+            let result = compute_node::bisect::run_parallel_bisect(
+                &args.dir,
+                &cfg,
+                move |sha, archived_dir| {
+                    let ks = ks.clone();
+                    let pp = pp.clone();
+                    let dd = dd.clone();
+                    let cmd = cmd_template.clone();
+                    let image = img_override
+                        .clone()
+                        .unwrap_or_else(|| "rust:1.86-slim".into());
+                    async move {
+                        let shard_id = format!("bisect-{}", &sha[..sha.len().min(8)]);
+                        let shards = vec![ShardSpec {
+                            shard_id: shard_id.clone(),
+                            shard_index: 0,
+                            constraints: ShardConstraints {
+                                sandbox: compute_contracts::SandboxKind::Container,
+                                timeout_secs: Some(timeout_secs),
+                                ..ShardConstraints::default()
+                            },
+                            estimated_ms: 15_000,
+                            max_attempts: 1,
+                            use_action_cache: false,
+                            ..ShardSpec::default()
+                        }];
+                        let shard_commands = HashMap::from([(
+                            shard_id,
+                            EncryptedShardCommand {
+                                image: Some(image),
+                                command: cmd,
+                                env: Vec::new(),
+                            },
+                        )]);
+                        let (resp, _job_key, hub, _stats) = submit_encrypted_job_with_local_config(
+                            &ks,
+                            &pp,
+                            &dd,
+                            SubmitEncryptedShardsParams {
+                                kind: JobKind::Single,
+                                priority: JobPriority::Interactive,
+                                retry_policy: RetryPolicy::Idempotent,
+                                failure_policy: FailurePolicy::FailFast,
+                                queue_timeout_secs: 60,
+                                idempotency_key: None,
+                                sync_dir: Some(&archived_dir),
+                                shards,
+                                edges: Vec::new(),
+                                shard_commands,
+                            },
+                        )
+                        .await
+                        .map_err(|e| compute_node::NodeError::InvalidInput(e.to_string()))?;
+
+                        loop {
+                            let status = hub.get_job(&resp.job_id).await?;
+                            match status.state {
+                                JobState::Completed
+                                | JobState::Failed
+                                | JobState::Cancelled
+                                | JobState::TimedOut => {
+                                    let exit_code =
+                                        status.shards.first().and_then(|s| s.exit_code).or_else(
+                                            || {
+                                                if status.state == JobState::Completed {
+                                                    Some(0)
+                                                } else {
+                                                    Some(1)
+                                                }
+                                            },
+                                        );
+                                    return Ok((exit_code, Some(resp.job_id)));
+                                }
+                                _ => {
+                                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                                }
+                            }
+                        }
+                    }
+                },
+            )
+            .await?;
+
+            let human = match &result.first_bad_commit {
+                Some(fb) => format!(
+                    "bisect {} status={} rounds={} first_bad={} ({})\nadvisory: {}",
+                    result.bisect_id,
+                    result.status,
+                    result.rounds,
+                    fb.sha,
+                    fb.subject.as_deref().unwrap_or(""),
+                    result.suggested_revert_cmd.as_deref().unwrap_or("")
+                ),
+                None => format!(
+                    "bisect {} status={} rounds={} reason={}",
+                    result.bisect_id,
+                    result.status,
+                    result.rounds,
+                    result.reason.as_deref().unwrap_or("none")
+                ),
+            };
+            print_output(json_mode, &result, &human);
+            if result.status == "failed" {
+                return Ok(ExitCode::FAILURE);
+            }
+        }
         Commands::Mcp(args) => match args.action {
             Some(McpAction::PrintConfig) => {
                 println!("{}", compute_mcp::MCP_CLIENT_CONFIG_JSON);

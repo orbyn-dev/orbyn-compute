@@ -1358,3 +1358,155 @@ async fn mcp_action_cache_hashing_and_cached_artifacts_work() {
     );
     let _ = std::fs::remove_dir_all(&out_dir);
 }
+
+#[tokio::test]
+async fn mcp_exposes_and_runs_compute_affected_tests_and_compute_bisect() {
+    let backend = Arc::new(FakeBackend::new());
+    let server = McpServer::new(backend.clone());
+
+    // 1. tools/list advertises both new tools.
+    let list_resp = server
+        .handle_request(compute_mcp::JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(1)),
+            method: "tools/list".into(),
+            params: None,
+        })
+        .await
+        .expect("tools/list");
+    let tools = list_resp.result.expect("res")["tools"]
+        .as_array()
+        .expect("tools array")
+        .clone();
+    let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(names.contains(&"compute_affected_tests"));
+    assert!(names.contains(&"compute_bisect"));
+
+    // Create a temporary git repo with 3 commits and a modified crate.
+    let repo = std::env::temp_dir().join(format!("orbyn-mcp-phase5-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(repo.join("crates/demo/src")).expect("mkdir");
+    std::fs::write(
+        repo.join("crates/demo/Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("write cargo");
+    std::fs::write(
+        repo.join("crates/demo/src/lib.rs"),
+        "pub fn v() -> i32 { 0 }\n",
+    )
+    .expect("lib");
+
+    let git = |args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {args:?} failed");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.email", "test@orbyn.dev"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["add", "."]);
+    git(&["commit", "-m", "initial good"]);
+    let good_sha = git(&["rev-parse", "HEAD"]);
+
+    git(&["checkout", "-b", "feat/check"]);
+    std::fs::write(
+        repo.join("crates/demo/src/lib.rs"),
+        "pub fn v() -> i32 { 1 }\n",
+    )
+    .expect("lib1");
+    git(&["add", "."]);
+    git(&["commit", "-m", "commit 1"]);
+    std::fs::write(
+        repo.join("crates/demo/src/lib.rs"),
+        "pub fn v() -> i32 { 2 }\n",
+    )
+    .expect("lib2");
+    git(&["add", "."]);
+    git(&["commit", "-m", "commit 2"]);
+    let bad_sha = git(&["rev-parse", "HEAD"]);
+
+    // 2. compute_affected_tests (dry_run)
+    let aff_dry = server
+        .handle_request(compute_mcp::JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(2)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "compute_affected_tests",
+                "arguments": {
+                    "sync_root": repo.to_string_lossy(),
+                    "base_ref": "main",
+                    "dry_run": true,
+                    "include_clippy": true
+                }
+            })),
+        })
+        .await
+        .expect("affected dry_run");
+    assert!(aff_dry.error.is_none(), "err: {:?}", aff_dry.error);
+    let sc_dry = &aff_dry.result.expect("res")["structuredContent"];
+    assert_eq!(sc_dry["status"], "dry_run");
+    assert_eq!(sc_dry["fallback_full_suite"], false);
+    assert_eq!(
+        sc_dry["affected_targets"]
+            .as_array()
+            .expect("targets")
+            .len(),
+        2
+    );
+
+    // 3. compute_affected_tests (non-blocking submit)
+    let aff_sub = server
+        .handle_request(compute_mcp::JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(3)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "compute_affected_tests",
+                "arguments": {
+                    "sync_root": repo.to_string_lossy(),
+                    "base_ref": "main",
+                    "dry_run": false
+                }
+            })),
+        })
+        .await
+        .expect("affected submit");
+    assert!(aff_sub.error.is_none(), "err: {:?}", aff_sub.error);
+    let sc_sub = &aff_sub.result.expect("res")["structuredContent"];
+    assert_eq!(sc_sub["status"], "submitted");
+    assert!(sc_sub["job_id"].as_str().is_some());
+
+    // 4. compute_bisect (dry_run)
+    let bis_dry = server
+        .handle_request(compute_mcp::JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(4)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "compute_bisect",
+                "arguments": {
+                    "sync_root": repo.to_string_lossy(),
+                    "good_rev": good_sha,
+                    "bad_rev": bad_sha,
+                    "command": ["cargo", "test"],
+                    "max_parallel": 4,
+                    "dry_run": true
+                }
+            })),
+        })
+        .await
+        .expect("bisect dry_run");
+    assert!(bis_dry.error.is_none(), "err: {:?}", bis_dry.error);
+    let sc_bis = &bis_dry.result.expect("res")["structuredContent"];
+    assert_eq!(sc_bis["status"], "dry_run");
+    assert_eq!(sc_bis["commits_total"], 2);
+    assert_eq!(sc_bis["suggested_revert_cmd"], Value::Null);
+
+    let _ = std::fs::remove_dir_all(&repo);
+}

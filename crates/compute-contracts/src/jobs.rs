@@ -177,8 +177,6 @@ pub struct ShardConstraints {
     pub timeout_secs: Option<u64>,
     pub retry_on_exit_codes: Vec<i32>,
     pub cache_affinity_digests: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub sparse_paths: Vec<String>,
 }
 
 impl Default for ShardConstraints {
@@ -198,7 +196,6 @@ impl Default for ShardConstraints {
             timeout_secs: None,
             retry_on_exit_codes: Vec::new(),
             cache_affinity_digests: Vec::new(),
-            sparse_paths: Vec::new(),
         }
     }
 }

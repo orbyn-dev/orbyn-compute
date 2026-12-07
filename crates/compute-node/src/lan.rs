@@ -20,6 +20,7 @@ use compute_contracts::{
     ApiError, CasDigest, DeviceRole, JobSpec, MerkleManifest, SealedLogFrameView, SubmitJobRequest,
     SubmitSyncStats,
 };
+use compute_core::sparse::{normalize_sparse_paths, sparse_path_matches};
 use compute_crypto::{
     CasIntegrityError, DeviceKeys, DevicePublic, JobKey, MAX_CHUNK_BYTES, ManifestInputFile,
     SealedPayload, TREE_DIGEST_DOMAIN, open_lan_cas_chunk, seal_lan_cas_chunk, sign_lan_request,
@@ -743,6 +744,52 @@ async fn run_lan_job(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn open_lan_entry_chunks(
+    cache: &CasStore,
+    account_id: &str,
+    job_id: &str,
+    job_key: &JobKey,
+    entry: &compute_contracts::MerkleEntry,
+    inline_chunks: &HashMap<String, String>,
+    max_storage_bytes: u64,
+    stats: &mut MaterializeStatsAccumulator,
+) -> Result<Vec<Vec<u8>>, NodeError> {
+    let mut chunk_bufs = Vec::with_capacity(entry.chunks.len());
+    for digest in &entry.chunks {
+        let plaintext = if let Some(b64) = inline_chunks.get(&digest.blake3_hex) {
+            let dec_start = Instant::now();
+            let sealed_bytes = B64
+                .decode(b64.trim())
+                .map_err(|_| NodeError::InvalidInput("invalid inline chunk base64".into()))?;
+            let sealed = SealedPayload::from_bytes(&sealed_bytes)?;
+            let opened = job_key.open_chunk(account_id, job_id, &digest.blake3_hex, &sealed)?;
+            stats.record_lan_hit(
+                u64::try_from(sealed_bytes.len()).unwrap_or(u64::MAX),
+                Duration::ZERO,
+                dec_start.elapsed(),
+            );
+            if (opened.len() as u64) <= max_storage_bytes {
+                let write_start = Instant::now();
+                let _ = cache.put_verified(&digest.blake3_hex, &opened, max_storage_bytes);
+                stats.record_write(write_start.elapsed());
+            }
+            opened
+        } else if cache.contains(&digest.blake3_hex) {
+            let (bytes, _read_dur, verify_dur) = cache.get_verified_timed(&digest.blake3_hex)?;
+            stats.record_local_hit(verify_dur);
+            bytes
+        } else {
+            return Err(NodeError::InvalidInput(format!(
+                "missing inline chunk `{}` for offline LAN run",
+                digest.blake3_hex
+            )));
+        };
+        chunk_bufs.push(plaintext);
+    }
+    Ok(chunk_bufs)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn stage_lan_manifest(
     cache: &CasStore,
     account_id: &str,
@@ -755,72 +802,69 @@ fn stage_lan_manifest(
     max_storage_bytes: u64,
 ) -> Result<EncryptedShardCommand, NodeError> {
     let cmd_path = shard_command_manifest_path(shard_id);
-    let mut command_spec: Option<EncryptedShardCommand> = None;
     let mut stats = MaterializeStatsAccumulator::new();
 
-    for entry in &manifest.entries {
-        let mut chunk_bufs = Vec::with_capacity(entry.chunks.len());
-        for digest in &entry.chunks {
-            let plaintext = if let Some(b64) = inline_chunks.get(&digest.blake3_hex) {
-                let dec_start = Instant::now();
-                let sealed_bytes = B64
-                    .decode(b64.trim())
-                    .map_err(|_| NodeError::InvalidInput("invalid inline chunk base64".into()))?;
-                let sealed = SealedPayload::from_bytes(&sealed_bytes)?;
-                let opened = job_key.open_chunk(account_id, job_id, &digest.blake3_hex, &sealed)?;
-                stats.record_lan_hit(
-                    u64::try_from(sealed_bytes.len()).unwrap_or(u64::MAX),
-                    Duration::ZERO,
-                    dec_start.elapsed(),
-                );
-                if (opened.len() as u64) <= max_storage_bytes {
-                    let write_start = Instant::now();
-                    let _ = cache.put_verified(&digest.blake3_hex, &opened, max_storage_bytes);
-                    stats.record_write(write_start.elapsed());
-                }
-                opened
-            } else if cache.contains(&digest.blake3_hex) {
-                let (bytes, _read_dur, verify_dur) =
-                    cache.get_verified_timed(&digest.blake3_hex)?;
-                stats.record_local_hit(verify_dur);
-                bytes
-            } else {
-                return Err(NodeError::InvalidInput(format!(
-                    "missing inline chunk `{}` for offline LAN run",
-                    digest.blake3_hex
-                )));
-            };
-            chunk_bufs.push(plaintext);
-        }
+    // 1. Resolve and open the shard's E2E command first so `sparse_paths` is known before
+    //    opening or materializing any workspace file chunks.
+    let cmd_entry = manifest
+        .entries
+        .iter()
+        .find(|entry| entry.path == cmd_path)
+        .ok_or_else(|| {
+            NodeError::InvalidInput(format!(
+                "sealed manifest missing encrypted execution spec `{cmd_path}`"
+            ))
+        })?;
+    let cmd_bufs = open_lan_entry_chunks(
+        cache,
+        account_id,
+        job_id,
+        job_key,
+        cmd_entry,
+        inline_chunks,
+        max_storage_bytes,
+        &mut stats,
+    )?;
+    let dec_start = Instant::now();
+    let refs: Vec<&[u8]> = cmd_bufs.iter().map(Vec::as_slice).collect();
+    verify_file_chunks(cmd_entry, &refs)?;
+    let mut combined = Vec::new();
+    for buf in &cmd_bufs {
+        combined.extend_from_slice(buf);
+    }
+    let command_spec: EncryptedShardCommand = serde_json::from_slice(&combined)?;
+    stats.record_verify_decrypt(dec_start.elapsed());
 
-        if entry.path == cmd_path {
-            let dec_start = Instant::now();
-            let refs: Vec<&[u8]> = chunk_bufs.iter().map(Vec::as_slice).collect();
-            verify_file_chunks(entry, &refs)?;
-            let mut combined = Vec::new();
-            for buf in &chunk_bufs {
-                combined.extend_from_slice(buf);
-            }
-            command_spec = Some(serde_json::from_slice(&combined)?);
-            stats.record_verify_decrypt(dec_start.elapsed());
+    let normalized_sparse = normalize_sparse_paths(&command_spec.sparse_paths)
+        .map_err(|e| NodeError::InvalidInput(e.to_string()))?;
+
+    // 2. Materialize ONLY entries matching `normalized_sparse`, skipping sibling shard specs and
+    //    unrequested workspace files without touching their inline chunks.
+    for entry in &manifest.entries {
+        if entry.path == cmd_path || entry.path.starts_with(".orbyn/shards/") {
             continue;
         }
-        if entry.path.starts_with(".orbyn/shards/") {
+        if !sparse_path_matches(&entry.path, false, &normalized_sparse) {
             continue;
         }
+        let chunk_bufs = open_lan_entry_chunks(
+            cache,
+            account_id,
+            job_id,
+            job_key,
+            entry,
+            inline_chunks,
+            max_storage_bytes,
+            &mut stats,
+        )?;
         let write_start = Instant::now();
         write_verified_entry(workspace_dir, entry, chunk_bufs)?;
         stats.record_write(write_start.elapsed());
     }
 
-    let cmd = command_spec.ok_or_else(|| {
-        NodeError::InvalidInput(format!(
-            "sealed manifest missing encrypted execution spec `{cmd_path}`"
-        ))
-    })?;
     let mat_stats = stats.finish();
     emit_materialize_sync_stats(job_id, shard_id, 1, &mat_stats);
-    Ok(cmd)
+    Ok(command_spec)
 }
 
 fn seal_lan_outputs(
@@ -1572,5 +1616,96 @@ mod tests {
             .verify_response_auth(&ok_headers, path, "sent-req", Some("srv"), body)
             .await
             .expect("valid pinned bound response passes");
+    }
+
+    #[tokio::test]
+    async fn stage_lan_manifest_respects_encrypted_sparse_paths_and_segment_boundaries() {
+        let dir = std::env::temp_dir().join(format!("orbyn-lan-sparse-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let sub_keys = DeviceKeys::generate().expect("sub");
+        let peer_keys = DeviceKeys::generate().expect("peer");
+        let cache = CasStore::open(dir.join("cas")).expect("cas");
+
+        let job = JobSpec {
+            job_id: "job-lan-sparse".into(),
+            account_id: "acct-lan-sp".into(),
+            submitter_device_id: "sub-1".into(),
+            shards: vec![compute_contracts::ShardSpec {
+                shard_id: "shard-0".into(),
+                ..Default::default()
+            }],
+            ..JobSpec::default()
+        };
+        let cmds = HashMap::from([(
+            "shard-0".to_string(),
+            EncryptedShardCommand {
+                image: Some("alpine:3.20".into()),
+                command: vec!["true".into()],
+                env: Vec::new(),
+                sparse_paths: vec!["pkg-03".into()],
+            },
+        )]);
+        let files = [
+            ManifestInputFile {
+                path: "pkg-03/keep.txt",
+                executable: false,
+                data: b"keep-lan-sparse",
+            },
+            ManifestInputFile {
+                path: "pkg-03-extra/skip.txt",
+                executable: false,
+                data: b"skip-extra-lan",
+            },
+            ManifestInputFile {
+                path: "pkg-09/other.txt",
+                executable: false,
+                data: b"skip-other-lan",
+            },
+        ];
+
+        let (lan_req, job_key, manifest) =
+            prepare_lan_job_request(&job, &sub_keys, "peer-1", peer_keys.public(), &files, &cmds)
+                .await
+                .expect("prepare lan req");
+
+        // M1: Hub/wire SubmitJobRequest carries ZERO plaintext sparse_paths strings.
+        let req_json = serde_json::to_string(&lan_req.submit).expect("serialize submit");
+        assert!(!req_json.contains("pkg-03"));
+
+        // Drop unrequested inline chunks to prove `stage_lan_manifest` never touches them.
+        let mut filtered_inline = lan_req.inline_chunks.clone();
+        for entry in &manifest.entries {
+            if entry.path != "pkg-03/keep.txt" && entry.path != ".orbyn/shards/shard-0.json" {
+                for c in &entry.chunks {
+                    filtered_inline.remove(&c.blake3_hex);
+                }
+            }
+        }
+
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).expect("mkdir ws");
+        let opened_cmd = stage_lan_manifest(
+            &cache,
+            &job.account_id,
+            &job.job_id,
+            "shard-0",
+            &job_key,
+            &manifest,
+            &filtered_inline,
+            &ws,
+            10 * 1024 * 1024,
+        )
+        .expect("stage sparse lan manifest");
+
+        assert_eq!(opened_cmd.sparse_paths, vec!["pkg-03"]);
+        assert_eq!(
+            std::fs::read(ws.join("pkg-03/keep.txt")).expect("read kept"),
+            b"keep-lan-sparse"
+        );
+        assert!(!ws.join("pkg-03-extra").exists());
+        assert!(!ws.join("pkg-09").exists());
+        assert!(!ws.join(".orbyn").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

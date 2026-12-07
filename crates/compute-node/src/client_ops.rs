@@ -483,12 +483,11 @@ pub async fn submit_encrypted_shards_with_aok_and_stats(
         })
         .collect();
 
-    let mut shards = params.shards;
-    for shard in &mut shards {
-        if !shard.constraints.sparse_paths.is_empty() {
-            shard.constraints.sparse_paths =
-                normalize_sparse_paths(&shard.constraints.sparse_paths)
-                    .map_err(|e| NodeError::InvalidInput(e.to_string()))?;
+    let mut shard_commands = params.shard_commands;
+    for cmd in shard_commands.values_mut() {
+        if !cmd.sparse_paths.is_empty() {
+            cmd.sparse_paths = normalize_sparse_paths(&cmd.sparse_paths)
+                .map_err(|e| NodeError::InvalidInput(e.to_string()))?;
         }
     }
 
@@ -503,7 +502,7 @@ pub async fn submit_encrypted_shards_with_aok_and_stats(
         failure_policy: params.failure_policy,
         queue_timeout_secs: params.queue_timeout_secs,
         idempotency_key: params.idempotency_key,
-        shards,
+        shards: params.shards,
         edges: params.edges,
         ..JobSpec::default()
     };
@@ -513,7 +512,7 @@ pub async fn submit_encrypted_shards_with_aok_and_stats(
         &keys,
         &recipients,
         &input_refs,
-        &params.shard_commands,
+        &shard_commands,
         aok.as_ref(),
         hub,
         || hub.list_nodes(),
@@ -746,6 +745,7 @@ pub async fn submit_encrypted_job(
             image,
             command,
             env: Vec::new(),
+            ..EncryptedShardCommand::default()
         },
     )]);
 

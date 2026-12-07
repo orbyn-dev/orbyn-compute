@@ -699,6 +699,7 @@ pub async fn handle_compute_run(
             image: input.image,
             command: input.command,
             env: env_pairs,
+            ..EncryptedShardCommand::default()
         },
     )]);
 
@@ -829,6 +830,7 @@ fn build_shard_specs_and_cmds(
                 image: item.image,
                 command: item.command,
                 env: env_pairs,
+                ..EncryptedShardCommand::default()
             },
         );
         shards.push(ShardSpec {
@@ -1474,6 +1476,7 @@ where
                         image: Some(image),
                         command: cmd,
                         env: Vec::new(),
+                        ..EncryptedShardCommand::default()
                     },
                 )]);
                 let dir_str = archived_dir.to_string_lossy().into_owned();

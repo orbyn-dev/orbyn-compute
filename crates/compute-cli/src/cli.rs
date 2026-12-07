@@ -754,6 +754,15 @@ pub struct TestArgs {
     /// Write full submit-side sync telemetry JSON to this file path.
     #[arg(long, value_name = "PATH")]
     pub stats_json: Option<PathBuf>,
+    /// Plan and run only targets affected by git changes relative to `--base-ref`.
+    #[arg(long)]
+    pub affected: bool,
+    /// Base git ref for `--affected` diff discovery (default `origin/main`).
+    #[arg(long, default_value = "origin/main")]
+    pub base_ref: String,
+    /// Comma-separated Cargo feature flags passed to `--affected` Cargo targets.
+    #[arg(long, value_delimiter = ',')]
+    pub features: Vec<String>,
     /// Also run `cargo clippy --all-targets -- -D warnings` on affected Cargo crates.
     #[arg(long)]
     pub include_clippy: bool,

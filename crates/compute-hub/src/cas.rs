@@ -33,6 +33,30 @@ pub fn validate_scope_id(scope: &str) -> Result<(), HubError> {
     Ok(())
 }
 
+/// RAII guard that removes an unrenamed CAS temp file on error, panic, or dropped future.
+struct TempFileGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Manages `<= 8 MiB` encrypted CAS objects on disk with a global byte quota and TTL.
 #[derive(Clone, Debug)]
 pub struct CasStore {
@@ -238,6 +262,21 @@ impl CasStore {
         let size_i64 = i64::try_from(bytes.len())
             .map_err(|_| HubError::PayloadTooLarge("CAS chunk exceeds maximum size."))?;
 
+        // Prepare and fsync the temp file before acquiring the Postgres quota lock so concurrent
+        // uploads perform disk I/O in parallel and hold the advisory lock only for metadata checks.
+        let dest = self.object_path(account_id, scope, blake3_hex);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).await?;
+        }
+        let tmp_name = format!(".tmp-{blake3_hex}-{}", Uuid::new_v4());
+        let tmp_path = dest.with_file_name(tmp_name);
+        let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
+        {
+            let mut file = fs::File::create(&tmp_path).await?;
+            file.write_all(bytes).await?;
+            file.sync_all().await?;
+        }
+
         let mut tx = pool.begin().await?;
         // Serialize quota accounting across concurrent uploads via an advisory transaction lock.
         sqlx::query("SELECT pg_advisory_xact_lock(hashtext('compute_cas_quota'))")
@@ -286,22 +325,6 @@ impl CasStore {
             return Err(HubError::CasQuotaExceeded);
         }
 
-        let dest = self.object_path(account_id, scope, blake3_hex);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).await?;
-        }
-        let tmp_name = format!(".tmp-{blake3_hex}-{}", Uuid::new_v4());
-        let tmp_path = dest.with_file_name(tmp_name);
-        {
-            let mut file = fs::File::create(&tmp_path).await?;
-            file.write_all(bytes).await?;
-            file.sync_all().await?;
-        }
-        if let Err(err) = fs::rename(&tmp_path, &dest).await {
-            let _ = fs::remove_file(&tmp_path).await;
-            return Err(HubError::Io(err));
-        }
-
         let disk_path = dest.to_string_lossy().into_owned();
         let expiry = self.next_expiry();
         match scope {
@@ -341,6 +364,10 @@ impl CasStore {
                 .await?;
             }
         }
+
+        // Publish the destination file only after the metadata upsert succeeds, right before commit.
+        fs::rename(&tmp_path, &dest).await.map_err(HubError::Io)?;
+        tmp_guard.disarm();
 
         tx.commit().await?;
         Ok(())

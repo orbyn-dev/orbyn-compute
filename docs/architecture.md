@@ -34,13 +34,13 @@ Orbyn Compute solves this using only self-hosted Orbyn infrastructure on `orbyn.
 
 ### `orbyn-compute` (this repository)
 
-Skeleton repository (`README.md`, `AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, dual `MIT OR Apache-2.0`). No application crates, migrations, or desktop files exist yet.
+Units 1–15 are implemented on `main` across 7 Rust crates (`crates/compute-{contracts,core,crypto,hub,node,mcp,cli}`), 6 Postgres SQLx migrations (`migrations/0001_init.sql`..`0006_pairing_codes.sql`), cross-OS installers (`scripts/install.sh`, `scripts/install.ps1`), Dockerfiles and Compose stacks (`Dockerfile`, `compose.yaml`, `compose.local.yaml`, `compose.staging.yaml`), and the Tauri v2 + React/TypeScript Desktop app & Web Dashboard (`desktop/`). Product-line staging and cross-repo setup docs live in [orbyn-doc](https://github.com/orbyn-dev/orbyn-doc).
 
-### `orbyn-engine` (sibling repository `../orbyn-engine`)
+### `orbyn-engine` (`orbyn-dev/orbyn-engine`)
 
-Verified capabilities and constraints that `orbyn-compute` builds on:
+Verified capabilities and contracts that `orbyn-compute` builds on:
 
-- **App identity & platform enum:** `crates/orbyn-contracts/src/auth.rs` defines `DevicePlatform::{Web, Ios, Android, Macos, Windows, Linux}` and `DeviceApp::{Planner, Engineering}` (`DeviceApp::Compute` does not exist yet). `crates/orbyn-core/src/accounts/device_app.rs` defines `App::{Planner, Engineering}` and binds the device's name, platform, and app into `orbyn/device-register/v2` and `orbyn/device-login/v2`. `migrations/0019_device_app.sql` enforces `CHECK (app IN ('planner', 'engineering'))` on `devices.app` and `pending_signups.device_app`.
+- **App identity & platform enum:** `crates/orbyn-contracts/src/auth.rs` defines `DevicePlatform::{Web, Ios, Android, Macos, Windows, Linux}` and `DeviceApp::{Planner, Engineering, Compute}` (added in Unit 0 via `migrations/0020_device_app_compute.sql` on `devices.app` and `pending_signups.device_app`). Native OPAQUE sign-up, email verification, sign-in, and read-only session validation (`ORBYN_INTERNAL_ADDR` + `POST /internal/v1/sessions/check` protected by `ORBYN_INTERNAL_TOKEN`) are live.
 - **Sessions & device checks:**
   - `crates/orbyn-core/src/accounts/sessions.rs` provides `Accounts::authenticate` (extends sliding 30-day session expiry up to 1 year) and `Accounts::check_session` (read-only validation that checks `revoked_at IS NULL`, `expires_at > now()`, and `d.state <> 'removed'` without writing).
   - `crates/orbyn-server/src/accounts/mod.rs` exposes `GET /v1/devices/current`, which uses `Authed` (`Accounts::authenticate`, mutating `last_seen_at` / `expires_at`) and returns `wire::CurrentDevice` (`crates/orbyn-contracts/src/devices.rs`), which does **not** include `account_id` and is rate/size shaped for client apps rather than high-frequency hub checks.
@@ -48,7 +48,7 @@ Verified capabilities and constraints that `orbyn-compute` builds on:
 - **Record store limits:** `docs/architecture.md` caps `orbyn-store` at 256 KiB per record, 1 GiB per account, 30 uploads/min per device (60/min per account), and 16 `/v1/sync` WebSockets per account per replica.
 - **Trust model caveat:** `docs/engineering.md` notes that until connected-app grants ship, every trusted device of an account receives all zone keys (Planner/Notes included), and establishes the rule that settings raising cost or widening permissions must never sync across machines.
 - **Self-hosting pattern:** `docs/staging.md` runs `postgres` (Postgres 17), `migrate`, `server`, `worker`, and `cloudflared` with `127.0.0.1`-only bindings, `ORBYN_CLIENT_IP_HEADER=cf-connecting-ip`, and separate internal Docker networks for sensitive listeners (mirroring `keyservice:8443` vs `8480`).
-- **Desktop precedent:** Sibling `../orbyn-planner/desktop` uses Tauri (`src-tauri`) over a TypeScript web frontend.
+- **Desktop precedent:** `orbyn-planner` and `orbyn-compute` share the Tauri v2 (`desktop/src-tauri`) over TypeScript/React shell pattern defined in [orbyn-designs](https://github.com/orbyn-dev/orbyn-designs).
 
 ## 4. Proposal
 
@@ -101,7 +101,7 @@ Dependency direction is strictly one-way: binary/UI crates call engine/hub/node 
 | `crates/compute-node` | Cross-OS worker daemon: `DeviceRole` enforcement, hardware fingerprinting, CPU/RAM/GPU/storage limiters, LRU cache GC, container & process runners, OS service hooks (`systemd`/`launchd`/Windows Service), local IPC server | OS, Docker/Podman, WS, IPC | Linux, Windows, macOS |
 | `crates/compute-mcp` | MCP server (`stdio` and `127.0.0.1` Streamable HTTP) implementing MCP Tasks (`io.modelcontextprotocol/tasks`), `notifications/progress`, and explicit handle tools | stdio / loopback HTTP, IPC | Laptop / Workstation |
 | `crates/compute-cli` | Single `orbyn-compute` binary unifying CLI client, node daemon, MCP server, and hub subcommands | All | Linux, Windows, macOS |
-| `desktop/` | Optional Tauri v2 + TypeScript desktop/tray UI talking strictly to the local daemon IPC, styled with the shared Orbyn product-lineup design system (`orbyn-dev/orbyn-designs`: Light, Dark, and Dim themes); also compiles via `npm run build:web` to a static **Web Dashboard** served by `compute-hub` (`COMPUTE_WEB_DIST_DIR`) or standalone static hosting (`COMPUTE_CORS_ORIGINS`) with ephemeral in-memory bearer sessions (never `localStorage`/cookies; private E2E keys, logs, artifacts, shell, and MCP config stay Desktop/CLI-only) | Tauri IPC -> Local IPC (Desktop) or ephemeral `fetch` -> Hub HTTP (Web) | Linux, Windows, macOS, Web |
+| `desktop/` | Optional Tauri v2 + TypeScript desktop/tray UI (`Orbyn Compute.app`) running an embedded single-instance `compute-node` background daemon (`File::try_lock()`, live `identity.json` reload, tray residency), styled with the open-source [orbyn-designs](https://github.com/orbyn-dev/orbyn-designs) Light, Dark, and Dim design system (components/icons synced via [design-handoff.md](design-handoff.md)); also compiles via `npm run build:web` to a static **Web Dashboard** served by `compute-hub` (`COMPUTE_WEB_DIST_DIR`) or standalone static hosting (`COMPUTE_CORS_ORIGINS`) with ephemeral in-memory bearer sessions (never `localStorage`/cookies; private E2E keys, logs, artifacts, shell, and MCP config stay Desktop/CLI-only) | Tauri IPC -> Local IPC (Desktop) or ephemeral `fetch` -> Hub HTTP (Web) | Linux, Windows, macOS, Web |
 
 **Single-owner rule for CLI and Desktop:** Both `compute-cli` and `desktop/` talk to `compute-node`'s local daemon IPC (Unix domain socket with `0600` permissions on Linux/macOS; user-ACL-restricted Named Pipe on Windows). If no background daemon is running for a `client`-only CLI command, `compute-cli` runs the client library in-process over the same trait boundary without enabling any worker loop.
 
@@ -226,12 +226,12 @@ stateDiagram-v2
 - Both fetch platform release tarball/zip + `SHA256SUMS`, verify SHA-256 locally before installing `orbyn-compute`, default `role = client` (no background sharing enabled unless the user configures `node` or `both`), and print next steps.
 
 **CLI commands (`--json` supported on all read/control commands):**
-- `orbyn-compute login` / `pair --code <XXXX-XXXX> --hub <URL>` / `devices [approve <id> | remove <id>]` / `logout [--forget]`
+- `orbyn-compute signup` / `verify-email` / `login` / `pair --code <XXXX-XXXX> --hub <URL>` / `devices [approve <id> | remove <id>]` / `logout [--forget]`
 - `orbyn-compute node init --role node|both --mode dedicated|shared|idle-only --cpu <N|%> --ram <size> --storage <size> --min-free-disk <size> --sandbox container|process`
-- `orbyn-compute node limits show | set ...` (`--ceiling` required locally to raise hard caps)
+- `orbyn-compute node limits show | set ...` (`--ceiling` required locally to raise hard caps; `--allow-shell true` enables opt-in E2E remote shell)
 - `orbyn-compute share on|off`, `node start|pause|drain|rename <name>|quiet-hours|wol|wake <id>`, `service install|uninstall|status|logs`, `cache status|prune`
-- `orbyn-compute nodes`, `run [--os ...] [--gpu ...] [--node ...] [--sync .] [--priority ...] -- <cmd...>`, `fanout ...`, `dag ...`, `jobs`, `status <id>`, `logs <id> [-f]`, `artifacts <id> -o <dir>`, `cancel <id>`, `queue status|pause|resume|priority <id> <priority>`
-- `orbyn-compute mcp [--stdio | --http 127.0.0.1:<port>]`, `mcp print-config`
+- `orbyn-compute nodes`, `presets`, `test [dir]` (auto-shards `cargo`, `pytest`, `vitest`/`jest`), `watch [dir]`, `run [--preset <id>] [--os ...] [--gpu] [--vram-gib <N>] [--node ...] [--sync .] [--priority ...] -- <cmd...>`, `fanout ...`, `dag ...`, `jobs`, `status <id>`, `logs <id> [-f]`, `artifacts <id> -o <dir>`, `cancel <id>`, `shell <device-id>`, `queue status|pause|resume|priority <id> <priority>`
+- `orbyn-compute mcp [--stdio | --http 127.0.0.1:<port>]`, `mcp setup <client>`, `mcp print-config`
 - `orbyn-compute hub migrate|serve`
 
 **MCP server (`compute-mcp`):**
@@ -249,7 +249,7 @@ stateDiagram-v2
     "name": "compute_fanout",
     "arguments": {
       "idempotency_key": "0194b1e0-8a2c-7f10-9a11-4439b8dc506e",
-      "sync_root": "/Users/anh/project",
+      "sync_root": "/workspace/project",
       "constraints": { "sandbox": "container", "min_ram_gb": 8 },
       "shards": [
         { "id": "crate-core", "cmd": ["cargo", "test", "-p", "core"] },
@@ -350,7 +350,8 @@ stateDiagram-v2
 - `node-policy.toml` carries `schema_version = 1` with explicit forward-migration errors if an older binary encounters a newer policy schema.
 - Postgres schema uses sequential forward-only SQLx migrations (`migrations/0001_...` through `0006_pairing_codes.sql`).
 - CI enforces `ts-rs` TypeScript binding parity between `compute-contracts` and `desktop/`.
-- **Desktop embedded daemon & Docker Hub deployment (Unit 15):** `compute_node::daemon` provides a reusable in-process daemon runner (`start_or_attach_node_daemon` / `start_node_daemon_exclusive`) with `identity.json` live-reload signaling and clean cancellation. `Orbyn Compute.app` spawns it at startup (attaching without interference if an external CLI or OS-service daemon already owns the IPC endpoint), stays resident in the menu-bar tray on window close, and cleanly shuts down the embedded daemon on Quit. Self-hosted deployments run `Dockerfile` (`node:22-alpine` + `rust:1-bookworm` + non-root `debian:bookworm-slim` runtime on port `19090` serving `COMPUTE_WEB_DIST_DIR`) via `compose.yaml` (or `compose.yaml` + `compose.local.yaml` for host `orbyn-engine`).
+- **Desktop embedded daemon & Docker Hub deployment (Unit 15):** `compute_node::daemon` provides a reusable in-process daemon runner (`start_or_attach_node_daemon` / `start_node_daemon_exclusive`) protected by an OS exclusive lock (`File::try_lock()` on `<ipc_endpoint>.lock` / `daemon.lock`) and live `identity.json` reload (`notify_identity_changed()`). `Orbyn Compute.app` spawns it at startup (attaching without interference if an external CLI or OS-service daemon already owns the IPC endpoint), stays resident in the menu-bar tray on window close, and cleanly shuts down on Quit. Self-hosted deployments run `Dockerfile` (`node:22-alpine` + `rust:1.90-bookworm` + non-root `debian:bookworm-slim` runtime on `127.0.0.1:19090` serving `COMPUTE_WEB_DIST_DIR`) via `compose.yaml` (or `compose.yaml` + `compose.local.yaml` targeting `host.docker.internal:8081` alongside local `orbyn-engine` on `:8080` public / `:8081` internal and a dedicated `orbyn_compute_local` Postgres DB).
+- **Related documentation:** Product-line staging & cross-repo setup lives in [orbyn-doc](https://github.com/orbyn-dev/orbyn-doc); shipped UI components, tokens, and app-icon sync live in [design-handoff.md](design-handoff.md) and [orbyn-designs](https://github.com/orbyn-dev/orbyn-designs).
 
 ## 9. Security and privacy
 
@@ -377,11 +378,13 @@ stateDiagram-v2
 | **5. Desktop & Tray App (Tauri)** | Cross-OS desktop/tray UI over local daemon IPC, in sync with the Orbyn product lineup | `desktop/src-tauri`, `desktop/` TypeScript UI consuming `compute-contracts` TS bindings and `orbyn-designs` Light/Dark/Dim kit & tokens | IPC integration test verifying UI policy edit cannot bypass local hard ceiling; tray `share on/off` toggles worker | UI drift vs Planner/Notes/Engineering; prevent by using `orbyn-designs` tokens/components from the first build and zero domain logic in TS/Tauri | App builds on macOS, Windows, Linux, passes Light/Dark/Dim visual check against `orbyn-designs`, and manages live daemon via IPC |
 | **6. Politeness, LAN Shortcut & Scoped Grants** | `idle-only` OS preemption, optional LAN direct chunk transfer & offline LAN fallback, scoped compute-only worker credentials | `compute-node` (idle probes + LAN TLS), `compute-hub` (LAN peer hints + scoped worker verification), `orbyn-engine` / `compute-crypto` | Idle-return triggers graceful drain & requeue; scoped compute credential denied access to `orbyn-engine` `/v1/zones`; LAN transfer & offline LAN fallback work with `compute.orbyn.dev` unreachable | Scoped grant design depends on `orbyn-engine` roadmap; keep isolated until verified | All cross-OS preemption, offline LAN fallback, and isolation tests green |
 
+| **7–15. Platform & Product Polish (Shipped)** | Anti-flood priority queue & `429` backpressure (`queue`), OS service & one-click MCP setup (`mcp setup`), Sparklines / Quiet Hours / Wake-on-LAN (`wake`), mutually-authenticated opt-in E2E remote shell (`shell`), test auto-sharding (`test`) / `watch` / GPU VRAM presets (`presets`), static Web Dashboard (`COMPUTE_WEB_DIST_DIR`), native OPAQUE `signup` + `verify-email` (`pending-signup.json`), embedded `Orbyn Compute.app` daemon (`File::try_lock()`), and Docker Compose (`Dockerfile`, `compose.yaml`, `compose.local.yaml`) | `compute-contracts`, `compute-core`, `compute-crypto`, `compute-hub`, `compute-node`, `compute-cli`, `desktop/`, `migrations/0005..0006`, `Dockerfile`, `compose*.yaml` | Unit, concurrency, WebSocket E2E shell, Postgres, and Vitest UI coverage across Units 7–15 | Web vs Desktop capability drift or Docker/local staging mismatch; mitigated by shared `compute-contracts` bindings, memory-only Web tokens, and loopback/internal-only `ORBYN_INTERNAL_ADDR` | Full workspace `cargo clippy -D warnings` + `cargo test`, `desktop/src-tauri` tests, `vitest`, `build:web`, and `docker compose config` green |
+
 ## 11. Open questions
 
-| Question | Owner | Needed before |
+| Question | Owner | Status / Decision |
 | --- | --- | --- |
-| Exact Hub ephemeral CAS retention TTL (proposed: 7 days) and global disk budget on the `orbyn.dev` host (proposed: 50 GiB)? | Anh | Unit 2 Hub deployment |
+| Exact Hub ephemeral CAS retention TTL and global disk budget on the `orbyn.dev` host? | Anh | **Resolved (Unit 2):** Configurable via `COMPUTE_CAS_TTL_SECS` (default `7 days`) and `COMPUTE_CAS_MAX_BYTES` (default `50 GiB`). |
 | Should Unit 6 scoped compute-only node credentials be issued by a trusted device and verified by `compute-hub` alone, or wait for `orbyn-engine`'s planned connected-app grants? | Anh | **Resolved (Unit 6):** Trusted devices issue Ed25519-signed `ScopedWorkerCert` credentials (`version = 1`, `scopes = ["compute:worker"]`) registered via `POST /v1/workers/scoped` and revoked via `DELETE /v1/workers/scoped/{id}`. `compute-hub` enforces `role = node` on WS connect and restricts HTTP access strictly to `/v1/cas/*` via `Authorization: OrbynScoped`, while `orbyn-engine` `/v1/zones` and Hub job/admin routes reject scoped worker credentials (`401`). |
-| On Linux servers, should rootless Podman and Docker both be supported in Unit 2, or Docker first with Podman in Unit 6? | Anh | Unit 2 |
-| Have the `orbyn-compute` frame set / brief in `orbyn-designs` been finalised so Unit 5 can reference exact artifact versions and frame IDs? | Anh | Unit 5 |
+| On Linux servers, should rootless Podman and Docker both be supported in Unit 2, or Docker first with Podman in Unit 6? | Anh | **Resolved (Unit 2+):** Docker and rootless Podman compatible CLI (`container` runner) supported cleanly via `ContainerRunner`. |
+| Have the `orbyn-compute` frame set / brief in `orbyn-designs` been synced with the shipped Desktop & Web UI and icon set? | Anh | **Handoff Ready (Unit 15+):** Shipped Desktop/Web UI, tokens, responsive breakpoints, and icon inventory are documented in [design-handoff.md](design-handoff.md) for syncing [orbyn-designs](https://github.com/orbyn-dev/orbyn-designs) and updating `desktop/src-tauri/icons/`. |

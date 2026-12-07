@@ -1,0 +1,136 @@
+# Orbyn Compute — UI/UX Design & Icon Handoff
+
+This specification captures the shipped **Orbyn Compute** desktop and web UI (`desktop/src/`) and icon assets (`desktop/src-tauri/icons/`) so the UI/UX designer can:
+
+1. Create and drop in a matching **Orbyn Compute app icon** set aligned with the rest of the Orbyn product lineup (`Orbyn Planner`, `Orbyn Engineering`, `Orbyn Notes`, `Orbyn Recap`).
+2. Sync the open-source design library ([orbyn-designs](https://github.com/orbyn-dev/orbyn-designs)) with the screens, components, responsive behaviors, and tokens shipped in Orbyn Compute.
+
+Cross-app engineering docs live in [orbyn-doc](https://github.com/orbyn-dev/orbyn-doc); the Orbyn Compute contract lives in [architecture.md](architecture.md).
+
+---
+
+## 1. App Icon & Tray Assets (`desktop/src-tauri/icons/`)
+
+Replace the placeholder app icon assets below while keeping exact filenames and dimensions (see `desktop/src-tauri/tauri.conf.json`). Keep the tray icon monochrome template-ready so macOS menu-bar auto-tinting works in Light and Dark appearance.
+
+| File | Format / Dimensions | Usage |
+| --- | --- | --- |
+| `desktop/src-tauri/icons/32x32.png` | PNG `32x32` RGBA | Small launcher / Linux desktop icon |
+| `desktop/src-tauri/icons/128x128.png` | PNG `128x128` RGBA | Standard app icon |
+| `desktop/src-tauri/icons/128x128@2x.png` | PNG `256x256` RGBA | HiDPI (`@2x`) app icon |
+| `desktop/src-tauri/icons/icon.png` | PNG `512x512` RGBA | High-res master icon & `AppImage` / `.desktop` |
+| `desktop/src-tauri/icons/icon.icns` | macOS `.icns` | `Orbyn Compute.app` Dock / Finder / DMG bundle icon |
+| `desktop/src-tauri/icons/icon.ico` | Windows `.ico` (multi-size, incl. `32x32`, `48x48`) | Windows EXE / installer / taskbar icon |
+| `desktop/src-tauri/icons/tray.png` | PNG `32x32` RGBA | Menu-bar / system-tray icon (`icon_as_template(true)` on macOS) |
+
+**Visual direction:** Match the geometric mark language, corner geometry, monochrome/neutral + subtle accent restraint, and crisp `16px–512px` legibility of `Orbyn Planner`, `Orbyn Engineering`, `Orbyn Notes`, and `Orbyn Recap`.
+
+---
+
+## 2. Window Chrome, App Shell & Scroll Contract
+
+Source: `desktop/src-tauri/src/lib.rs`, `desktop/src/App.tsx`, `desktop/src/styles/app.css`.
+
+- **Window dimensions:** Default `1220x800`, minimum `900x600`.
+- **macOS overlay titlebar (`:root[data-titlebar="overlay"]`):** `TitleBarStyle::Overlay` with hidden title; traffic lights at `(16, 24)`. `.tb` sits at `height: 44px` (`--sp-44`) with `padding-left: 80px` (`--sp-80`) to clear traffic lights.
+- **Locked WKWebView scroll frame:** `html, body, #root { height: 100%; overflow: hidden; overscroll-behavior: none; }` and `.app { position: fixed; inset: 0; overflow: hidden; }`. Scrolling happens strictly inside `.sheet` / `.pad` / split panes (`.split > .r`) with `scrollTop` reset on tab change.
+- **Sidebar & collapse toggle:**
+  - `.tbi` (`28x28px`, `border-radius: 7px`) toggles sidebar collapse (`⌘\` / `Ctrl+\`).
+  - Resizable `.sbrail` (`16px` hit zone, `2px` visual hairline on hover/drag) resizes sidebar between **`180px` and `420px`** (default **`224px`**, double-click or `Home` resets to `224px`, `←`/`→` steps `12px`, persisted in `localStorage`).
+  - Sidebar top includes **Quick jump (`⌘K`)** search button (`button.search`) opening the command palette modal (navigation + node pause/resume + Run new job + Refresh).
+  - Primary nav items: `Fleet`, `This Machine` (Desktop only), `Jobs & Logs`; sticky bottom item: `Settings`.
+- **Toast stack & OS notifications:** Bottom-right `.toast-stack` (up to 4 cards, 6s auto-dismiss, `warn` amber border for failures/offline nodes) paired with OS notifications (`emitOsNotification`) controlled in Settings.
+
+---
+
+## 3. Views & Component Inventory
+
+### `FleetView` (`desktop/src/views/FleetView.tsx`)
+
+- **Top KPI row (`.grid4`):** 4 summary `.stat` cards (`Registered Nodes`, `Ready`, `Free / Max CPU`, `Free / Max RAM`).
+- **Node table (`.blk` -> `.table-wrap` -> `.fleet-table`):**
+  - Wide (`>= 720px` container): 6-column table (`Device`, `Status` `84px`, `CPU`, `Memory`, `GPU`, `Controls` `286px`) with compact `.row-acts` (`height: 26px`, `gap: 4px`, `12px` text, `13px` icons) so **zero horizontal scrollbar** appears (`overflow-x: hidden`).
+  - Compact (`@container (max-width: 719px)`): converts table rows into a 2-column stacked card grid with `data-label` field captions and full-width `Device` and `Controls`.
+  - Status cell shows `.pillx` status tone plus optional `Quiet` badge (`amber`) when in quiet hours.
+  - Controls column renders `Pause` / `Drain` / opt-in `Shell` (Desktop only when `capabilities.allow_shell = true`) / `Resume` / `Wake` (when offline with `wol_mac_address`) / `Budget`.
+- **Inline Remote Budget editor (`.budget-drawer`):** Expands cleanly in a `.drawer-row` below the node row (CPU cores, CPU %, Memory GiB, Max concurrent leases, Politeness mode, Save/Cancel).
+- **E2E Remote Shell modal (`desktop/src/components/TerminalDrawer.tsx`):** Modal dialog (`Remote Shell · <Node>`, `max-width: 780px`), `X25519 + XChaCha20` green pill + `Container` / `Process` sandbox pill, dark terminal transcript (`#0d1016` surface, `#e6edf3` ink, capped at 256 KiB), command history (`↑`/`↓`), prompt input, `Ctrl+C`, and explicit `Disconnect`.
+
+### `MachineView` (`desktop/src/views/MachineView.tsx` — Desktop only)
+
+- **Header & inline Rename:** Editable machine display name (`rename-form`) persisted locally and synced to Hub.
+- **4 Live Telemetry cards (`.grid4` -> `.tele-card`, sampled every 2s):**
+  - `CPU Usage` (utilization %, progress `.meter`, `Sparkline` `accent` tone, free/max core budget)
+  - `Memory` (used/total bytes, progress `.meter`, `Sparkline` default tone, free memory budget)
+  - `GPU` (device name(s), `Unified` / `Ready` / `%`, `Sparkline` `amber` tone, VRAM or Apple Unified Memory caption)
+  - `Active Leases` (active lease count `.pillx` and shard ID summary)
+- **Role & Sharing / Service block:** `Share local compute` toggle, `Start daemon on login` (`Toggle` switch controlling OS launchd/systemd/Windows Service registration), Pause / Drain controls.
+- **Active Resource Budget sliders & Sandbox:** CPU cores, CPU %, RAM GiB, GPU & VRAM caps, Max concurrent leases (`1..=64`), dedicated CAS storage / min free disk, politeness mode (`dedicated`, `shared`, `idle_only`), container vs process sandbox (note: remote callers can tighten but never exceed local `ceiling`).
+- **Quiet Hours & Wake-on-LAN (`.quiet-wol-grid`):** `Enable quiet hours` toggle, `Start Hour` / `End Hour` (`00:00..23:00` selects), optional `Wake-on-LAN MAC` (`AA:BB:CC:DD:EE:FF`), `Save Schedule & WoL`.
+- **Local CAS Cache & Active Leases:** Cache utilization + `Prune Cache` (`reclaimed_bytes`), plus active lease fencing table.
+
+### `JobsView` (`desktop/src/views/JobsView.tsx`)
+
+- **Account Queue Bar (`.queue-bar`):** Account queue status pill (`Active` green dot / `Paused` amber dot), `<queued> / <max> queued`, `<used> / <total> slots`, and `Pause Queue` / `Resume Queue` control.
+- **2-Pane Master-Detail (`.split`):**
+  - Left pane (`.l`): Tracked jobs list (`.job-item`) with short ID, priority badge (`Urgent` amber for `interactive`, neutral `Background` for `background`), status `.pillx`, job kind (`single`/`fanout`/`dag`), and shard completion counter (`done/total shards`).
+  - Right pane (`.r`): Job detail header (Cancel / Priority selector), Shard status table (`.shards-table`), **Artifacts** panel (file list, destination path `~/Downloads/orbyn-compute-<id>`, `Download All` with BLAKE3 integrity verification), and **Decrypted Output Logs** (paged `<= 64 KiB` slices, Desktop/CLI only).
+- **Run Encrypted Job modal (`Desktop only`):**
+  - **6 Workload Presets (`.preset-pills`):** `Rust Test`, `Pytest`, `Vitest`, `Whisper`, `PyTorch GPU`, `llama.cpp`
+  - **Command & `sh -c` toggle**, **4 Container Image quick-pills** (`alpine:3.20`, `node:22-alpine`, `python:3.12-slim`, `rust:1.86-slim`), GPU toggle + Min VRAM GiB, Priority, Target Node pin, and Submit.
+
+### `SettingsView` (`desktop/src/views/SettingsView.tsx`)
+
+- **Split Settings Pane (`.split`):** Left nav rail with **`Find a setting`** search filter (`Account`, `Appearance`, `MCP & Agents`, `About`) collapsing to a top wrapped bar under `@media (max-width: 720px)`.
+- **`Account`:**
+  - *Desktop mode:* Orbyn Engine status (`Signed in` / `Local-only`), segmented **Sign In / Create Account** toggle (OPAQUE `signup` with optional **Invite Code** + `verify-email` code entry & resend flow, or OPAQUE `login`), **60-Second Device Pairing Code** generator with live countdown timer & copyable `orbyn-compute pair` CLI command, and Sign Out (`--forget` option).
+  - *Web mode:* **Compute Hub Session** connect form (`Hub URL` + ephemeral Bearer Token, strictly kept in memory only and cleared on tab close).
+- **`Appearance`:** Theme switcher (`System`, `Light`, `Dark`, `Dim`) + `Dark variant` selector (`Dark` `#000` vs `Dim` `#101010`), plus Desktop/Browser **Notifications** toggle.
+- **`MCP & Agents`:** One-click configuration & status detection for **`Claude Desktop`**, **`Cursor`**, **`Windsurf`**, and **`Antigravity`** (Desktop only), plus copyable JSON `Client Config Snippet` for `stdio` / loopback HTTP.
+- **`About`:** Version/build details and `Local-Only DeviceRole & Privacy` summary.
+
+### Reusable UI Primitives (`desktop/src/components/`)
+
+- `Sparkline.tsx`: `120x28` responsive SVG area+line chart (`default`, `accent`, `amber` tones) with `Collecting samples…` empty state (`< 2` samples).
+- `Toggle.tsx`: Accessible `role="switch"` capsule toggle (`.tgl` / `.tgl.on`).
+- `TerminalDrawer.tsx`: E2E encrypted remote shell drawer/modal.
+
+---
+
+## 4. Desktop vs Web Dashboard Differences (`runtimeMode`)
+
+Built from the same Vite bundle (`npm --prefix desktop run build:web` -> `desktop/dist/`, served by `compute-hub` via `COMPUTE_WEB_DIST_DIR` or hosted standalone with `COMPUTE_CORS_ORIGINS`):
+
+| Surface / Capability | Desktop (`runtimeMode = "desktop"`) | Web Dashboard (`runtimeMode = "web"`) |
+| --- | --- | --- |
+| Initial landing tab | `This Machine` | `Fleet` (`This Machine` hidden) |
+| Authentication | OPAQUE Sign In / Create Account / Verify Email + OS keychain Ed25519/X25519 keys | Ephemeral Bearer Token in memory only (cleared on disconnect / tab close) |
+| `+ Run Job` & `Shell` | Enabled (opt-in `allow_shell` for Shell) | Hidden (keys never leave Desktop/CLI) |
+| Job logs & artifacts | Decrypted & verified locally in Rust | Displays E2E notice card ("decrypt locally in Desktop or CLI") |
+| `MCP & Agents` setup | One-click file setup + snippet | CLI snippet / disabled local file writes |
+
+---
+
+## 5. Design Tokens (`desktop/src/styles/tokens.css`)
+
+- **Themes (`:root[data-theme="light" | "dark" | "dim"]`):**
+  - **Light:** `--bg: #f6f6f6`, `--main: #ffffff`, `--raise: rgba(0,0,0,0.035)`, `--sel: rgba(0,0,0,0.065)`, `--btn: #111111`, `--btnt: #ffffff`, `--green: #16a34a`, `--amber: #c2710a`, `--red: #d42a2a`, `--blue: #2563eb`.
+  - **Dark:** `--bg: #000000`, `--main: #0a0a0a`, `--raise: rgba(255,255,255,0.05)`, `--sel: rgba(255,255,255,0.085)`, `--btn: #ffffff`, `--btnt: #000000`, `--green: #4ade80`, `--amber: #fbbf24`, `--red: #f05252`, `--blue: #60a5fa`.
+  - **Dim:** `--bg: #101010`, `--main: #161616`, `--raise: rgba(255,255,255,0.04)`, `--sel: rgba(255,255,255,0.08)`, `--btn: #f2f2f2`, `--btnt: #101010`, `--green: hsl(142 62% 56%)`, `--amber: hsl(40 78% 63%)`, `--red: hsl(4 82% 67%)`, `--blue: hsl(214 82% 66%)`.
+- **Typography:** `--sans: "Geist Variable", "Geist", system-ui, ...` and `--mono: "JetBrains Mono", ui-monospace, ...` with `tabular-nums` on telemetry/KPIs; scale `--fs-10-5` (`10.5px`) through `--fs-22` (`22px`).
+- **Radii & Motion:** `--r-2`..`--r-16`, `--r-pill: 999px`, `--m-fast: 150ms`, `--m-base: 200ms`, `--m-out: cubic-bezier(0.2, 0.8, 0.2, 1)`; honors `@media (prefers-reduced-motion: reduce)`.
+- **Responsive breakpoints (`desktop/src/styles/app.css`):**
+  - `@container (max-width: 719px)` -> `FleetView` table collapses cleanly into stacked 2-col cards.
+  - `@media (max-width: 960px)` -> `.grid4` switches 4-up to 2-up; `.grid2` switches to 1-up.
+  - `@media (max-width: 720px)` -> `.split` switches side-by-side panes to top nav + scrollable body; `.settings-row` wraps cleanly.
+  - `@media (max-width: 500px)` -> `.grid4` switches to 1-up.
+
+---
+
+## 6. Inline UI SVG Icons (`desktop/src/components/Icon.tsx`)
+
+All inline icons share a **`24x24` `viewBox`**, `1.6px` round-cap/round-join stroke, and `15px` (`.ic`) / `13px` (`.ic.sm`) render sizes:
+
+`cpu`, `laptop`, `term`, `user`, `shield`, `lock`, `key`, `refresh`, `play`, `pause`, `stop`, `trash`, `copy`, `check2`, `ok`, `alert`, `info`, `cloudoff`, `search`, `sliders`, `gear`, `sun`, `moon`, `activity`, `plug`, `files`, `x`, `right`, `down`, `sidebar`, `plus`, `download`.
+
+Sync any newly introduced or refined icons back into [orbyn-designs](https://github.com/orbyn-dev/orbyn-designs) alongside the updated `Orbyn Compute` frame set.

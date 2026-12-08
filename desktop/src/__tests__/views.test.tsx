@@ -1517,7 +1517,7 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
 
     fireEvent.keyDown(window, { key: "k", metaKey: true });
     const palette = screen.getByRole("dialog", { name: "Quick jump palette" });
-    expect(within(palette).queryByRole("option", { name: /Run new job/i })).not.toBeInTheDocument();
+    expect(within(palette).queryByRole("option", { name: /Run encrypted job/i })).not.toBeInTheDocument();
     app.unmount();
 
     const online = makeDaemonStatus();

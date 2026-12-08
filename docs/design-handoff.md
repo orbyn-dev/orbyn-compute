@@ -35,7 +35,7 @@ Source: `desktop/src-tauri/src/lib.rs`, `desktop/src/App.tsx`, `desktop/src/styl
 - **Sidebar & collapse toggle:**
   - `.tbi` (`28x28px`, `border-radius: 7px`) toggles sidebar collapse (`⌘\` / `Ctrl+\`).
   - Resizable `.sbrail` (`16px` hit zone, `2px` visual hairline on hover/drag) resizes sidebar between **`180px` and `420px`** (default **`224px`**, double-click or `Home` resets to `224px`, `←`/`→` steps `12px`, persisted in `localStorage`).
-  - Sidebar top includes **Quick jump (`⌘K`)** search button (`button.search`) opening the command palette modal (navigation + node pause/resume + Run new job + Refresh).
+  - Sidebar top includes **Quick jump (`⌘K`)** search button (`button.search`) opening `CommandPalette.tsx` (`min(560px, calc(100vw - 32px))`, `max-height: min(520px, 76vh)`, `var(--elevated)` surface, `14px` radius, `36px` inset search input with `1.5px solid var(--t1)` focus ring, grouped `Actions` / `Navigate` / `Settings` / live `Machines` / live `Jobs` sections, and `42px` keycap footer bar with `↑` `↓` Navigate · `Enter` Select · `Esc` Close).
   - Primary nav items: `Fleet`, `This Machine` (Desktop only), `Jobs & Logs`; sticky bottom item: `Settings`.
 - **Toast stack & OS notifications:** Bottom-right `.toast-stack` (up to 4 cards, 6s auto-dismiss, `warn` amber border for failures/offline nodes) paired with OS notifications (`emitOsNotification`) controlled in Settings.
 
@@ -91,6 +91,7 @@ Source: `desktop/src-tauri/src/lib.rs`, `desktop/src/App.tsx`, `desktop/src/styl
 
 ### Reusable UI Primitives (`desktop/src/components/`)
 
+- `CommandPalette.tsx`: Grouped `⌘K` command palette (`role="dialog"` + `role="combobox"` input + `role="listbox"` groups) with `Actions`, `Navigate`, `Settings`, and lazily-loaded `Machines`/`Jobs` sections plus keycap shortcut footer.
 - `Sparkline.tsx`: `120x28` responsive SVG area+line chart (`default`, `accent`, `amber` tones) with `Collecting samples…` empty state (`< 2` samples).
 - `Toggle.tsx`: Accessible `role="switch"` capsule toggle (`.tgl` / `.tgl.on`).
 - `TerminalDrawer.tsx`: E2E encrypted remote shell drawer/modal.
@@ -114,10 +115,10 @@ Built from the same Vite bundle (`npm --prefix desktop run build:web` -> `deskto
 ## 5. Design Tokens (`desktop/src/styles/tokens.css`)
 
 - **Themes (`:root[data-theme="light" | "dark" | "dim"]`):**
-  - **Light:** `--bg: #f6f6f6`, `--main: #ffffff`, `--raise: rgba(0,0,0,0.035)`, `--sel: rgba(0,0,0,0.065)`, `--btn: #111111`, `--btnt: #ffffff`, `--green: #16a34a`, `--amber: #c2710a`, `--amber-text: #8f5004`, `--red: #c22020`, `--blue: #2563eb`.
-  - **Dark:** `--bg: #000000`, `--main: #0a0a0a`, `--raise: rgba(255,255,255,0.05)`, `--sel: rgba(255,255,255,0.085)`, `--btn: #ffffff`, `--btnt: #000000`, `--green: #4ade80`, `--amber: #fbbf24`, `--red: #f05252`, `--blue: #60a5fa`.
-  - **Dim:** `--bg: #101010`, `--main: #161616`, `--raise: rgba(255,255,255,0.04)`, `--sel: rgba(255,255,255,0.08)`, `--btn: #f2f2f2`, `--btnt: #101010`, `--green: hsl(142 62% 56%)`, `--amber: hsl(40 78% 63%)`, `--red: hsl(4 82% 67%)`, `--blue: hsl(214 82% 66%)`.
-- **Typography:** `--sans: "Geist Variable", "Geist", system-ui, ...` and `--mono: "JetBrains Mono", ui-monospace, ...` with `tabular-nums` on telemetry/KPIs; scale `--fs-10-5` (`10.5px`) through `--fs-22` (`22px`).
+  - **Light:** `--bg: #f6f6f6`, `--main: #ffffff`, `--elevated: #ffffff`, `--raise: rgba(0,0,0,0.035)`, `--sel: rgba(0,0,0,0.065)`, `--btn: #111111`, `--btnt: #ffffff`, `--green: #16a34a`, `--amber: #c2710a`, `--amber-text: #8f5004`, `--red: #c22020`, `--blue: #2563eb`.
+  - **Dark:** `--bg: #000000`, `--main: #0a0a0a`, `--elevated: #141414`, `--raise: rgba(255,255,255,0.05)`, `--sel: rgba(255,255,255,0.085)`, `--btn: #ffffff`, `--btnt: #000000`, `--green: #4ade80`, `--amber: #fbbf24`, `--red: #f05252`, `--blue: #60a5fa`.
+  - **Dim:** `--bg: #101010`, `--main: #161616`, `--elevated: #1c1c1c`, `--raise: rgba(255,255,255,0.04)`, `--sel: rgba(255,255,255,0.08)`, `--btn: #f2f2f2`, `--btnt: #101010`, `--green: hsl(142 62% 56%)`, `--amber: hsl(40 78% 63%)`, `--red: hsl(4 82% 67%)`, `--blue: hsl(214 82% 66%)`.
+- **Typography & Scrollbars:** `--sans: "Geist Variable", "Geist", system-ui, ...` and `--mono: "JetBrains Mono", ui-monospace, ...` with `font-variant-ligatures: none` on mono styles and `tabular-nums` on telemetry/KPIs; scale `--fs-10-5` (`10.5px`) through `--fs-22` (`22px`); subtle `6px` thin scrollbars (`--line2` pill thumb on transparent track).
 - **Radii & Motion:** `--r-2`..`--r-16`, `--r-pill: 999px`, `--m-fast: 150ms`, `--m-base: 200ms`, `--m-out: cubic-bezier(0.2, 0.8, 0.2, 1)`; honors `@media (prefers-reduced-motion: reduce)`.
 - **Responsive breakpoints (`desktop/src/styles/app.css`):**
   - `@container (max-width: 719px)` -> `FleetView` table collapses cleanly into stacked 2-col cards.

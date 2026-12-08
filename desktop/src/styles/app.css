@@ -577,12 +577,13 @@ button.search kbd {
 .cmdk-foot {
   flex: none;
   min-height: var(--sp-42);
-  padding: 0 var(--sp-12);
+  padding: var(--sp-8) var(--sp-12);
   border-top: var(--bw) solid var(--line);
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: var(--sp-16);
+  column-gap: var(--sp-16);
+  row-gap: var(--sp-6);
   font-size: var(--fs-12);
   color: var(--t3);
 }

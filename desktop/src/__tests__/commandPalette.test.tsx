@@ -83,8 +83,10 @@ describe("CommandPalette", () => {
     const dialog = screen.getByRole("dialog", { name: "Quick jump palette" });
     expect(dialog).toHaveAttribute("aria-modal", "true");
 
-    const input = within(dialog).getByLabelText("Quick jump search");
+    const input = within(dialog).getByRole("combobox", { name: "Quick jump search" });
     expect(input).toHaveAttribute("placeholder", "Search or jump…");
+    expect(input).toHaveAttribute("aria-expanded", "true");
+    expect(input).toHaveAttribute("aria-autocomplete", "list");
     expect(input).toHaveAttribute("aria-controls", "cmdk-listbox");
     expect(input).toHaveAttribute("aria-activedescendant", "cmdk-opt-act-toggle-theme");
 
@@ -93,8 +95,20 @@ describe("CommandPalette", () => {
     expect(within(listbox).getByRole("group", { name: "Navigate" })).toBeInTheDocument();
     expect(within(listbox).getByRole("group", { name: "Settings" })).toBeInTheDocument();
 
+    const options = within(listbox).getAllByRole("option");
+    expect(options.length).toBeGreaterThan(0);
+    for (const option of options) {
+      expect(option).toHaveAttribute("tabindex", "-1");
+    }
+
     const firstOption = within(listbox).getByRole("option", { name: /Toggle theme/i });
     expect(firstOption).toHaveAttribute("aria-selected", "true");
+
+    // Tab is trapped inside the modal dialog so focus remains on the combobox input.
+    const tabEv = new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
+    input.dispatchEvent(tabEv);
+    expect(tabEv.defaultPrevented).toBe(true);
+    expect(input).toHaveFocus();
 
     const footer = within(dialog).getByLabelText("Keyboard shortcuts");
     expect(footer).toHaveTextContent("↑");
@@ -219,36 +233,163 @@ describe("CommandPalette", () => {
   it("supports ArrowDown/ArrowUp wrapping, scrollIntoView, and contextual Resume sharing when paused", async () => {
     const pausedDaemon = makeDaemonStatus({ sharing_enabled: false, status: "paused" });
     const bridgeApi = makeMockBridge(pausedDaemon);
+    const originalDescriptor = Object.getOwnPropertyDescriptor(Element.prototype, "scrollIntoView");
     const scrollSpy = vi.fn();
-    Element.prototype.scrollIntoView = scrollSpy;
+    Object.defineProperty(Element.prototype, "scrollIntoView", {
+      configurable: true,
+      writable: true,
+      value: scrollSpy,
+    });
 
+    try {
+      render(<App bridgeApi={bridgeApi} />);
+      await screen.findByRole("heading", { level: 1, name: "This Machine" });
+
+      fireEvent.keyDown(window, { key: "k", metaKey: true });
+      const dialog = screen.getByRole("dialog", { name: "Quick jump palette" });
+      const input = within(dialog).getByLabelText("Quick jump search");
+
+      // Contextual sharing action shows Resume sharing when paused.
+      expect(within(dialog).getByRole("option", { name: "Resume sharing" })).toBeInTheDocument();
+      expect(within(dialog).queryByRole("option", { name: "Pause sharing" })).not.toBeInTheDocument();
+
+      // ArrowDown moves selection to 2nd option; ArrowUp wraps back and then to last option.
+      fireEvent.keyDown(dialog, { key: "ArrowDown" });
+      expect(input).toHaveAttribute("aria-activedescendant", "cmdk-opt-act-run-job");
+      expect(scrollSpy).toHaveBeenCalledWith({ block: "nearest" });
+
+      fireEvent.keyDown(dialog, { key: "ArrowUp" });
+      expect(input).toHaveAttribute("aria-activedescendant", "cmdk-opt-act-toggle-theme");
+
+      fireEvent.keyDown(dialog, { key: "ArrowUp" });
+      expect(input).toHaveAttribute("aria-activedescendant", "cmdk-opt-settings-about");
+
+      // Empty search state when nothing matches.
+      await userEvent.type(input, "zzzz-nonexistent-query");
+      await waitFor(() => {
+        expect(within(dialog).getByText("No matching views or actions")).toBeInTheDocument();
+      });
+      expect(input).not.toHaveAttribute("aria-activedescendant");
+    } finally {
+      if (originalDescriptor) {
+        Object.defineProperty(Element.prototype, "scrollIntoView", originalDescriptor);
+      } else {
+        delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+      }
+    }
+  });
+
+  it("restores focus to trigger on dismiss and does not steal focus when executing an action", async () => {
+    const bridgeApi = makeMockBridge(makeDaemonStatus());
     render(<App bridgeApi={bridgeApi} />);
     await screen.findByRole("heading", { level: 1, name: "This Machine" });
 
+    const trigger = screen.getByRole("button", { name: /Quick jump/i });
+    await userEvent.click(trigger);
+    const dialog = screen.getByRole("dialog", { name: "Quick jump palette" });
+    expect(within(dialog).getByRole("combobox", { name: "Quick jump search" })).toHaveFocus();
+
+    // Dismiss via Escape restores focus to the trigger button.
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Quick jump palette" })).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+
+    // Re-open and execute "Run encrypted job" -> opens Run encrypted job modal without stealing focus back to trigger.
+    await userEvent.click(trigger);
+    const dialog2 = screen.getByRole("dialog", { name: "Quick jump palette" });
+    await userEvent.click(within(dialog2).getByRole("option", { name: "Run encrypted job" }));
+    expect(await screen.findByRole("dialog", { name: "Run encrypted job" })).toBeInTheDocument();
+    expect(trigger).not.toHaveFocus();
+  });
+
+  it("adapts items for webMode and routes local machine clicks to Fleet", async () => {
+    const bridgeApi = makeMockBridge(makeDaemonStatus());
+    vi.mocked(bridgeApi.listFleetNodes).mockResolvedValue({
+      nodes: [makeNode("dev_local_01", "mac-studio", "ready")],
+    });
+
+    render(<App bridgeApi={bridgeApi} runtimeMode="web" />);
+    await screen.findByRole("heading", { level: 1, name: "Fleet" });
+
     fireEvent.keyDown(window, { key: "k", metaKey: true });
     const dialog = screen.getByRole("dialog", { name: "Quick jump palette" });
-    const input = within(dialog).getByLabelText("Quick jump search");
 
-    // Contextual sharing action shows Resume sharing when paused.
-    expect(within(dialog).getByRole("option", { name: "Resume sharing" })).toBeInTheDocument();
-    expect(within(dialog).queryByRole("option", { name: "Pause sharing" })).not.toBeInTheDocument();
+    expect(within(dialog).getByRole("option", { name: "Refresh session status" })).toBeInTheDocument();
+    expect(within(dialog).queryByRole("option", { name: "This Machine" })).not.toBeInTheDocument();
+    expect(within(dialog).queryByRole("option", { name: "Run encrypted job" })).not.toBeInTheDocument();
+    expect(within(dialog).queryByRole("option", { name: /Pause sharing|Resume sharing/i })).not.toBeInTheDocument();
 
-    // ArrowDown moves selection to 2nd option; ArrowUp wraps back and then to last option.
-    fireEvent.keyDown(dialog, { key: "ArrowDown" });
-    expect(input).toHaveAttribute("aria-activedescendant", "cmdk-opt-act-run-job");
-    expect(scrollSpy).toHaveBeenCalledWith({ block: "nearest" });
+    const machinesGroup = await within(dialog).findByRole("group", { name: "Machines" });
+    await userEvent.click(within(machinesGroup).getByRole("option", { name: /mac-studio/i }));
+    expect(await screen.findByRole("heading", { level: 1, name: "Fleet" })).toBeInTheDocument();
+  });
 
-    fireEvent.keyDown(dialog, { key: "ArrowUp" });
-    expect(input).toHaveAttribute("aria-activedescendant", "cmdk-opt-act-toggle-theme");
+  it("resolves system theme when toggling theme from themeChoice='system'", async () => {
+    const originalMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query === "(prefers-color-scheme: dark)",
+      media: query,
+      onchange: null,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
 
-    fireEvent.keyDown(dialog, { key: "ArrowUp" });
-    expect(input).toHaveAttribute("aria-activedescendant", "cmdk-opt-settings-about");
+    try {
+      chooseTheme("system");
+      const bridgeApi = makeMockBridge(makeDaemonStatus());
+      render(<App bridgeApi={bridgeApi} />);
+      await screen.findByRole("heading", { level: 1, name: "This Machine" });
+      expect(document.documentElement.dataset.theme).toBe("dark");
 
-    // Empty search state when nothing matches.
-    await userEvent.type(input, "zzzz-nonexistent-query");
+      fireEvent.keyDown(window, { key: "k", metaKey: true });
+      const dialog = screen.getByRole("dialog", { name: "Quick jump palette" });
+      await userEvent.click(within(dialog).getByRole("option", { name: /Toggle theme/i }));
+      expect(document.documentElement.dataset.theme).toBe("light");
+      expect(localStorage.getItem(THEME_KEY)).toBe("light");
+    } finally {
+      window.matchMedia = originalMatchMedia;
+    }
+  });
+
+  it("ignores stale listFleetNodes/listTrackedJobs responses that resolve after close", async () => {
+    let resolveFleet!: (value: { nodes: RegisteredNode[] }) => void;
+    let resolveJobs!: (value: JobStatusResponse[]) => void;
+
+    const bridgeApi = makeMockBridge(makeDaemonStatus());
+    render(<App bridgeApi={bridgeApi} />);
+    await screen.findByRole("heading", { level: 1, name: "This Machine" });
+
+    // Attach deferred mocks after initial mount effects settle.
+    vi.mocked(bridgeApi.listFleetNodes).mockClear();
+    vi.mocked(bridgeApi.listTrackedJobs).mockClear();
+    vi.mocked(bridgeApi.listFleetNodes).mockImplementationOnce(
+      () => new Promise((resolve) => { resolveFleet = resolve; }),
+    );
+    vi.mocked(bridgeApi.listTrackedJobs).mockImplementationOnce(
+      () => new Promise((resolve) => { resolveJobs = resolve; }),
+    );
+
+    // Open then immediately close before promises resolve.
+    fireEvent.keyDown(window, { key: "k", metaKey: true });
+    const dialog = screen.getByRole("dialog", { name: "Quick jump palette" });
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Quick jump palette" })).not.toBeInTheDocument();
+
+    // Resolve the stale promises after close; re-opening with empty responses should not show stale data.
+    resolveFleet({ nodes: [makeNode("dev_stale", "stale-node", "ready")] });
+    resolveJobs([makeJob("job_stale_99", "running")]);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    fireEvent.keyDown(window, { key: "k", metaKey: true });
+    const dialog2 = screen.getByRole("dialog", { name: "Quick jump palette" });
     await waitFor(() => {
-      expect(within(dialog).getByText("No matching views or actions")).toBeInTheDocument();
+      expect(bridgeApi.listFleetNodes).toHaveBeenCalledTimes(2);
     });
-    expect(input).not.toHaveAttribute("aria-activedescendant");
+    expect(within(dialog2).queryByRole("option", { name: /stale-node/i })).not.toBeInTheDocument();
+    expect(within(dialog2).queryByRole("option", { name: /job_stale_99/i })).not.toBeInTheDocument();
   });
 });

@@ -77,12 +77,26 @@ export function CommandPalette({
 
   const inputRef = useRef<HTMLInputElement>(null);
   const optionRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const wasOpenRef = useRef(false);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const executedRef = useRef(false);
 
   useEffect(() => {
-    if (!open) return;
-    setQuery("");
-    setActiveIndex(0);
-    inputRef.current?.focus();
+    if (open && !wasOpenRef.current) {
+      executedRef.current = false;
+      previousFocusRef.current =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      setQuery("");
+      setActiveIndex(0);
+      inputRef.current?.focus();
+    } else if (!open && wasOpenRef.current) {
+      if (!executedRef.current && previousFocusRef.current?.isConnected) {
+        previousFocusRef.current.focus();
+      }
+      previousFocusRef.current = null;
+      executedRef.current = false;
+    }
+    wasOpenRef.current = open;
   }, [open]);
 
   useEffect(() => {
@@ -324,11 +338,16 @@ export function CommandPalette({
   if (!open) return null;
 
   const runItem = (item: PaletteItem) => {
+    executedRef.current = true;
     onClose();
     item.run();
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === "Tab") {
+      e.preventDefault();
+      return;
+    }
     if (e.key === "Escape") {
       e.preventDefault();
       onClose();
@@ -379,6 +398,9 @@ export function CommandPalette({
           <input
             ref={inputRef}
             type="text"
+            role="combobox"
+            aria-expanded="true"
+            aria-autocomplete="list"
             aria-label="Quick jump search"
             aria-controls={LISTBOX_ID}
             aria-activedescendant={activeOptionId}
@@ -423,6 +445,7 @@ export function CommandPalette({
                         }}
                         type="button"
                         role="option"
+                        tabIndex={-1}
                         aria-selected={selected}
                         className={`cmdk-item${selected ? " on" : ""}`}
                         onMouseEnter={() => setActiveIndex(idx)}

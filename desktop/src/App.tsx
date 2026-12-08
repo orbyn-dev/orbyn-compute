@@ -530,6 +530,14 @@ export function App({
     };
   }, [bridgeApi, loggedIn, notificationsEnabled, pushToast]);
 
+  const handleClosePalette = useCallback(() => {
+    setPaletteOpen(false);
+  }, []);
+
+  const handleRefreshDaemon = useCallback(() => {
+    void refreshDaemon(true);
+  }, [refreshDaemon]);
+
   const handleNavigateSettingsSection = useCallback(
     (section: SettingsSection) => {
       setSettingsNavRequest((prev) => ({ section, nonce: prev.nonce + 1 }));
@@ -788,7 +796,7 @@ export function App({
 
       <CommandPalette
         open={paletteOpen}
-        onClose={() => setPaletteOpen(false)}
+        onClose={handleClosePalette}
         bridgeApi={bridgeApi}
         daemon={daemon}
         webMode={webMode}
@@ -800,9 +808,7 @@ export function App({
         onNavigateTab={setTab}
         onNavigateSettingsSection={handleNavigateSettingsSection}
         onToggleSidebar={toggleSidebar}
-        onRefreshDaemon={() => {
-          void refreshDaemon(true);
-        }}
+        onRefreshDaemon={handleRefreshDaemon}
         onRunEncryptedJob={handleRunEncryptedJob}
         onControlLocalNode={handleControlLocalNode}
       />

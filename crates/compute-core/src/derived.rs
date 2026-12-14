@@ -353,11 +353,13 @@ mod tests {
                 dir: "desktop".into(),
                 package_json_path: "desktop/package.json".into(),
                 has_tsc: true,
+                ..VitestProject::default()
             }],
             pytest_projects: vec![PytestProject {
                 name: "py".into(),
                 dir: "py".into(),
             }],
+            ..AffectedWorkspaceInventory::default()
         }
     }
 

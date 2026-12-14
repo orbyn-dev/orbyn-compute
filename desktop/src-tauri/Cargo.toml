@@ -17,6 +17,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 compute-contracts = { path = "../../crates/compute-contracts" }
+compute-core = { path = "../../crates/compute-core" }
 compute-crypto = { path = "../../crates/compute-crypto" }
 compute-node = { path = "../../crates/compute-node" }
 serde = { version = "1", features = ["derive"] }

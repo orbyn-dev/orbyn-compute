@@ -1246,6 +1246,14 @@ export function MachineView({
               <b className="mono">{daemon.cache.blob_count}</b>
             </div>
             <div className="kv">
+              <span>Warm Cache Volumes</span>
+              <b className="mono">
+                {formatBytes(daemon.cache.warm_cache_bytes)} · {daemon.cache.warm_cache_entries}{" "}
+                {daemon.cache.warm_cache_entries === 1 ? "entry" : "entries"} ·{" "}
+                {daemon.cache.warm_cache_pinned} pinned
+              </b>
+            </div>
+            <div className="kv">
               <span>Host Free / Min Guard</span>
               <b className="mono">
                 {formatBytes(daemon.cache.host_free_bytes)} /{" "}

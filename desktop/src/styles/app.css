@@ -1379,10 +1379,36 @@ select.field.priority-select {
   gap: var(--sp-12);
 }
 
+.preset-groups {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-8);
+}
+
+.preset-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+}
+
+.preset-group-label {
+  font-size: var(--fs-11);
+  font-weight: var(--fw-medium);
+}
+
 .preset-pills {
   display: flex;
   flex-wrap: wrap;
   gap: var(--sp-6);
+}
+
+.preset-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-6);
+  margin-top: var(--sp-2);
+  font-size: var(--fs-11);
 }
 
 .preset-pill {

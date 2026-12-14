@@ -189,6 +189,7 @@ pub async fn load_ready_candidates(
             manifest_version,
             wrapped_key_recipients: recipients,
             idempotency_key: None,
+            cache_policy: None,
             shards: Vec::new(),
             edges: Vec::new(),
         };

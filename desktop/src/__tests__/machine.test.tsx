@@ -262,6 +262,35 @@ describe("MachineView role guards, ceiling clamping, and local IPC", () => {
     expect(meter).toHaveAttribute("aria-valuemax", "100");
   });
 
+  it("displays persistent warm cache volume stats alongside local CAS cache", () => {
+    const status = makeDaemonStatus({
+      cache: {
+        ...makeDaemonStatus().cache,
+        warm_cache_bytes: 1.5 * GIB,
+        warm_cache_entries: 4,
+        warm_cache_pinned: 2,
+      },
+    });
+    const bridgeApi = makeMockBridge(status);
+    const { rerender } = render(
+      <MachineView daemon={status} onDaemonChange={vi.fn()} bridgeApi={bridgeApi} />,
+    );
+
+    expect(screen.getByText("Warm Cache Volumes")).toBeInTheDocument();
+    expect(screen.getByText("1.5 GiB · 4 entries · 2 pinned")).toBeInTheDocument();
+
+    const single = makeDaemonStatus({
+      cache: {
+        ...makeDaemonStatus().cache,
+        warm_cache_bytes: 256 * 1024 * 1024,
+        warm_cache_entries: 1,
+        warm_cache_pinned: 0,
+      },
+    });
+    rerender(<MachineView daemon={single} onDaemonChange={vi.fn()} bridgeApi={bridgeApi} />);
+    expect(screen.getByText("256 MiB · 1 entry · 0 pinned")).toBeInTheDocument();
+  });
+
   it("renders live CPU/RAM/GPU/lease telemetry and renames node via setNodeName", async () => {
     let current = makeDaemonStatus({
       node_name: "studio-m4",

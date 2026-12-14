@@ -3,4 +3,4 @@
 /**
  * Local node CAS cache usage and host disk guard status.
  */
-export type CacheStatusView = { data_dir: string, used_bytes: number, max_storage_bytes: number, host_free_bytes: number, min_free_disk_bytes: number, blob_count: number, disk_pressure: boolean, };
+export type CacheStatusView = { data_dir: string, used_bytes: number, max_storage_bytes: number, host_free_bytes: number, min_free_disk_bytes: number, blob_count: number, disk_pressure: boolean, warm_cache_bytes: number, warm_cache_entries: number, warm_cache_pinned: number, };

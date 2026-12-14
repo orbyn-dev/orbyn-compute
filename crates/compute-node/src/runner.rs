@@ -1,5 +1,6 @@
 //! Cross-OS sandbox execution runners (`ContainerRunner`, `ProcessRunner`, and `FakeRunner`).
 
+use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -7,13 +8,14 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use compute_contracts::{SandboxKind, ShardFailureKind};
+use compute_contracts::{CacheEcosystem, SandboxKind, ShardFailureKind};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 
 use crate::error::NodeError;
 use crate::policy::PolicyManager;
+use crate::warm_cache::{PreparedWarmMount, docker_bind_path, probe_rust_host_acceleration_with};
 
 const LOG_READ_CHUNK: usize = 16 * 1024;
 const SCRATCH_POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -33,6 +35,28 @@ pub struct LogChunk {
     pub bytes: Vec<u8>,
 }
 
+/// Single host warm-cache directory bound into a shard sandbox.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WarmCacheMount {
+    pub host_dir: PathBuf,
+    pub container_path: String,
+    pub env_var: Option<String>,
+    pub ecosystem: CacheEcosystem,
+    pub read_only: bool,
+}
+
+impl From<&PreparedWarmMount> for WarmCacheMount {
+    fn from(m: &PreparedWarmMount) -> Self {
+        Self {
+            host_dir: m.host_dir.clone(),
+            container_path: m.container_path.clone(),
+            env_var: m.env_var.clone(),
+            ecosystem: m.ecosystem,
+            read_only: m.read_only,
+        }
+    }
+}
+
 /// Execution request handed to a [`SandboxRunner`].
 #[derive(Clone, Debug)]
 pub struct RunJobRequest {
@@ -42,6 +66,7 @@ pub struct RunJobRequest {
     pub image: Option<String>,
     pub command: Vec<String>,
     pub env: Vec<(String, String)>,
+    pub cache_mounts: Vec<WarmCacheMount>,
     pub workspace_dir: PathBuf,
     pub sandbox: SandboxKind,
     pub allow_bridge_network: bool,
@@ -49,6 +74,27 @@ pub struct RunJobRequest {
     pub memory_bytes: u64,
     pub max_scratch_bytes: u64,
     pub timeout: Duration,
+}
+
+impl Default for RunJobRequest {
+    fn default() -> Self {
+        Self {
+            job_id: String::new(),
+            shard_id: String::new(),
+            lease_id: 0,
+            image: None,
+            command: Vec::new(),
+            env: Vec::new(),
+            cache_mounts: Vec::new(),
+            workspace_dir: PathBuf::new(),
+            sandbox: SandboxKind::Container,
+            allow_bridge_network: false,
+            cpu_cores: 1,
+            memory_bytes: 128 * 1024 * 1024,
+            max_scratch_bytes: 10 * 1024 * 1024,
+            timeout: Duration::from_secs(60),
+        }
+    }
 }
 
 /// Outcome of executing a shard inside a sandbox.
@@ -152,6 +198,112 @@ async fn force_remove_container(runtime_bin: &str, container_name: &str) {
         .await;
 }
 
+fn validate_warm_container_path(raw: &str) -> Result<(), NodeError> {
+    if raw.is_empty()
+        || !raw.starts_with('/')
+        || raw.contains(':')
+        || raw.contains('\\')
+        || raw
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\0')
+        || raw[1..]
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(NodeError::Runner(format!(
+            "invalid warm cache container path `{raw}`"
+        )));
+    }
+    Ok(())
+}
+
+/// Builds the full `docker run` argument vector for `ContainerRunner` (exported for tests).
+pub fn build_container_args(
+    req: &RunJobRequest,
+    image: &str,
+    cname: &str,
+) -> Result<Vec<String>, NodeError> {
+    if req.command.is_empty() {
+        return Err(NodeError::Runner(
+            "container command cannot be empty".into(),
+        ));
+    }
+    for (k, _) in &req.env {
+        if k.is_empty() || k.contains('=') || k.contains('\0') {
+            return Err(NodeError::Runner(format!(
+                "invalid env variable name `{k}`"
+            )));
+        }
+    }
+    validate_container_image(image)?;
+
+    let network = if req.allow_bridge_network {
+        "bridge"
+    } else {
+        "none"
+    };
+    let mem_arg = format!("{}", req.memory_bytes.max(64 * 1024 * 1024));
+    let cpu_arg = format!("{}", req.cpu_cores.max(1));
+    let workspace_mount = format!("{}:/workspace", docker_bind_path(&req.workspace_dir));
+
+    let mut args = vec![
+        "run".to_owned(),
+        "--rm".to_owned(),
+        "--name".to_owned(),
+        cname.to_owned(),
+        "--network".to_owned(),
+        network.to_owned(),
+        "--cap-drop=ALL".to_owned(),
+        "--security-opt=no-new-privileges".to_owned(),
+        "--user".to_owned(),
+        "65532:65532".to_owned(),
+        "--pids-limit=512".to_owned(),
+        "--cpus".to_owned(),
+        cpu_arg,
+        "--memory".to_owned(),
+        mem_arg.clone(),
+        "--memory-swap".to_owned(),
+        mem_arg,
+        "-v".to_owned(),
+        workspace_mount,
+        "-w".to_owned(),
+        "/workspace".to_owned(),
+    ];
+
+    let mut cache_env = Vec::new();
+    for mount in &req.cache_mounts {
+        validate_warm_container_path(&mount.container_path)?;
+        let host_bind = docker_bind_path(&mount.host_dir);
+        let bind_arg = if mount.read_only {
+            format!("{host_bind}:{}:ro", mount.container_path)
+        } else {
+            format!("{host_bind}:{}", mount.container_path)
+        };
+        args.push("-v".to_owned());
+        args.push(bind_arg);
+        if let Some(env_var) = &mount.env_var {
+            if env_var.is_empty() || env_var.contains('=') || env_var.contains('\0') {
+                return Err(NodeError::Runner(format!(
+                    "invalid cache env variable name `{env_var}`"
+                )));
+            }
+            cache_env.push((env_var.clone(), mount.container_path.clone()));
+        }
+    }
+
+    for (k, v) in cache_env {
+        args.push("-e".to_owned());
+        args.push(format!("{k}={v}"));
+    }
+    for (k, v) in &req.env {
+        args.push("-e".to_owned());
+        args.push(format!("{k}={v}"));
+    }
+    args.push(image.to_owned());
+    args.extend(req.command.iter().cloned());
+    Ok(args)
+}
+
 impl SandboxRunner for ContainerRunner {
     fn run_shard<'a>(
         &'a self,
@@ -160,19 +312,6 @@ impl SandboxRunner for ContainerRunner {
         cancel: watch::Receiver<bool>,
     ) -> RunFuture<'a> {
         Box::pin(async move {
-            if req.command.is_empty() {
-                return Err(NodeError::Runner(
-                    "container command cannot be empty".into(),
-                ));
-            }
-            for (k, _) in &req.env {
-                if k.is_empty() || k.contains('=') || k.contains('\0') {
-                    return Err(NodeError::Runner(format!(
-                        "invalid env variable name `{k}`"
-                    )));
-                }
-            }
-
             let image = match req.image.as_deref() {
                 Some(raw) => {
                     validate_container_image(raw)?;
@@ -181,7 +320,11 @@ impl SandboxRunner for ContainerRunner {
                 None => DEFAULT_CONTAINER_IMAGE,
             };
 
-            // Allow non-root UID 65532 inside the container to write output files into `/workspace`.
+            let cname = sanitize_container_name(&req.job_id, &req.shard_id, req.lease_id);
+            let args = build_container_args(&req, image, &cname)?;
+
+            // Allow non-root UID 65532 inside the container to write output files into `/workspace`
+            // and writable warm-cache host directories.
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -189,47 +332,18 @@ impl SandboxRunner for ContainerRunner {
                     &req.workspace_dir,
                     std::fs::Permissions::from_mode(0o777),
                 );
+                for mount in &req.cache_mounts {
+                    if !mount.read_only {
+                        let _ = std::fs::set_permissions(
+                            &mount.host_dir,
+                            std::fs::Permissions::from_mode(0o777),
+                        );
+                    }
+                }
             }
-
-            let cname = sanitize_container_name(&req.job_id, &req.shard_id, req.lease_id);
-            let network = if req.allow_bridge_network {
-                "bridge"
-            } else {
-                "none"
-            };
-            let mem_arg = format!("{}", req.memory_bytes.max(64 * 1024 * 1024));
-            let cpu_arg = format!("{}", req.cpu_cores.max(1));
-            let mount = format!("{}:/workspace", req.workspace_dir.display());
 
             let mut cmd = Command::new(&self.runtime_bin);
-            cmd.args([
-                "run",
-                "--rm",
-                "--name",
-                &cname,
-                "--network",
-                network,
-                "--cap-drop=ALL",
-                "--security-opt=no-new-privileges",
-                "--user",
-                "65532:65532",
-                "--pids-limit=512",
-                "--cpus",
-                &cpu_arg,
-                "--memory",
-                &mem_arg,
-                "--memory-swap",
-                &mem_arg,
-                "-v",
-                &mount,
-                "-w",
-                "/workspace",
-            ]);
-            for (k, v) in &req.env {
-                cmd.arg("-e").arg(format!("{k}={v}"));
-            }
-            cmd.arg(image);
-            cmd.args(&req.command);
+            cmd.args(&args);
             cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
             let mut child = cmd.spawn().map_err(|source| NodeError::Io {
@@ -267,6 +381,137 @@ impl SandboxRunner for ContainerRunner {
     }
 }
 
+fn is_rust_workload(req: &RunJobRequest) -> bool {
+    if req
+        .cache_mounts
+        .iter()
+        .any(|m| m.ecosystem == CacheEcosystem::Rust)
+    {
+        return true;
+    }
+    req.command.first().is_some_and(|prog| {
+        let base = prog.rsplit(['/', '\\']).next().unwrap_or(prog);
+        let lower = base.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "cargo" | "cargo.exe" | "rustc" | "rustc.exe" | "cargo-nextest" | "cargo-nextest.exe"
+        )
+    })
+}
+
+pub(crate) fn build_process_env_with(
+    req: &RunJobRequest,
+    path_var: Option<&OsStr>,
+    windows_preserved: &[(&str, Option<&OsStr>)],
+    host_rustc_wrapper: Option<&str>,
+    host_rustflags: Option<&str>,
+    target_os: &str,
+) -> Vec<(OsString, OsString)> {
+    let mut env: Vec<(OsString, OsString)> = vec![
+        (
+            OsString::from("HOME"),
+            req.workspace_dir.as_os_str().to_os_string(),
+        ),
+        (
+            OsString::from("TMPDIR"),
+            req.workspace_dir.as_os_str().to_os_string(),
+        ),
+        (
+            OsString::from("TEMP"),
+            req.workspace_dir.as_os_str().to_os_string(),
+        ),
+        (
+            OsString::from("TMP"),
+            req.workspace_dir.as_os_str().to_os_string(),
+        ),
+    ];
+    if let Some(path) = path_var {
+        env.push((OsString::from("PATH"), path.to_os_string()));
+    }
+    if target_os == "windows" {
+        for (key, val) in windows_preserved {
+            if let Some(v) = val {
+                env.push((OsString::from(*key), v.to_os_string()));
+            }
+        }
+    }
+
+    for mount in &req.cache_mounts {
+        if let Some(env_var) = &mount.env_var
+            && !env_var.is_empty()
+            && !env_var.contains('=')
+            && !env_var.contains('\0')
+        {
+            env.push((
+                OsString::from(env_var),
+                mount.host_dir.as_os_str().to_os_string(),
+            ));
+        }
+    }
+
+    let rust_accel = if is_rust_workload(req) {
+        probe_rust_host_acceleration_with(
+            &req.env,
+            host_rustc_wrapper,
+            host_rustflags,
+            path_var,
+            target_os,
+        )
+    } else {
+        Vec::new()
+    };
+
+    for (k, v) in &req.env {
+        if !k.is_empty() && !k.contains('=') && !k.contains('\0') {
+            env.push((OsString::from(k), OsString::from(v)));
+        }
+    }
+    for (k, v) in rust_accel {
+        env.push((OsString::from(k), OsString::from(v)));
+    }
+    env
+}
+
+fn build_process_env(req: &RunJobRequest) -> Vec<(OsString, OsString)> {
+    let path_var = std::env::var_os("PATH");
+    let host_wrapper = std::env::var("RUSTC_WRAPPER").ok();
+    let host_rustflags = std::env::var("RUSTFLAGS").ok();
+
+    #[cfg(windows)]
+    let (sys_root, comspec, pathext, windir) = (
+        std::env::var_os("SystemRoot"),
+        std::env::var_os("COMSPEC"),
+        std::env::var_os("PATHEXT"),
+        std::env::var_os("WINDIR"),
+    );
+    #[cfg(windows)]
+    let win_vars = [
+        ("SystemRoot", sys_root.as_deref()),
+        ("COMSPEC", comspec.as_deref()),
+        ("PATHEXT", pathext.as_deref()),
+        ("WINDIR", windir.as_deref()),
+    ];
+    #[cfg(not(windows))]
+    let win_vars: [(&str, Option<&OsStr>); 0] = [];
+
+    let target_os = if cfg!(target_os = "linux") {
+        "linux"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else {
+        "macos"
+    };
+
+    build_process_env_with(
+        req,
+        path_var.as_deref(),
+        &win_vars,
+        host_wrapper.as_deref(),
+        host_rustflags.as_deref(),
+        target_os,
+    )
+}
+
 /// Native OS process runner for nodes explicitly opting into `SandboxKind::Process`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ProcessRunner;
@@ -295,20 +540,9 @@ impl SandboxRunner for ProcessRunner {
             }
 
             let mut cmd = Command::new(program);
-            cmd.args(args)
-                .current_dir(&req.workspace_dir)
-                .env_clear()
-                .env("HOME", &req.workspace_dir)
-                .env("TMPDIR", &req.workspace_dir)
-                .env("TEMP", &req.workspace_dir)
-                .env("TMP", &req.workspace_dir);
-            if let Some(path) = std::env::var_os("PATH") {
-                cmd.env("PATH", path);
-            }
-            for (k, v) in &req.env {
-                if !k.is_empty() && !k.contains('=') && !k.contains('\0') {
-                    cmd.env(k, v);
-                }
+            cmd.args(args).current_dir(&req.workspace_dir).env_clear();
+            for (k, v) in build_process_env(&req) {
+                cmd.env(k, v);
             }
             cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
@@ -671,6 +905,7 @@ mod tests {
             memory_bytes: 128 * 1024 * 1024,
             max_scratch_bytes: 10 * 1024 * 1024,
             timeout: Duration::from_secs(10),
+            ..RunJobRequest::default()
         };
 
         let outcome = runner.run_shard(req, tx, cancel_rx).await.expect("run");
@@ -703,6 +938,7 @@ mod tests {
             memory_bytes: 128 * 1024 * 1024,
             max_scratch_bytes: 10 * 1024 * 1024,
             timeout: Duration::from_secs(30),
+            ..RunJobRequest::default()
         };
 
         let outcome = runner.run_shard(req, tx, cancel_rx).await.expect("run");
@@ -752,6 +988,7 @@ mod tests {
                 memory_bytes: 128 * 1024 * 1024,
                 max_scratch_bytes: 10 * 1024 * 1024,
                 timeout: Duration::from_secs(10),
+                ..RunJobRequest::default()
             };
             let err = runner
                 .run_shard(req, tx, cancel_rx.clone())
@@ -788,6 +1025,7 @@ mod tests {
             memory_bytes: 128 * 1024 * 1024,
             max_scratch_bytes: 10 * 1024 * 1024,
             timeout: Duration::from_secs(5),
+            ..RunJobRequest::default()
         };
         let err = runner
             .run_shard(req, tx, cancel_rx)
@@ -795,5 +1033,127 @@ mod tests {
             .expect_err("must reject Process under Container ceiling");
         assert!(matches!(err, NodeError::Runner(_)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn container_args_include_warm_cache_mounts_ro_flag_and_strip_windows_unc() {
+        let req = RunJobRequest {
+            job_id: "j1".into(),
+            shard_id: "s1".into(),
+            lease_id: 2,
+            image: Some("rust:1.86-slim".into()),
+            command: vec!["cargo".into(), "test".into()],
+            env: vec![("CUSTOM".into(), "val".into())],
+            cache_mounts: vec![
+                WarmCacheMount {
+                    host_dir: PathBuf::from(r"\\?\C:\data\warm_caches\aaa"),
+                    container_path: "/cache/cargo-target".into(),
+                    env_var: Some("CARGO_TARGET_DIR".into()),
+                    ecosystem: CacheEcosystem::Rust,
+                    read_only: false,
+                },
+                WarmCacheMount {
+                    host_dir: PathBuf::from("/var/cache/pnpm"),
+                    container_path: "/cache/pnpm-store".into(),
+                    env_var: Some("PNPM_STORE_DIR".into()),
+                    ecosystem: CacheEcosystem::Node,
+                    read_only: true,
+                },
+            ],
+            workspace_dir: PathBuf::from(r"\\?\C:\ws\shard"),
+            sandbox: SandboxKind::Container,
+            ..RunJobRequest::default()
+        };
+        let args = build_container_args(&req, "rust:1.86-slim", "orbyn-test").expect("args");
+        assert!(args.contains(&r"C:\ws\shard:/workspace".to_owned()));
+        assert!(args.contains(&r"C:\data\warm_caches\aaa:/cache/cargo-target".to_owned()));
+        assert!(args.contains(&"/var/cache/pnpm:/cache/pnpm-store:ro".to_owned()));
+        assert!(args.contains(&"CARGO_TARGET_DIR=/cache/cargo-target".to_owned()));
+        assert!(args.contains(&"PNPM_STORE_DIR=/cache/pnpm-store".to_owned()));
+        assert!(args.contains(&"CUSTOM=val".to_owned()));
+    }
+
+    #[test]
+    fn process_env_preserves_windows_vars_injects_warm_caches_and_probes_rust_tools() {
+        let tool_dir = std::env::temp_dir().join(format!("orbyn-proc-env-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tool_dir).expect("mkdir");
+        std::fs::write(tool_dir.join("sccache"), b"").expect("sccache");
+        std::fs::write(tool_dir.join("mold"), b"").expect("mold");
+
+        let req = RunJobRequest {
+            command: vec!["cargo".into(), "test".into()],
+            cache_mounts: vec![WarmCacheMount {
+                host_dir: PathBuf::from("/warm/target"),
+                container_path: "/cache/cargo-target".into(),
+                env_var: Some("CARGO_TARGET_DIR".into()),
+                ecosystem: CacheEcosystem::Rust,
+                read_only: false,
+            }],
+            workspace_dir: PathBuf::from("/ws/s1"),
+            sandbox: SandboxKind::Process,
+            ..RunJobRequest::default()
+        };
+
+        let env = build_process_env_with(
+            &req,
+            Some(tool_dir.as_os_str()),
+            &[
+                ("SystemRoot", Some(OsStr::new(r"C:\Windows"))),
+                ("COMSPEC", Some(OsStr::new(r"C:\Windows\System32\cmd.exe"))),
+                ("PATHEXT", Some(OsStr::new(".COM;.EXE;.BAT;.CMD"))),
+                ("WINDIR", Some(OsStr::new(r"C:\Windows"))),
+            ],
+            None,
+            None,
+            "windows",
+        );
+        let map: std::collections::HashMap<String, String> = env
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            map.get("SystemRoot").map(String::as_str),
+            Some(r"C:\Windows")
+        );
+        assert_eq!(
+            map.get("COMSPEC").map(String::as_str),
+            Some(r"C:\Windows\System32\cmd.exe")
+        );
+        assert_eq!(
+            map.get("PATHEXT").map(String::as_str),
+            Some(".COM;.EXE;.BAT;.CMD")
+        );
+        assert_eq!(map.get("WINDIR").map(String::as_str), Some(r"C:\Windows"));
+        assert_eq!(
+            map.get("CARGO_TARGET_DIR").map(String::as_str),
+            Some("/warm/target")
+        );
+
+        let linux_env =
+            build_process_env_with(&req, Some(tool_dir.as_os_str()), &[], None, None, "linux");
+        let linux_map: std::collections::HashMap<String, String> = linux_env
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            linux_map.get("RUSTC_WRAPPER").map(String::as_str),
+            Some("sccache")
+        );
+        assert_eq!(
+            linux_map.get("RUSTFLAGS").map(String::as_str),
+            Some("-C link-arg=-fuse-ld=mold")
+        );
+
+        let _ = std::fs::remove_dir_all(&tool_dir);
     }
 }

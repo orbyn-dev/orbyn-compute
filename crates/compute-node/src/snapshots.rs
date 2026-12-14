@@ -273,8 +273,14 @@ fn evict_lru_workspaces(doc: &mut SnapshotStoreFile) {
 
 fn compute_inventory_digest(inv: &AffectedWorkspaceInventory) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"orbyn/affected-inventory/v1\0");
-    hasher.update(&[u8::from(inv.has_root_cargo_toml)]);
+    hasher.update(b"orbyn/affected-inventory/v2\0");
+    hasher.update(&[
+        u8::from(inv.has_root_cargo_toml),
+        u8::from(inv.has_root_tsgo),
+        u8::from(inv.has_root_eslint),
+        inv.js_package_manager as u8,
+        inv.python_runner as u8,
+    ]);
 
     let mut cargo: Vec<(&str, &str, &str, bool, bool)> = inv
         .cargo_crates
@@ -299,7 +305,7 @@ fn compute_inventory_digest(inv: &AffectedWorkspaceInventory) -> String {
         hasher.update(&[u8::from(is_bin), u8::from(is_lib)]);
     }
 
-    let mut vitest: Vec<(&str, &str, &str, bool)> = inv
+    let mut vitest: Vec<(&str, &str, &str, bool, bool, bool)> = inv
         .vitest_projects
         .iter()
         .map(|v| {
@@ -308,17 +314,33 @@ fn compute_inventory_digest(inv: &AffectedWorkspaceInventory) -> String {
                 v.dir.as_str(),
                 v.package_json_path.as_str(),
                 v.has_tsc,
+                v.has_tsgo,
+                v.has_eslint,
             )
         })
         .collect();
     vitest.sort_unstable();
     hasher.update(&(vitest.len() as u64).to_le_bytes());
-    for (name, dir, pkg, has_tsc) in vitest {
+    for (name, dir, pkg, has_tsc, has_tsgo, has_eslint) in vitest {
         for s in [name, dir, pkg] {
             hasher.update(&(s.len() as u64).to_le_bytes());
             hasher.update(s.as_bytes());
         }
-        hasher.update(&[u8::from(has_tsc)]);
+        hasher.update(&[u8::from(has_tsc), u8::from(has_tsgo), u8::from(has_eslint)]);
+    }
+
+    let mut playwright: Vec<(&str, &str, &str)> = inv
+        .playwright_projects
+        .iter()
+        .map(|p| (p.name.as_str(), p.dir.as_str(), p.config_path.as_str()))
+        .collect();
+    playwright.sort_unstable();
+    hasher.update(&(playwright.len() as u64).to_le_bytes());
+    for (name, dir, cfg) in playwright {
+        for s in [name, dir, cfg] {
+            hasher.update(&(s.len() as u64).to_le_bytes());
+            hasher.update(s.as_bytes());
+        }
     }
 
     let mut pytest: Vec<(&str, &str)> = inv
@@ -330,6 +352,20 @@ fn compute_inventory_digest(inv: &AffectedWorkspaceInventory) -> String {
     hasher.update(&(pytest.len() as u64).to_le_bytes());
     for (name, dir) in pytest {
         for s in [name, dir] {
+            hasher.update(&(s.len() as u64).to_le_bytes());
+            hasher.update(s.as_bytes());
+        }
+    }
+
+    let mut go: Vec<(&str, &str, &str)> = inv
+        .go_modules
+        .iter()
+        .map(|m| (m.name.as_str(), m.dir.as_str(), m.go_mod_path.as_str()))
+        .collect();
+    go.sort_unstable();
+    hasher.update(&(go.len() as u64).to_le_bytes());
+    for (name, dir, go_mod) in go {
+        for s in [name, dir, go_mod] {
             hasher.update(&(s.len() as u64).to_le_bytes());
             hasher.update(s.as_bytes());
         }

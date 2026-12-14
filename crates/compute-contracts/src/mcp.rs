@@ -98,6 +98,14 @@ pub struct AffectedTarget {
     /// Optional Cargo feature flags passed to the command.
     #[serde(default)]
     pub features: Vec<String>,
+    /// Optional zero-based shard index when an affected target is split across shards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub shard_index: Option<u32>,
+    /// Optional total shard count when an affected target is split across shards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub shard_count: Option<u32>,
 }
 
 /// Structured result returned by `orbyn-compute test --affected` and `compute_affected_tests`.

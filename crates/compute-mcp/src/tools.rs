@@ -10,15 +10,26 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use chrono::{DateTime, Utc};
 use compute_contracts::{
-    DeviceRole, FailurePolicy, JobKind, JobPriority, JobSpec, JobState, JobStatusResponse,
-    JobSummaryView, McpTaskHandle, McpTaskStatus, QueueStatusResponse, RegisteredNode, RetryPolicy,
-    SandboxKind, ShardConstraints, ShardEdge, ShardSpec, SyncStats, TelemetryCacheTiers,
-    TelemetryFailureItem, TelemetryNodeSummary, TelemetrySummary,
+    AffectedTarget, CacheMountPolicy, DeviceRole, FailurePolicy, JobKind, JobPriority, JobSpec,
+    JobState, JobStatusResponse, JobSummaryView, McpTaskHandle, McpTaskStatus, PresetCategory,
+    QueueStatusResponse, RegisteredNode, RetryPolicy, SandboxKind, ShardConstraints, ShardEdge,
+    ShardSpec, SyncStats, TelemetryCacheTiers, TelemetryFailureItem, TelemetryNodeSummary,
+    TelemetrySummary,
+};
+use compute_core::cache_policy::{
+    cache_policy_for_preset, default_mounts_for_ecosystems, detect_cache_ecosystems_from_command,
+    normalize_and_validate_policy, normalize_scope_key,
 };
 use compute_core::dag::DagPlan;
 use compute_core::scheduler::{AdmissionError, admit_job, order_shards_lpt, select_node};
+use compute_core::workflows::{
+    WorkloadPreset, find_workload_preset, plan_generic_shards, validate_container_image_name,
+    validate_shard_count, workload_preset_views, workload_presets,
+};
 use compute_crypto::{JobKey, ManifestInputFile, SealedPayload, validate_relative_path};
+use compute_node::affected::AffectedRunExtendedOptions;
 use compute_node::client::FileJobKeyStore;
+use compute_node::client_ops::detect_default_cache_policy;
 use compute_node::worker::{
     EncryptedShardCommand, download_and_verify_artifacts_with_keys, is_no_capable_node_error,
     prepare_and_submit_with_v1_fallback, unwrap_envelope,
@@ -183,6 +194,30 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         }
     });
 
+    let cache_mount_schema = json!({
+        "type": "object",
+        "required": ["key", "container_path"],
+        "properties": {
+            "key": { "type": "string" },
+            "ecosystem": { "type": "string", "enum": ["rust", "node", "python", "go", "cxx", "custom"] },
+            "container_path": { "type": "string" },
+            "env_var": { "type": "string" },
+            "mode": { "type": "string", "enum": ["read-write", "read-only", "warm-once"] }
+        }
+    });
+
+    let cache_policy_schema = json!({
+        "type": "object",
+        "properties": {
+            "enabled": { "type": "boolean" },
+            "scope_key": { "type": "string" },
+            "toolchain_tag": { "type": "string" },
+            "mounts": { "type": "array", "items": cache_mount_schema },
+            "read_only": { "type": "boolean" },
+            "max_cache_bytes": { "type": "integer", "minimum": 0 }
+        }
+    });
+
     let shard_input_schema = json!({
         "type": "object",
         "required": ["id", "command"],
@@ -194,6 +229,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             "estimated_ms": { "type": "integer", "minimum": 0 },
             "max_attempts": { "type": "integer", "minimum": 1 },
             "use_action_cache": { "type": "boolean" },
+            "cache_policy": cache_policy_schema,
+            "no_warm_cache": { "type": "boolean" },
             "constraints": constraints_schema
         }
     });
@@ -202,6 +239,26 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "compute_nodes".into(),
             description: "List registered compute nodes, roles, live statuses, capabilities, and clamped budgets.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "compute_presets".into(),
+            description: "List curated build/test and AI batch workload presets (images, default commands, recommended shards, and warm cache ecosystems).".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "category": { "type": "string", "enum": ["build-test", "ai-batch"] }
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "compute_cache_status".into(),
+            description: "Inspect local CAS and persistent warm-cache usage (`warm_cache_bytes`, `warm_cache_entries`, `warm_cache_pinned`) and host disk pressure.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {},
@@ -255,12 +312,13 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "compute_run".into(),
-            description: "Encrypt workspace/command, upload missing <=8 MiB CAS chunks, and submit an asynchronous single-shard remote compute job (returns MCP Task handle).".into(),
+            description: "Encrypt workspace/command, upload missing <=8 MiB CAS chunks, and submit an asynchronous single- or multi-shard remote compute job (returns MCP Task handle).".into(),
             input_schema: json!({
                 "type": "object",
-                "required": ["command"],
                 "properties": {
                     "command": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+                    "preset": { "type": "string" },
+                    "shards": { "type": "integer", "minimum": 1, "maximum": 64 },
                     "image": { "type": "string" },
                     "env": { "type": "object", "additionalProperties": { "type": "string" } },
                     "sync_root": { "type": "string" },
@@ -269,7 +327,9 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "retry_policy": { "type": "string", "enum": ["idempotent", "at_most_once"] },
                     "queue_timeout_secs": { "type": "integer", "minimum": 0 },
                     "idempotency_key": { "type": "string" },
-                    "use_action_cache": { "type": "boolean" }
+                    "use_action_cache": { "type": "boolean" },
+                    "cache_policy": cache_policy_schema,
+                    "no_warm_cache": { "type": "boolean" }
                 }
             }),
         },
@@ -281,6 +341,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "required": ["shards"],
                 "properties": {
                     "shards": { "type": "array", "items": shard_input_schema, "minItems": 1 },
+                    "preset": { "type": "string" },
                     "sync_root": { "type": "string" },
                     "constraints": constraints_schema,
                     "priority": { "type": "string", "enum": ["background", "batch", "interactive"] },
@@ -288,7 +349,9 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "retry_policy": { "type": "string", "enum": ["idempotent", "at_most_once"] },
                     "queue_timeout_secs": { "type": "integer", "minimum": 0 },
                     "idempotency_key": { "type": "string" },
-                    "use_action_cache": { "type": "boolean" }
+                    "use_action_cache": { "type": "boolean" },
+                    "cache_policy": cache_policy_schema,
+                    "no_warm_cache": { "type": "boolean" }
                 }
             }),
         },
@@ -308,6 +371,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                             "child_shard_id": { "type": "string" }
                         }
                     }},
+                    "preset": { "type": "string" },
                     "sync_root": { "type": "string" },
                     "constraints": constraints_schema,
                     "priority": { "type": "string", "enum": ["background", "batch", "interactive"] },
@@ -315,7 +379,9 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "retry_policy": { "type": "string", "enum": ["idempotent", "at_most_once"] },
                     "queue_timeout_secs": { "type": "integer", "minimum": 0 },
                     "idempotency_key": { "type": "string" },
-                    "use_action_cache": { "type": "boolean" }
+                    "use_action_cache": { "type": "boolean" },
+                    "cache_policy": cache_policy_schema,
+                    "no_warm_cache": { "type": "boolean" }
                 }
             }),
         },
@@ -367,20 +433,50 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "compute_affected_tests".into(),
-            description: "Discover git changes against base_ref, plan affected targets across mixed toolchains (Cargo, Vitest, Pytest), and submit a non-blocking fan-out test job (or dry_run plan).".into(),
+            description: "Discover git changes against base_ref, plan affected targets across mixed toolchains (Cargo/Nextest, Vitest/tsc/tsgo/ESLint, Playwright, Pytest, Go), and submit a non-blocking fan-out test job (or dry_run plan).".into(),
             input_schema: json!({
                 "type": "object",
                 "required": ["sync_root"],
                 "properties": {
                     "sync_root": { "type": "string" },
                     "base_ref": { "type": "string", "default": "origin/main" },
-                    "runner": { "type": "string", "enum": ["auto", "cargo", "vitest", "pytest"], "default": "auto" },
+                    "runner": {
+                        "type": "string",
+                        "enum": [
+                            "auto",
+                            "cargo",
+                            "cargo-nextest",
+                            "vitest",
+                            "web",
+                            "tsc",
+                            "tsgo",
+                            "eslint",
+                            "playwright",
+                            "pytest",
+                            "go",
+                            "go-test"
+                        ],
+                        "default": "auto"
+                    },
                     "features": { "type": "array", "items": { "type": "string" } },
                     "include_clippy": { "type": "boolean", "default": false },
+                    "clippy": { "type": "boolean", "default": false },
+                    "use_nextest": { "type": "boolean", "default": false },
+                    "check_only": { "type": "boolean", "default": false },
+                    "shards": { "type": "integer", "minimum": 1, "maximum": 64 },
+                    "filter": {
+                        "oneOf": [
+                            { "type": "string" },
+                            { "type": "array", "items": { "type": "string" } }
+                        ]
+                    },
                     "image": { "type": "string" },
                     "priority": { "type": "string", "enum": ["background", "batch", "interactive"] },
                     "dry_run": { "type": "boolean", "default": false },
                     "no_cache": { "type": "boolean", "default": false },
+                    "no_warm_cache": { "type": "boolean" },
+                    "cache_scope": { "type": "string" },
+                    "cache_policy": cache_policy_schema,
                     "timeout_secs": { "type": "integer", "minimum": 10 }
                 }
             }),
@@ -477,7 +573,12 @@ struct PlanShardInput {
 
 #[derive(Deserialize)]
 struct RunInput {
+    #[serde(default)]
     command: Vec<String>,
+    #[serde(default)]
+    preset: Option<String>,
+    #[serde(default)]
+    shards: Option<u32>,
     #[serde(default)]
     image: Option<String>,
     #[serde(default)]
@@ -496,6 +597,10 @@ struct RunInput {
     idempotency_key: Option<String>,
     #[serde(default)]
     use_action_cache: bool,
+    #[serde(default)]
+    cache_policy: Option<CacheMountPolicy>,
+    #[serde(default)]
+    no_warm_cache: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -513,6 +618,10 @@ struct ShardInput {
     #[serde(default)]
     use_action_cache: Option<bool>,
     #[serde(default)]
+    cache_policy: Option<CacheMountPolicy>,
+    #[serde(default)]
+    no_warm_cache: Option<bool>,
+    #[serde(default)]
     constraints: Option<ConstraintsInput>,
 }
 
@@ -524,6 +633,8 @@ fn default_max_attempts() -> u32 {
 struct FanoutInput {
     shards: Vec<ShardInput>,
     #[serde(default)]
+    preset: Option<String>,
+    #[serde(default)]
     sync_root: Option<String>,
     #[serde(default)]
     constraints: Option<ConstraintsInput>,
@@ -539,6 +650,10 @@ struct FanoutInput {
     idempotency_key: Option<String>,
     #[serde(default)]
     use_action_cache: bool,
+    #[serde(default)]
+    cache_policy: Option<CacheMountPolicy>,
+    #[serde(default)]
+    no_warm_cache: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -546,6 +661,8 @@ struct DagInput {
     shards: Vec<ShardInput>,
     edges: Vec<ShardEdge>,
     #[serde(default)]
+    preset: Option<String>,
+    #[serde(default)]
     sync_root: Option<String>,
     #[serde(default)]
     constraints: Option<ConstraintsInput>,
@@ -561,6 +678,10 @@ struct DagInput {
     idempotency_key: Option<String>,
     #[serde(default)]
     use_action_cache: bool,
+    #[serde(default)]
+    cache_policy: Option<CacheMountPolicy>,
+    #[serde(default)]
+    no_warm_cache: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -587,9 +708,41 @@ struct TelemetrySummaryInput {
     window_secs: Option<u64>,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct PresetsInput {
+    category: Option<PresetCategory>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct EmptyInput {}
+
 pub async fn handle_compute_nodes(backend: &dyn McpHubBackend) -> Result<Value, McpError> {
     let nodes = backend.list_nodes().await?;
     Ok(serde_json::to_value(nodes)?)
+}
+
+/// Handles `compute_presets`, returning curated [`WorkloadPresetView`] entries optionally filtered by category.
+pub async fn handle_compute_presets(args: Value) -> Result<Value, McpError> {
+    let input: PresetsInput =
+        serde_json::from_value(args).map_err(|e| McpError::InvalidParams(e.to_string()))?;
+    let mut presets = workload_preset_views();
+    if let Some(cat) = input.category {
+        presets.retain(|p| p.category == cat);
+    }
+    Ok(json!({ "presets": presets }))
+}
+
+/// Handles `compute_cache_status`, exposing local CAS and persistent warm-cache metrics.
+pub async fn handle_compute_cache_status(
+    backend: &dyn McpHubBackend,
+    args: Value,
+) -> Result<Value, McpError> {
+    let _: EmptyInput =
+        serde_json::from_value(args).map_err(|e| McpError::InvalidParams(e.to_string()))?;
+    let status = backend.local_cache_status().await?;
+    serde_json::to_value(status).map_err(|e| McpError::Internal(e.to_string()))
 }
 
 fn round_metric(value: f64, decimals: i32) -> f64 {
@@ -916,6 +1069,159 @@ pub async fn handle_compute_plan(
     }
 }
 
+fn resolve_preset_opt(preset: Option<&str>) -> Result<Option<&'static WorkloadPreset>, McpError> {
+    let Some(raw) = preset.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    find_workload_preset(raw).map(Some).ok_or_else(|| {
+        let valid: Vec<&str> = workload_presets().iter().map(|p| p.id).collect();
+        McpError::InvalidParams(format!(
+            "unknown preset `{raw}`; available presets: {}",
+            valid.join(", ")
+        ))
+    })
+}
+
+fn split_command_template(raw: &str) -> Result<Vec<String>, McpError> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = raw.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            Some('"') => match ch {
+                '"' => quote = None,
+                '\\' => {
+                    if let Some(&next) = chars.peek()
+                        && matches!(next, '"' | '\\' | '$' | '`')
+                    {
+                        let _ = chars.next();
+                        current.push(next);
+                    } else {
+                        current.push('\\');
+                    }
+                }
+                _ => current.push(ch),
+            },
+            Some(_) => unreachable!(),
+            None => match ch {
+                '\'' | '"' => {
+                    in_token = true;
+                    quote = Some(ch);
+                }
+                '\\' => {
+                    in_token = true;
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    } else {
+                        return Err(McpError::InvalidParams(
+                            "trailing backslash in command".into(),
+                        ));
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if in_token {
+                        words.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                }
+                c => {
+                    in_token = true;
+                    current.push(c);
+                }
+            },
+        }
+    }
+    if quote.is_some() {
+        return Err(McpError::InvalidParams("unclosed quote in command".into()));
+    }
+    if in_token {
+        words.push(current);
+    }
+    Ok(words)
+}
+
+fn command_has_shard_placeholders(command: &[String]) -> bool {
+    command.iter().any(|tok| {
+        tok.contains("{shard_index}")
+            || tok.contains("{shard_zero_index}")
+            || tok.contains("{shard_count}")
+    })
+}
+
+fn sync_root_scope_key(sync_root: Option<&str>) -> Option<String> {
+    sync_root
+        .and_then(|s| Path::new(s).file_name())
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_scope_key)
+}
+
+fn resolve_mcp_cache_policy(
+    explicit: Option<CacheMountPolicy>,
+    no_warm_cache: Option<bool>,
+    preset: Option<&WorkloadPreset>,
+    command: &[String],
+    sync_root: Option<&str>,
+) -> Result<Option<CacheMountPolicy>, McpError> {
+    let validated_explicit = match explicit {
+        Some(pol) => Some(
+            normalize_and_validate_policy(&pol)
+                .map_err(|e| McpError::InvalidParams(e.to_string()))?,
+        ),
+        None => None,
+    };
+
+    if no_warm_cache == Some(true) {
+        return Ok(Some(CacheMountPolicy {
+            enabled: false,
+            ..CacheMountPolicy::default()
+        }));
+    }
+
+    if let Some(mut pol) = validated_explicit {
+        if pol.enabled && pol.mounts.is_empty() {
+            let ecosystems = if let Some(p) = preset
+                && !p.cache_ecosystems.is_empty()
+            {
+                p.cache_ecosystems.to_vec()
+            } else {
+                detect_cache_ecosystems_from_command(command)
+            };
+            if !ecosystems.is_empty() {
+                let mut mounts = default_mounts_for_ecosystems(&ecosystems);
+                if pol.read_only {
+                    for m in &mut mounts {
+                        m.mode = compute_contracts::CacheMode::ReadOnly;
+                    }
+                }
+                pol.mounts = mounts;
+                pol = normalize_and_validate_policy(&pol)
+                    .map_err(|e| McpError::InvalidParams(e.to_string()))?;
+            }
+        }
+        return Ok(Some(pol));
+    }
+
+    if let Some(p) = preset {
+        let scope = sync_root_scope_key(sync_root);
+        return cache_policy_for_preset(p.id, scope.as_deref(), None, false)
+            .map_err(|e| McpError::InvalidParams(e.to_string()));
+    }
+
+    Ok(None)
+}
+
 pub async fn handle_compute_run(
     backend: &dyn McpHubBackend,
     key_store: &JobKeyStore,
@@ -924,49 +1230,149 @@ pub async fn handle_compute_run(
 ) -> Result<(McpTaskHandle, usize), McpError> {
     let input: RunInput =
         serde_json::from_value(args).map_err(|e| McpError::InvalidParams(e.to_string()))?;
-    if input.command.is_empty() {
+    let preset = resolve_preset_opt(input.preset.as_deref())?;
+
+    let requested_shards = input
+        .shards
+        .or_else(|| preset.map(|p| p.recommended_shards))
+        .unwrap_or(1);
+    validate_shard_count(requested_shards as usize)
+        .map_err(|e| McpError::InvalidParams(e.to_string()))?;
+
+    let command: Vec<String> = if !input.command.is_empty() {
+        input.command
+    } else if let Some(p) = preset {
+        if requested_shards > 1
+            && (p.command_template.contains("{shard_index}")
+                || p.command_template.contains("{shard_zero_index}"))
+        {
+            split_command_template(p.command_template)?
+        } else {
+            p.default_command.iter().map(|s| (*s).to_owned()).collect()
+        }
+    } else {
         return Err(McpError::InvalidParams(
-            "command must contain at least one argument".into(),
+            "command or preset is required".into(),
+        ));
+    };
+    if command.is_empty() || command[0].trim().is_empty() {
+        return Err(McpError::InvalidParams(
+            "command must contain at least one non-empty argument".into(),
         ));
     }
 
-    let c = input
+    let image = input
+        .image
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| preset.map(|p| p.image.to_owned()));
+    if let Some(ref img) = image {
+        validate_container_image_name(img).map_err(|e| McpError::InvalidParams(e.to_string()))?;
+    }
+
+    let mut c = input
         .constraints
         .map(|ci| ci.into_shard_constraints(&ShardConstraints::default()))
         .unwrap_or_default();
-    let shard_id = "shard-0".to_owned();
-    let shard = ShardSpec {
-        shard_id: shard_id.clone(),
-        shard_index: 0,
-        use_action_cache: input.use_action_cache,
-        constraints: c,
-        ..ShardSpec::default()
-    };
-    let mut env_pairs: Vec<(String, String)> = input.env.into_iter().collect();
-    env_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    if let Some(p) = preset {
+        if p.requires_gpu {
+            c.gpu_required = true;
+        }
+        if c.gpu_required && c.min_vram_bytes == 0 && p.min_vram_bytes > 0 {
+            c.min_vram_bytes = p.min_vram_bytes;
+        }
+    }
 
-    let cmds = HashMap::from([(
-        shard_id,
-        EncryptedShardCommand {
-            image: input.image,
-            command: input.command,
-            env: env_pairs,
-            ..EncryptedShardCommand::default()
-        },
-    )]);
+    let cache_policy = resolve_mcp_cache_policy(
+        input.cache_policy,
+        input.no_warm_cache,
+        preset,
+        &command,
+        input.sync_root.as_deref(),
+    )?;
+
+    let (kind, shards, cmds) = if requested_shards > 1 || command_has_shard_placeholders(&command) {
+        let plan = plan_generic_shards(
+            &command,
+            requested_shards as usize,
+            image.as_deref(),
+            input.use_action_cache,
+        )
+        .map_err(|e| McpError::InvalidParams(e.to_string()))?;
+        let kind = if plan.shards.len() > 1 {
+            JobKind::Fanout
+        } else {
+            JobKind::Single
+        };
+        let mut shards = Vec::with_capacity(plan.shards.len());
+        let mut cmds = HashMap::with_capacity(plan.shards.len());
+        for s in plan.shards {
+            let mut merged_env = input.env.clone();
+            for (k, v) in s.env {
+                merged_env.insert(k, v);
+            }
+            let mut env_pairs: Vec<(String, String)> = merged_env.into_iter().collect();
+            env_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+
+            shards.push(ShardSpec {
+                shard_id: s.shard_id.clone(),
+                shard_index: s.shard_index,
+                estimated_ms: s.estimated_ms,
+                use_action_cache: s.use_action_cache,
+                constraints: c.clone(),
+                ..ShardSpec::default()
+            });
+            cmds.insert(
+                s.shard_id,
+                EncryptedShardCommand {
+                    image: Some(s.image),
+                    command: s.command,
+                    env: env_pairs,
+                    sparse_paths: Vec::new(),
+                    cache_policy: cache_policy.clone(),
+                },
+            );
+        }
+        (kind, shards, cmds)
+    } else {
+        let shard_id = "shard-0".to_owned();
+        let shard = ShardSpec {
+            shard_id: shard_id.clone(),
+            shard_index: 0,
+            use_action_cache: input.use_action_cache,
+            constraints: c,
+            ..ShardSpec::default()
+        };
+        let mut env_pairs: Vec<(String, String)> = input.env.into_iter().collect();
+        env_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let cmds = HashMap::from([(
+            shard_id,
+            EncryptedShardCommand {
+                image,
+                command,
+                env: env_pairs,
+                sparse_paths: Vec::new(),
+                cache_policy,
+            },
+        )]);
+        (JobKind::Single, vec![shard], cmds)
+    };
 
     submit_prepared_job(
         backend,
         key_store,
         tasks,
-        JobKind::Single,
+        kind,
         input.priority.unwrap_or(JobPriority::Interactive),
         input.retry_policy.unwrap_or(RetryPolicy::Idempotent),
         FailurePolicy::FailFast,
         input.queue_timeout_secs.unwrap_or(60),
         input.idempotency_key,
         input.sync_root.as_deref(),
-        vec![shard],
+        shards,
         Vec::new(),
         cmds,
     )
@@ -981,12 +1387,34 @@ pub async fn handle_compute_fanout(
 ) -> Result<(McpTaskHandle, usize), McpError> {
     let input: FanoutInput =
         serde_json::from_value(args).map_err(|e| McpError::InvalidParams(e.to_string()))?;
-    let default_c = input
+    let preset = resolve_preset_opt(input.preset.as_deref())?;
+    let mut default_c = input
         .constraints
         .map(|c| c.into_shard_constraints(&ShardConstraints::default()))
         .unwrap_or_default();
-    let (shards, cmds) =
-        build_shard_specs_and_cmds(input.shards, &default_c, input.use_action_cache)?;
+    if let Some(p) = preset {
+        if p.requires_gpu {
+            default_c.gpu_required = true;
+        }
+        if default_c.gpu_required && default_c.min_vram_bytes == 0 && p.min_vram_bytes > 0 {
+            default_c.min_vram_bytes = p.min_vram_bytes;
+        }
+    }
+    let job_cache_policy = resolve_mcp_cache_policy(
+        input.cache_policy,
+        input.no_warm_cache,
+        preset,
+        &[],
+        input.sync_root.as_deref(),
+    )?;
+    let (shards, cmds) = build_shard_specs_and_cmds(
+        input.shards,
+        &default_c,
+        input.use_action_cache,
+        preset.map(|p| p.image),
+        job_cache_policy.as_ref(),
+        input.sync_root.as_deref(),
+    )?;
 
     submit_prepared_job(
         backend,
@@ -1014,12 +1442,34 @@ pub async fn handle_compute_dag(
 ) -> Result<(McpTaskHandle, usize), McpError> {
     let input: DagInput =
         serde_json::from_value(args).map_err(|e| McpError::InvalidParams(e.to_string()))?;
-    let default_c = input
+    let preset = resolve_preset_opt(input.preset.as_deref())?;
+    let mut default_c = input
         .constraints
         .map(|c| c.into_shard_constraints(&ShardConstraints::default()))
         .unwrap_or_default();
-    let (shards, cmds) =
-        build_shard_specs_and_cmds(input.shards, &default_c, input.use_action_cache)?;
+    if let Some(p) = preset {
+        if p.requires_gpu {
+            default_c.gpu_required = true;
+        }
+        if default_c.gpu_required && default_c.min_vram_bytes == 0 && p.min_vram_bytes > 0 {
+            default_c.min_vram_bytes = p.min_vram_bytes;
+        }
+    }
+    let job_cache_policy = resolve_mcp_cache_policy(
+        input.cache_policy,
+        input.no_warm_cache,
+        preset,
+        &[],
+        input.sync_root.as_deref(),
+    )?;
+    let (shards, cmds) = build_shard_specs_and_cmds(
+        input.shards,
+        &default_c,
+        input.use_action_cache,
+        preset.map(|p| p.image),
+        job_cache_policy.as_ref(),
+        input.sync_root.as_deref(),
+    )?;
 
     // Validate DAG structure before sealing/uploading any CAS chunks.
     let _ = DagPlan::build(&shards, &input.edges)?;
@@ -1046,6 +1496,9 @@ fn build_shard_specs_and_cmds(
     inputs: Vec<ShardInput>,
     default_c: &ShardConstraints,
     default_use_action_cache: bool,
+    default_image: Option<&str>,
+    job_cache_policy: Option<&CacheMountPolicy>,
+    sync_root: Option<&str>,
 ) -> Result<(Vec<ShardSpec>, HashMap<String, EncryptedShardCommand>), McpError> {
     if inputs.is_empty() {
         return Err(McpError::InvalidParams(
@@ -1070,6 +1523,28 @@ fn build_shard_specs_and_cmds(
                 item.id
             )));
         }
+        let image = item
+            .image
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| default_image.map(str::to_owned));
+        if let Some(ref img) = image {
+            validate_container_image_name(img)
+                .map_err(|e| McpError::InvalidParams(e.to_string()))?;
+        }
+        let shard_cache_policy = if item.cache_policy.is_some() || item.no_warm_cache.is_some() {
+            resolve_mcp_cache_policy(
+                item.cache_policy,
+                item.no_warm_cache,
+                None,
+                &item.command,
+                sync_root,
+            )?
+        } else {
+            job_cache_policy.cloned()
+        };
         let c = item
             .constraints
             .map(|ci| ci.into_shard_constraints(default_c))
@@ -1079,10 +1554,11 @@ fn build_shard_specs_and_cmds(
         cmds.insert(
             item.id.clone(),
             EncryptedShardCommand {
-                image: item.image,
+                image,
                 command: item.command,
                 env: env_pairs,
-                ..EncryptedShardCommand::default()
+                sparse_paths: Vec::new(),
+                cache_policy: shard_cache_policy,
             },
         );
         shards.push(ShardSpec {
@@ -1144,6 +1620,27 @@ async fn submit_prepared_job(
             data: bytes,
         })
         .collect();
+    let file_paths: Vec<String> = synced.iter().map(|(path, _, _)| path.clone()).collect();
+    let default_scope = sync_root
+        .and_then(|s| Path::new(s).file_name())
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&identity.account_id);
+
+    let mut cmds = cmds;
+    if sync_root.is_some() {
+        for (shard_id, cmd) in &mut cmds {
+            let constraint_disabled = shards
+                .iter()
+                .find(|s| &s.shard_id == shard_id)
+                .and_then(|s| s.constraints.cache_policy.as_ref())
+                .is_some_and(|p| !p.enabled);
+            if cmd.cache_policy.is_none() && !constraint_disabled {
+                cmd.cache_policy =
+                    detect_default_cache_policy(&file_paths, &cmd.command, default_scope);
+            }
+        }
+    }
 
     let job_id = format!("job_{}", Uuid::now_v7());
     let job = JobSpec {
@@ -1486,6 +1983,13 @@ fn collect_sync_dir(
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum StringOrVec {
+    One(String),
+    Many(Vec<String>),
+}
+
+#[derive(Deserialize)]
 struct AffectedTestsInput {
     sync_root: String,
     #[serde(default = "default_base_ref")]
@@ -1497,6 +2001,16 @@ struct AffectedTestsInput {
     #[serde(default)]
     include_clippy: bool,
     #[serde(default)]
+    clippy: bool,
+    #[serde(default)]
+    use_nextest: bool,
+    #[serde(default)]
+    check_only: bool,
+    #[serde(default)]
+    shards: Option<u32>,
+    #[serde(default)]
+    filter: Option<StringOrVec>,
+    #[serde(default)]
     image: Option<String>,
     #[serde(default)]
     priority: Option<JobPriority>,
@@ -1504,6 +2018,12 @@ struct AffectedTestsInput {
     dry_run: bool,
     #[serde(default)]
     no_cache: bool,
+    #[serde(default)]
+    no_warm_cache: Option<bool>,
+    #[serde(default)]
+    cache_scope: Option<String>,
+    #[serde(default)]
+    cache_policy: Option<CacheMountPolicy>,
     #[serde(default)]
     timeout_secs: Option<u64>,
 }
@@ -1550,6 +2070,105 @@ fn default_bisect_skip_codes() -> Vec<i32> {
     vec![125]
 }
 
+fn parse_mcp_filter_tokens(raw: Option<StringOrVec>) -> Result<Vec<String>, McpError> {
+    let Some(val) = raw else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    match val {
+        StringOrVec::One(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err(McpError::InvalidParams(
+                    "filter expression cannot be empty".into(),
+                ));
+            }
+            out.extend(split_command_template(trimmed)?);
+        }
+        StringOrVec::Many(items) => {
+            for item in items {
+                let trimmed = item.trim();
+                if trimmed.is_empty() {
+                    return Err(McpError::InvalidParams(
+                        "filter expression cannot be empty".into(),
+                    ));
+                }
+                out.extend(split_command_template(trimmed)?);
+            }
+        }
+    }
+    for tok in &out {
+        if tok.is_empty() || tok.chars().any(|c| c.is_control() || c == '\0') {
+            return Err(McpError::InvalidParams(format!(
+                "unsafe filter token `{tok}`"
+            )));
+        }
+    }
+    Ok(out)
+}
+
+fn apply_mcp_filter_to_affected_targets(
+    targets: &mut [AffectedTarget],
+    filter_args: &[String],
+) -> Result<(), McpError> {
+    if filter_args.is_empty() {
+        return Ok(());
+    }
+    for target in targets {
+        if target.target.ends_with(":check") || target.target.ends_with(":clippy") {
+            continue;
+        }
+        match target.runner.as_str() {
+            "cargo" | "cargo-nextest" => {
+                target.command.push("--".to_owned());
+                target.command.extend(filter_args.iter().cloned());
+            }
+            "vitest" => {
+                let expr = filter_args.join(" ");
+                if expr.starts_with('-') {
+                    return Err(McpError::InvalidParams(format!(
+                        "unsafe vitest filter `{expr}`"
+                    )));
+                }
+                target.command.push("-t".to_owned());
+                target.command.push(expr);
+            }
+            "playwright" => {
+                let expr = filter_args.join(" ");
+                if expr.starts_with('-') {
+                    return Err(McpError::InvalidParams(format!(
+                        "unsafe playwright filter `{expr}`"
+                    )));
+                }
+                target.command.push("--grep".to_owned());
+                target.command.push(expr);
+            }
+            "pytest" => {
+                let expr = filter_args.join(" ");
+                if expr.starts_with('-') {
+                    return Err(McpError::InvalidParams(format!(
+                        "unsafe pytest filter `{expr}`"
+                    )));
+                }
+                target.command.push("-k".to_owned());
+                target.command.push(expr);
+            }
+            "go" | "go-test" => {
+                let expr = filter_args.join(" ");
+                if expr.starts_with('-') {
+                    return Err(McpError::InvalidParams(format!(
+                        "unsafe go filter `{expr}`"
+                    )));
+                }
+                target.command.push("-run".to_owned());
+                target.command.push(expr);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Handles `compute_affected_tests` (dry-run planning or non-blocking fan-out submission).
 pub async fn handle_compute_affected_tests(
     backend: &dyn McpHubBackend,
@@ -1560,7 +2179,11 @@ pub async fn handle_compute_affected_tests(
     let input: AffectedTestsInput =
         serde_json::from_value(args).map_err(|e| McpError::InvalidParams(e.to_string()))?;
     if let Some(img) = input.image.as_deref() {
-        compute_core::workflows::validate_container_image_name(img.trim())
+        validate_container_image_name(img.trim())
+            .map_err(|e| McpError::InvalidParams(e.to_string()))?;
+    }
+    if let Some(shards) = input.shards {
+        validate_shard_count(shards as usize)
             .map_err(|e| McpError::InvalidParams(e.to_string()))?;
     }
     if let Some(ts) = input.timeout_secs
@@ -1570,6 +2193,14 @@ pub async fn handle_compute_affected_tests(
             "timeout_secs must be between 10 and 86400".into(),
         ));
     }
+    let validated_cache_policy = match input.cache_policy {
+        Some(pol) => Some(
+            normalize_and_validate_policy(&pol)
+                .map_err(|e| McpError::InvalidParams(e.to_string()))?,
+        ),
+        None => None,
+    };
+    let filter_tokens = parse_mcp_filter_tokens(input.filter)?;
     let sync_root = Path::new(&input.sync_root);
     if !sync_root.is_dir() {
         return Err(McpError::InvalidParams(format!(
@@ -1577,34 +2208,89 @@ pub async fn handle_compute_affected_tests(
             input.sync_root
         )));
     }
+    let include_clippy = input.include_clippy || input.clippy;
+    let runner_is_nextest = input
+        .runner
+        .as_deref()
+        .is_some_and(|r| r.trim().eq_ignore_ascii_case("cargo-nextest"));
+    let nextest_available = if input.use_nextest || runner_is_nextest {
+        Some(true)
+    } else {
+        None
+    };
+
     let cfg = compute_node::affected::AffectedRunConfig {
         base_ref: input.base_ref,
         runner_filter: input.runner,
         features: input.features,
-        include_clippy: input.include_clippy,
+        include_clippy,
         image: input.image,
         priority: input.priority.unwrap_or(JobPriority::Interactive),
         dry_run: input.dry_run,
         no_cache: input.no_cache,
         timeout_secs: input.timeout_secs,
     };
+    let ext_opts = AffectedRunExtendedOptions {
+        use_nextest: input.use_nextest || runner_is_nextest,
+        nextest_available,
+        check_only: input.check_only,
+        shards: input.shards,
+        ..AffectedRunExtendedOptions::default()
+    };
     let root_owned = sync_root.to_path_buf();
     let cfg_plan = cfg.clone();
     let mut result = tokio::task::spawn_blocking(move || {
-        compute_node::affected::plan_affected_tests_for_workspace(&root_owned, &cfg_plan)
+        compute_node::affected::plan_affected_tests_for_workspace_with_options(
+            &root_owned,
+            &cfg_plan,
+            &ext_opts,
+        )
     })
     .await
     .map_err(|e| McpError::Internal(format!("affected planner task failed: {e}")))?
     .map_err(|e| McpError::InvalidParams(e.to_string()))?;
 
+    if !filter_tokens.is_empty() && !input.check_only {
+        apply_mcp_filter_to_affected_targets(&mut result.affected_targets, &filter_tokens)?;
+    }
+
     if !cfg.dry_run && !result.affected_targets.is_empty() {
-        let (job, cmds) = compute_node::affected::build_affected_job_spec(
+        let default_scope = input
+            .cache_scope
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| sync_root_scope_key(Some(&input.sync_root)));
+        let (job, mut cmds) = compute_node::affected::build_affected_job_spec_with_scope(
             String::new(),
             String::new(),
             String::new(),
             &result.affected_targets,
             &cfg,
+            default_scope.as_deref(),
         );
+        if input.no_warm_cache == Some(true) || validated_cache_policy.is_some() {
+            for cmd in cmds.values_mut() {
+                if input.no_warm_cache == Some(true) {
+                    cmd.cache_policy = Some(CacheMountPolicy {
+                        enabled: false,
+                        ..CacheMountPolicy::default()
+                    });
+                } else if let Some(ref pol) = validated_cache_policy {
+                    let mut effective = pol.clone();
+                    if effective.enabled && effective.mounts.is_empty() {
+                        let ecosystems = detect_cache_ecosystems_from_command(&cmd.command);
+                        if !ecosystems.is_empty() {
+                            effective.mounts = default_mounts_for_ecosystems(&ecosystems);
+                            effective = normalize_and_validate_policy(&effective)
+                                .map_err(|e| McpError::InvalidParams(e.to_string()))?;
+                        }
+                    }
+                    cmd.cache_policy = Some(effective);
+                }
+            }
+        }
         let (handle, _) = submit_prepared_job(
             backend,
             key_store,

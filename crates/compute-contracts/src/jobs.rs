@@ -147,6 +147,113 @@ impl ShardState {
     }
 }
 
+/// Ecosystem identifier for warm dependency/build cache mounts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum CacheEcosystem {
+    Rust,
+    Node,
+    Python,
+    Go,
+    Cxx,
+    #[default]
+    Custom,
+}
+
+impl CacheEcosystem {
+    /// Canonical kebab-case identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rust => "rust",
+            Self::Node => "node",
+            Self::Python => "python",
+            Self::Go => "go",
+            Self::Cxx => "cxx",
+            Self::Custom => "custom",
+        }
+    }
+}
+
+/// Access mode for a persistent node-local warm cache mount.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum CacheMode {
+    #[default]
+    ReadWrite,
+    ReadOnly,
+    WarmOnce,
+}
+
+/// Specification of a single warm cache directory mounted into a shard sandbox.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct CacheMountSpec {
+    /// Logical cache key / profile identifier (e.g. `"cargo-target"`, `"npm-cache"`, `"uv-cache"`).
+    pub key: String,
+    pub ecosystem: CacheEcosystem,
+    /// Target mount path inside the container (e.g. `"/cache/cargo-target"`).
+    pub container_path: String,
+    /// Optional environment variable pointing to the mounted/host cache directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub env_var: Option<String>,
+    pub mode: CacheMode,
+}
+
+/// Job- or shard-level policy governing warm dependency/build cache mounts.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct CacheMountPolicy {
+    pub enabled: bool,
+    /// Normalized repository/project identifier for per-`(account, repo, toolchain, key)` scoping.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub scope_key: Option<String>,
+    /// Toolchain and architecture tag (e.g. `"rustc-1.86-x86_64"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub toolchain_tag: Option<String>,
+    #[serde(default)]
+    pub mounts: Vec<CacheMountSpec>,
+    pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub max_cache_bytes: Option<u64>,
+}
+
+/// Curated workload preset category (`build-test` for build/lint/test workflows, `ai-batch` for AI/GPU inference).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum PresetCategory {
+    #[default]
+    BuildTest,
+    AiBatch,
+}
+
+/// Serialized UI/CLI/MCP view of a built-in curated workload preset.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct WorkloadPresetView {
+    pub id: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    pub category: PresetCategory,
+    pub title: String,
+    pub description: String,
+    pub command_template: String,
+    pub default_image: String,
+    pub recommended_shards: u32,
+    pub supports_affected: bool,
+    #[serde(default)]
+    pub cache_ecosystems: Vec<CacheEcosystem>,
+}
+
 /// Placement and runtime constraints for a shard.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(default)]
@@ -177,6 +284,9 @@ pub struct ShardConstraints {
     pub timeout_secs: Option<u64>,
     pub retry_on_exit_codes: Vec<i32>,
     pub cache_affinity_digests: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cache_policy: Option<CacheMountPolicy>,
 }
 
 impl Default for ShardConstraints {
@@ -196,6 +306,7 @@ impl Default for ShardConstraints {
             timeout_secs: None,
             retry_on_exit_codes: Vec::new(),
             cache_affinity_digests: Vec::new(),
+            cache_policy: None,
         }
     }
 }
@@ -277,6 +388,9 @@ pub struct JobSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub idempotency_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cache_policy: Option<CacheMountPolicy>,
     pub shards: Vec<ShardSpec>,
     pub edges: Vec<ShardEdge>,
 }
@@ -307,6 +421,7 @@ impl Default for JobSpec {
             manifest_version: crate::MANIFEST_VERSION_V1,
             wrapped_key_recipients: Vec::new(),
             idempotency_key: None,
+            cache_policy: None,
             shards: Vec::new(),
             edges: Vec::new(),
         }

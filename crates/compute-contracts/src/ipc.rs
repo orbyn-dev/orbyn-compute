@@ -64,6 +64,15 @@ pub struct CacheStatusView {
     #[ts(type = "number")]
     pub blob_count: u64,
     pub disk_pressure: bool,
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub warm_cache_bytes: u64,
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub warm_cache_entries: u64,
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub warm_cache_pinned: u64,
 }
 
 /// Local Orbyn Engine / Hub authentication state reported over daemon IPC.

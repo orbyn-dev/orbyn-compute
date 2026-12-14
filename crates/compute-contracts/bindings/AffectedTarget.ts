@@ -23,4 +23,12 @@ command: Array<string>,
 /**
  * Optional Cargo feature flags passed to the command.
  */
-features: Array<string>, };
+features: Array<string>, 
+/**
+ * Optional zero-based shard index when an affected target is split across shards.
+ */
+shard_index?: number, 
+/**
+ * Optional total shard count when an affected target is split across shards.
+ */
+shard_count?: number, };

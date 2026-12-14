@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import { App, SIDEBAR_WIDTH_KEY } from "../App";
 import { TerminalDrawer } from "../components/TerminalDrawer";
 import { bridge, getRuntimeMode, isDemoPreview, isTauriRuntime } from "../lib/bridge";
+import { findWorkloadPreset } from "../lib/presets";
 import {
   createWebBridge,
   defaultWebHubUrl,
@@ -1984,11 +1985,37 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Run Job" }));
     const modal = await screen.findByRole("dialog", { name: "Run encrypted job" });
 
-    // All 6 curated build and AI preset pills render.
+    // All 10 curated build/test (7) and AI batch (3) preset pills render grouped by category.
+    expect(findWorkloadPreset("cargo-nextest")?.id).toBe("rust-test");
+    expect(findWorkloadPreset("node-vitest")?.id).toBe("web-test");
+    expect(findWorkloadPreset("python-pytest")?.id).toBe("python-test");
+
     const presetGroup = within(modal).getByLabelText("Workload presets");
-    for (const label of ["Rust Test", "Pytest", "Vitest", "Whisper", "PyTorch GPU", "llama.cpp"]) {
-      expect(within(presetGroup).getByRole("button", { name: label })).toBeInTheDocument();
+    const buildGroup = within(presetGroup).getByRole("group", { name: "Build & Test" });
+    const aiGroup = within(presetGroup).getByRole("group", { name: "AI Batch" });
+    for (const label of [
+      "Rust Check",
+      "Rust Test",
+      "Web Check",
+      "Web Test (Vitest)",
+      "Playwright E2E",
+      "Python Test (Pytest)",
+      "Go Test",
+    ]) {
+      expect(within(buildGroup).getByRole("button", { name: label })).toBeInTheDocument();
     }
+    for (const label of ["Whisper", "PyTorch GPU", "llama.cpp"]) {
+      expect(within(aiGroup).getByRole("button", { name: label })).toBeInTheDocument();
+    }
+
+    // Selecting a build preset displays category, warm-cache ecosystem, shards, affected flag, and aliases.
+    await userEvent.click(within(buildGroup).getByRole("button", { name: "Rust Test" }));
+    const presetMeta = within(modal).getByLabelText("Selected preset details");
+    expect(within(presetMeta).getByText("Build & Test")).toBeInTheDocument();
+    expect(within(presetMeta).getByText("Warm cache: rust")).toBeInTheDocument();
+    expect(within(presetMeta).getByText("4 shards")).toBeInTheDocument();
+    expect(within(presetMeta).getByText("Affected-aware")).toBeInTheDocument();
+    expect(within(presetMeta).getByText(/cargo-nextest, cargo-test/)).toBeInTheDocument();
 
     // Initially Require GPU is unchecked and Min VRAM is disabled.
     const gpuCheck = within(modal).getByLabelText("Require GPU") as HTMLInputElement;
@@ -1996,14 +2023,17 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     expect(gpuCheck).not.toBeChecked();
     expect(vramInput).toBeDisabled();
 
-    // Selecting Whisper keeps GPU optional (unchecked) while pre-populating suggested 4 GiB.
-    await userEvent.click(within(presetGroup).getByRole("button", { name: "Whisper" }));
+    // Selecting Whisper keeps GPU optional (unchecked) while surfacing Python warm-cache ecosystem.
+    await userEvent.click(within(aiGroup).getByRole("button", { name: "Whisper" }));
     expect(within(modal).getByLabelText("Container image")).toHaveValue("python:3.12-slim");
+    expect(within(modal).getByLabelText("Selected preset details")).toHaveTextContent(
+      "Warm cache: python",
+    );
     expect(gpuCheck).not.toBeChecked();
     expect(vramInput).toBeDisabled();
 
     // Selecting PyTorch GPU enables Require GPU + 8 GiB VRAM + CUDA image.
-    const pytorchPill = within(presetGroup).getByRole("button", { name: "PyTorch GPU" });
+    const pytorchPill = within(aiGroup).getByRole("button", { name: "PyTorch GPU" });
     await userEvent.click(pytorchPill);
     expect(pytorchPill).toHaveClass("on");
     expect(within(modal).getByLabelText("Container image")).toHaveValue(

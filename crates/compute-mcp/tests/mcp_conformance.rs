@@ -7,15 +7,15 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use compute_contracts::{
-    CacheTierStats, CasDigest, DeviceRole, JobListResponse, JobPriority, JobState,
+    CacheStatusView, CacheTierStats, CasDigest, DeviceRole, JobListResponse, JobPriority, JobState,
     JobStatusResponse, JobSummaryView, LogsPageResponse, NodeBudget, NodeCapabilities,
     NodeListResponse, NodeStatus, PolitenessMode, QueueStatusResponse, RegisteredNode, SandboxKind,
     SealedLogFrameView, ShardState, ShardStatusView, SubmitJobRequest, SubmitJobResponse,
-    WrappedKeyEnvelope,
+    TreeEntryKind, WrappedKeyEnvelope,
 };
 use compute_crypto::{
     CONTEXT_WRAP_V1, DeviceKeys, DevicePublic, JobKey, MAX_CHUNK_BYTES, ManifestInputFile,
-    build_merkle_manifest, validate_relative_path, wrap_job_key,
+    SealedPayload, build_merkle_manifest, validate_relative_path, wrap_job_key,
 };
 use compute_mcp::client::BoxFuture;
 use compute_mcp::{
@@ -23,7 +23,7 @@ use compute_mcp::{
 };
 use compute_node::NodeError;
 use compute_node::client::{CasTransport, StoredDeviceIdentity};
-use compute_node::worker::{PeerKeyResolver, StaticPeerResolver};
+use compute_node::worker::{EncryptedShardCommand, PeerKeyResolver, StaticPeerResolver};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
@@ -44,6 +44,7 @@ struct FakeHubState {
     submitted_count: usize,
     cas_put_count: usize,
     bisect_outcomes: HashMap<String, (JobState, Option<i32>)>,
+    cache_status: Option<CacheStatusView>,
 }
 
 #[derive(Clone)]
@@ -399,6 +400,13 @@ impl McpHubBackend for FakeBackend {
         Ok(Arc::new(StaticPeerResolver::new(
             guard.peer_signing_keys.clone(),
         )))
+    }
+
+    fn local_cache_status(&self) -> BoxFuture<'_, Result<CacheStatusView, McpError>> {
+        Box::pin(async move {
+            let guard = self.state.lock().expect("lock");
+            Ok(guard.cache_status.clone().unwrap_or_default())
+        })
     }
 }
 
@@ -1932,4 +1940,459 @@ async fn compute_telemetry_summary_detects_cache_tier_regression_and_bounds_wind
     assert_eq!(failures[0]["category"], "shard_failed");
     assert_eq!(failures[1]["category"], "timed_out");
     assert!(!failure_ids.contains(&"job-fail-stale"));
+}
+
+fn decrypt_v2_shard_command(
+    backend: &FakeBackend,
+    job_id: &str,
+    job_key: &JobKey,
+    shard_id: &str,
+) -> EncryptedShardCommand {
+    let guard = backend.state.lock().expect("lock");
+    let req = &guard.submitted_reqs[job_id];
+    let root_digest = &req.manifest.as_ref().expect("v2 manifest ref").root_tree;
+    let sealed_root =
+        SealedPayload::from_bytes(&guard.cas[&root_digest.blake3_hex]).expect("sealed root");
+    let (root_tree, _) = job_key
+        .open_tree(
+            &backend.identity.account_id,
+            job_id,
+            root_digest,
+            &sealed_root,
+        )
+        .expect("open root tree");
+
+    let orbyn_digest = root_tree
+        .entries
+        .iter()
+        .find(|e| e.name == ".orbyn" && e.kind == TreeEntryKind::Dir)
+        .and_then(|e| e.tree.as_ref())
+        .expect(".orbyn dir");
+    let sealed_orbyn =
+        SealedPayload::from_bytes(&guard.cas[&orbyn_digest.blake3_hex]).expect("orbyn");
+    let (orbyn_tree, _) = job_key
+        .open_tree(
+            &backend.identity.account_id,
+            job_id,
+            orbyn_digest,
+            &sealed_orbyn,
+        )
+        .expect("open orbyn");
+
+    let shards_digest = orbyn_tree
+        .entries
+        .iter()
+        .find(|e| e.name == "shards" && e.kind == TreeEntryKind::Dir)
+        .and_then(|e| e.tree.as_ref())
+        .expect("shards dir");
+    let sealed_shards =
+        SealedPayload::from_bytes(&guard.cas[&shards_digest.blake3_hex]).expect("shards");
+    let (shards_tree, _) = job_key
+        .open_tree(
+            &backend.identity.account_id,
+            job_id,
+            shards_digest,
+            &sealed_shards,
+        )
+        .expect("open shards");
+
+    let cmd_file = shards_tree
+        .entries
+        .iter()
+        .find(|e| e.name == format!("{shard_id}.json"))
+        .expect("shard cmd entry");
+    let mut plain = Vec::new();
+    for chunk_ref in &cmd_file.chunks {
+        let sealed_chunk =
+            SealedPayload::from_bytes(&guard.cas[&chunk_ref.blake3_hex]).expect("cmd chunk");
+        let bytes = job_key
+            .open_chunk(
+                &backend.identity.account_id,
+                job_id,
+                &chunk_ref.blake3_hex,
+                &sealed_chunk,
+            )
+            .expect("open cmd chunk");
+        plain.extend_from_slice(&bytes);
+    }
+    serde_json::from_slice(&plain).expect("parse EncryptedShardCommand")
+}
+
+#[tokio::test]
+async fn mcp_stage3_presets_cache_status_sharded_run_and_affected_options() {
+    let backend = Arc::new(FakeBackend::new());
+    {
+        let mut guard = backend.state.lock().expect("lock");
+        guard.cache_status = Some(CacheStatusView {
+            data_dir: "/tmp/orbyn-cache".into(),
+            used_bytes: 2048,
+            max_storage_bytes: 1024 * 1024,
+            host_free_bytes: 512 * 1024,
+            min_free_disk_bytes: 128 * 1024,
+            blob_count: 5,
+            disk_pressure: false,
+            warm_cache_bytes: 4096,
+            warm_cache_entries: 3,
+            warm_cache_pinned: 1,
+        });
+    }
+    let server = McpServer::new(backend.clone());
+
+    // 1. tools/list advertises compute_presets and compute_cache_status.
+    let list_resp = server
+        .handle_request(compute_mcp::JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(1)),
+            method: "tools/list".into(),
+            params: None,
+        })
+        .await
+        .expect("tools/list");
+    let tools = list_resp.result.expect("res")["tools"]
+        .as_array()
+        .expect("tools")
+        .clone();
+    let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(names.contains(&"compute_presets"));
+    assert!(names.contains(&"compute_cache_status"));
+
+    // 2. compute_presets returns all 10 presets and filters by category cleanly.
+    let all_presets = server
+        .handle_request(compute_mcp::JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(2)),
+            method: "tools/call".into(),
+            params: Some(json!({ "name": "compute_presets", "arguments": {} })),
+        })
+        .await
+        .expect("all presets");
+    let all_arr = all_presets.result.expect("res")["structuredContent"]["presets"]
+        .as_array()
+        .expect("presets array")
+        .clone();
+    assert_eq!(all_arr.len(), 10);
+
+    let ai_presets = server
+        .handle_request(compute_mcp::JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(3)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "compute_presets",
+                "arguments": { "category": "ai-batch" }
+            })),
+        })
+        .await
+        .expect("ai presets");
+    let ai_arr = ai_presets.result.expect("res")["structuredContent"]["presets"]
+        .as_array()
+        .expect("ai array")
+        .clone();
+    assert_eq!(ai_arr.len(), 3);
+    assert!(ai_arr.iter().any(|p| p["id"] == "pytorch-cuda"));
+
+    // 3. compute_cache_status exposes warm_cache_bytes, warm_cache_entries, warm_cache_pinned.
+    let cache_resp = server
+        .handle_request(compute_mcp::JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(4)),
+            method: "tools/call".into(),
+            params: Some(json!({ "name": "compute_cache_status", "arguments": {} })),
+        })
+        .await
+        .expect("cache status");
+    let cache_sc = &cache_resp.result.expect("res")["structuredContent"];
+    assert_eq!(cache_sc["warm_cache_bytes"], 4096);
+    assert_eq!(cache_sc["warm_cache_entries"], 3);
+    assert_eq!(cache_sc["warm_cache_pinned"], 1);
+
+    // 4. compute_run with preset alias + shards=3 expands template and ORBYN_SHARD_* + cache_policy.
+    let run_resp = server
+        .handle_request(compute_mcp::JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(5)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "compute_run",
+                "arguments": {
+                    "preset": "node-vitest",
+                    "shards": 3,
+                    "cache_policy": {
+                        "enabled": true,
+                        "scope_key": "orbyn-web",
+                        "read_only": true,
+                        "mounts": [{
+                            "key": "pnpm-store",
+                            "ecosystem": "node",
+                            "container_path": "/cache/pnpm-store",
+                            "env_var": "PNPM_STORE_DIR"
+                        }]
+                    }
+                }
+            })),
+        })
+        .await
+        .expect("run sharded preset");
+    assert!(run_resp.error.is_none(), "err: {:?}", run_resp.error);
+    let run_job_id = run_resp.result.expect("res")["task"]["taskId"]
+        .as_str()
+        .expect("taskId")
+        .to_owned();
+    let run_key = server.key_store().get(&run_job_id).await.expect("job key");
+    {
+        let guard = backend.state.lock().expect("lock");
+        let req = &guard.submitted_reqs[&run_job_id];
+        assert_eq!(req.job.shards.len(), 3);
+        assert_eq!(req.job.kind, compute_contracts::JobKind::Fanout);
+        // Hub remains blind to cache_policy.
+        assert!(req.job.cache_policy.is_none());
+    }
+    let s1_cmd = decrypt_v2_shard_command(&backend, &run_job_id, &run_key, "shard-1");
+    assert_eq!(s1_cmd.image.as_deref(), Some("node:22-alpine"));
+    assert_eq!(s1_cmd.command, vec!["npx", "vitest", "run", "--shard=2/3"]);
+    assert_eq!(
+        s1_cmd.env,
+        vec![
+            ("ORBYN_SHARD_COUNT".to_owned(), "3".to_owned()),
+            ("ORBYN_SHARD_INDEX".to_owned(), "2".to_owned()),
+            ("ORBYN_SHARD_ZERO_INDEX".to_owned(), "1".to_owned()),
+        ]
+    );
+    let pol = s1_cmd.cache_policy.expect("sealed cache_policy");
+    assert!(pol.enabled);
+    assert!(pol.read_only);
+    assert_eq!(pol.scope_key.as_deref(), Some("orbyn-web"));
+
+    // 5. compute_run with no_warm_cache=true disables warm cache mounts even with preset.
+    let no_warm_resp = server
+        .handle_request(compute_mcp::JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(6)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "compute_run",
+                "arguments": {
+                    "preset": "python-pytest",
+                    "shards": 1,
+                    "no_warm_cache": true
+                }
+            })),
+        })
+        .await
+        .expect("run no_warm_cache");
+    assert!(
+        no_warm_resp.error.is_none(),
+        "err: {:?}",
+        no_warm_resp.error
+    );
+    let no_warm_id = no_warm_resp.result.expect("res")["task"]["taskId"]
+        .as_str()
+        .expect("taskId")
+        .to_owned();
+    let no_warm_key = server.key_store().get(&no_warm_id).await.expect("key");
+    let nw_cmd = decrypt_v2_shard_command(&backend, &no_warm_id, &no_warm_key, "shard-0");
+    assert_eq!(nw_cmd.command, vec!["pytest"]);
+    assert_eq!(nw_cmd.cache_policy.map(|p| p.enabled), Some(false));
+
+    // 6. compute_dag supports preset + cache_policy.
+    let dag_resp = server
+        .handle_request(compute_mcp::JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(7)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "compute_dag",
+                "arguments": {
+                    "preset": "rust-check",
+                    "shards": [
+                        { "id": "build", "command": ["cargo", "check"] },
+                        { "id": "test", "command": ["cargo", "test"] }
+                    ],
+                    "edges": [{ "parent_shard_id": "build", "child_shard_id": "test" }]
+                }
+            })),
+        })
+        .await
+        .expect("dag preset");
+    assert!(dag_resp.error.is_none(), "err: {:?}", dag_resp.error);
+    let dag_id = dag_resp.result.expect("res")["task"]["taskId"]
+        .as_str()
+        .expect("taskId")
+        .to_owned();
+    let dag_key = server.key_store().get(&dag_id).await.expect("dag key");
+    let build_cmd = decrypt_v2_shard_command(&backend, &dag_id, &dag_key, "build");
+    assert_eq!(build_cmd.image.as_deref(), Some("rust:1.86-slim"));
+    assert!(
+        build_cmd
+            .cache_policy
+            .as_ref()
+            .is_some_and(|p| p.enabled && !p.mounts.is_empty())
+    );
+
+    // 7. compute_affected_tests supports use_nextest, check_only, clippy, filter, and shards.
+    let repo = std::env::temp_dir().join(format!("orbyn-mcp-stage3-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(repo.join("crates/demo/src")).expect("mkdir");
+    std::fs::write(
+        repo.join("crates/demo/Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("cargo");
+    std::fs::write(
+        repo.join("crates/demo/src/lib.rs"),
+        "pub fn x() -> i32 { 0 }\n",
+    )
+    .expect("lib");
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {args:?} failed");
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.email", "test@orbyn.dev"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["add", "."]);
+    git(&["commit", "-m", "init"]);
+    git(&["checkout", "-b", "feat/stage3"]);
+    std::fs::write(
+        repo.join("crates/demo/src/lib.rs"),
+        "pub fn x() -> i32 { 1 }\n",
+    )
+    .expect("edit");
+    git(&["add", "."]);
+    git(&["commit", "-m", "change"]);
+
+    let aff_nextest = server
+        .handle_request(compute_mcp::JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(8)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "compute_affected_tests",
+                "arguments": {
+                    "sync_root": repo.to_string_lossy(),
+                    "base_ref": "main",
+                    "use_nextest": true,
+                    "clippy": true,
+                    "shards": 2,
+                    "filter": "smoke",
+                    "dry_run": true
+                }
+            })),
+        })
+        .await
+        .expect("affected nextest");
+    assert!(aff_nextest.error.is_none(), "err: {:?}", aff_nextest.error);
+    let sc_aff = &aff_nextest.result.expect("res")["structuredContent"];
+    let targets = sc_aff["affected_targets"].as_array().expect("targets");
+    // 2 nextest shards + 1 clippy target = 3 targets
+    assert_eq!(targets.len(), 3);
+    assert!(targets.iter().any(|t| t["target"] == "demo:clippy"));
+    let nextest_targets: Vec<&Value> = targets
+        .iter()
+        .filter(|t| t["runner"] == "cargo-nextest")
+        .collect();
+    assert_eq!(nextest_targets.len(), 2);
+    assert_eq!(nextest_targets[0]["shard_index"], 0);
+    assert_eq!(nextest_targets[0]["shard_count"], 2);
+    assert_eq!(nextest_targets[1]["shard_index"], 1);
+    assert_eq!(nextest_targets[1]["shard_count"], 2);
+    assert!(
+        nextest_targets[0]["command"]
+            .as_array()
+            .expect("cmd")
+            .contains(&json!("smoke"))
+    );
+
+    let aff_check = server
+        .handle_request(compute_mcp::JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(9)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "compute_affected_tests",
+                "arguments": {
+                    "sync_root": repo.to_string_lossy(),
+                    "base_ref": "main",
+                    "check_only": true,
+                    "dry_run": true
+                }
+            })),
+        })
+        .await
+        .expect("affected check_only");
+    assert!(aff_check.error.is_none(), "err: {:?}", aff_check.error);
+    let sc_chk = &aff_check.result.expect("res")["structuredContent"];
+    assert_eq!(sc_chk["affected_targets"][0]["target"], "demo:check");
+
+    // 8. Invalid shards, unknown presets, and invalid cache_policy return -32602 before CAS upload.
+    let cas_puts_before = backend.state.lock().expect("lock").cas_put_count;
+    for bad_call in [
+        json!({ "name": "compute_run", "arguments": { "command": ["echo"], "shards": 0 } }),
+        json!({ "name": "compute_run", "arguments": { "command": ["echo"], "shards": 65 } }),
+        json!({ "name": "compute_run", "arguments": { "preset": "nonexistent-preset" } }),
+        json!({
+            "name": "compute_run",
+            "arguments": {
+                "command": ["cargo", "test"],
+                "cache_policy": {
+                    "enabled": true,
+                    "mounts": [{
+                        "key": "bad",
+                        "ecosystem": "rust",
+                        "container_path": "/cache/../etc"
+                    }]
+                }
+            }
+        }),
+        json!({
+            "name": "compute_fanout",
+            "arguments": {
+                "shards": [{ "id": "s1", "command": ["echo"] }],
+                "cache_policy": {
+                    "enabled": true,
+                    "mounts": [{
+                        "key": "bad",
+                        "ecosystem": "custom",
+                        "container_path": "/cache/a",
+                        "env_var": "1BAD_ENV"
+                    }]
+                }
+            }
+        }),
+        json!({
+            "name": "compute_affected_tests",
+            "arguments": {
+                "sync_root": repo.to_string_lossy(),
+                "base_ref": "main",
+                "shards": 65,
+                "dry_run": true
+            }
+        }),
+    ] {
+        let resp = server
+            .handle_request(compute_mcp::JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(99)),
+                method: "tools/call".into(),
+                params: Some(bad_call),
+            })
+            .await
+            .expect("error resp");
+        assert_eq!(
+            resp.error.as_ref().map(|e| e.code),
+            Some(-32602),
+            "expected -32602, got {:?}",
+            resp.error
+        );
+    }
+    assert_eq!(
+        backend.state.lock().expect("lock").cas_put_count,
+        cas_puts_before
+    );
+
+    let _ = std::fs::remove_dir_all(&repo);
 }

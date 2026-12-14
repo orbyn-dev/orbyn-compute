@@ -35,7 +35,9 @@ import type {
   SignUpAccountRequest,
   TelemetrySample,
   WakeNodeResponse,
+  WorkloadPresetView,
 } from "./types";
+import { toWorkloadPresetViews } from "./presets";
 import { createWebBridge } from "./webBridge";
 
 export const POLICY_UPDATED_EVENT = "orbyn://policy-updated";
@@ -98,6 +100,7 @@ export interface ComputeBridge {
   onPolicyUpdated: (cb: (policy: NodePolicyFile) => void) => Promise<() => void>;
   connectWebHub?: (request: ConnectWebHubRequest) => Promise<DaemonStatusView>;
   getJobTelemetryPreview?: (jobId: string) => Promise<JobTelemetryPreview | null>;
+  listWorkloadPresets?: () => Promise<WorkloadPresetView[]>;
 }
 
 export function isTauriRuntime(
@@ -218,6 +221,9 @@ function buildDemoDaemonStatus(): DaemonStatusView {
       min_free_disk_bytes: 15 * PREVIEW_GIB,
       blob_count: 18,
       disk_pressure: false,
+      warm_cache_bytes: Math.round(1.6 * PREVIEW_GIB),
+      warm_cache_entries: 6,
+      warm_cache_pinned: 1,
     },
     auth: {
       logged_in: true,
@@ -1120,6 +1126,7 @@ export function previewBridge(): ComputeBridge {
       }
       return { snapshot: baseSnapshot, bisect: null };
     },
+    listWorkloadPresets: async () => toWorkloadPresetViews(),
   };
 }
 
@@ -1261,6 +1268,9 @@ export function previewDaemonStatus(): DaemonStatusView {
       min_free_disk_bytes: 15 * PREVIEW_GIB,
       blob_count: 0,
       disk_pressure: false,
+      warm_cache_bytes: 0,
+      warm_cache_entries: 0,
+      warm_cache_pinned: 0,
     },
     auth: {
       logged_in: false,
@@ -1537,4 +1547,8 @@ export const bridge: ComputeBridge = {
       : activeNonTauriBridge().onPolicyUpdated(cb),
   getJobTelemetryPreview: async (jobId) =>
     isTauriRuntime() ? null : (activeNonTauriBridge().getJobTelemetryPreview?.(jobId) ?? null),
+  listWorkloadPresets: async () =>
+    isTauriRuntime()
+      ? invoke<WorkloadPresetView[]>("list_workload_presets")
+      : (activeNonTauriBridge().listWorkloadPresets?.() ?? toWorkloadPresetViews()),
 };

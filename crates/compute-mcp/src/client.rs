@@ -1,14 +1,15 @@
 //! Backend abstraction over `compute-node` HTTP/Auth/CAS clients for `compute-mcp`.
 
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use zeroize::Zeroizing;
 
 use compute_contracts::{
-    JobListResponse, JobStatusResponse, LogsPageResponse, NodeListResponse, QueueStatusResponse,
-    SubmitJobRequest, SubmitJobResponse,
+    CacheStatusView, JobListResponse, JobStatusResponse, LocalIpcRequest, LocalIpcResponse,
+    LogsPageResponse, NodeListResponse, QueueStatusResponse, SubmitJobRequest, SubmitJobResponse,
 };
 use compute_crypto::DevicePublic;
 use compute_node::NodeError;
@@ -54,6 +55,31 @@ pub trait McpHubBackend: Send + Sync {
     fn cas_transport(&self) -> Result<Arc<dyn CasTransport>, McpError>;
 
     fn peer_key_resolver(&self) -> Result<Arc<dyn PeerKeyResolver>, McpError>;
+
+    fn local_cache_status(&self) -> BoxFuture<'_, Result<CacheStatusView, McpError>> {
+        Box::pin(async move {
+            let ipc_endpoint = compute_node::platform::default_ipc_endpoint();
+            if let Ok(LocalIpcResponse::CacheStatus { cache }) =
+                compute_node::ipc::send_ipc_request(&ipc_endpoint, &LocalIpcRequest::GetCacheStatus)
+                    .await
+            {
+                return Ok(cache);
+            }
+            let config_dir = compute_node::platform::default_config_dir();
+            let fallback_data_dir = compute_node::platform::default_data_dir();
+            let policy_path = config_dir.join("node-policy.toml");
+            let mgr = compute_node::policy::PolicyManager::load_or_init(
+                policy_path,
+                &fallback_data_dir.to_string_lossy(),
+            )?;
+            let snap = mgr.snapshot().await;
+            let cas = compute_node::cache::CasStore::open(&snap.data_dir)?;
+            Ok(cas.status(
+                snap.ceiling.max_storage_bytes,
+                snap.ceiling.min_free_disk_bytes,
+            )?)
+        })
+    }
 }
 
 struct CachedClients {
@@ -70,6 +96,9 @@ struct CachedClients {
 pub struct LiveHubBackend {
     keystore: Arc<dyn KeyStore>,
     cached: Arc<Mutex<Option<CachedClients>>>,
+    config_dir: Option<PathBuf>,
+    fallback_data_dir: Option<PathBuf>,
+    ipc_endpoint: Option<String>,
 }
 
 impl LiveHubBackend {
@@ -77,7 +106,23 @@ impl LiveHubBackend {
         Self {
             keystore,
             cached: Arc::new(Mutex::new(None)),
+            config_dir: None,
+            fallback_data_dir: None,
+            ipc_endpoint: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_local_paths(
+        mut self,
+        config_dir: PathBuf,
+        fallback_data_dir: PathBuf,
+        ipc_endpoint: String,
+    ) -> Self {
+        self.config_dir = Some(config_dir);
+        self.fallback_data_dir = Some(fallback_data_dir);
+        self.ipc_endpoint = Some(ipc_endpoint);
+        self
     }
 
     fn cached_clients(
@@ -216,5 +261,39 @@ impl McpHubBackend for LiveHubBackend {
     fn peer_key_resolver(&self) -> Result<Arc<dyn PeerKeyResolver>, McpError> {
         let (_, _, _, peer_resolver) = self.cached_clients()?;
         Ok(peer_resolver)
+    }
+
+    fn local_cache_status(&self) -> BoxFuture<'_, Result<CacheStatusView, McpError>> {
+        let config_dir = self
+            .config_dir
+            .clone()
+            .unwrap_or_else(compute_node::platform::default_config_dir);
+        let fallback_data_dir = self
+            .fallback_data_dir
+            .clone()
+            .unwrap_or_else(compute_node::platform::default_data_dir);
+        let ipc_endpoint = self
+            .ipc_endpoint
+            .clone()
+            .unwrap_or_else(compute_node::platform::default_ipc_endpoint);
+        Box::pin(async move {
+            if let Ok(LocalIpcResponse::CacheStatus { cache }) =
+                compute_node::ipc::send_ipc_request(&ipc_endpoint, &LocalIpcRequest::GetCacheStatus)
+                    .await
+            {
+                return Ok(cache);
+            }
+            let policy_path = config_dir.join("node-policy.toml");
+            let mgr = compute_node::policy::PolicyManager::load_or_init(
+                policy_path,
+                &fallback_data_dir.to_string_lossy(),
+            )?;
+            let snap = mgr.snapshot().await;
+            let cas = compute_node::cache::CasStore::open(&snap.data_dir)?;
+            Ok(cas.status(
+                snap.ceiling.max_storage_bytes,
+                snap.ceiling.min_free_disk_bytes,
+            )?)
+        })
     }
 }

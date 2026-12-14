@@ -14,15 +14,27 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use clap::Parser;
 use compute_contracts::{
-    DeviceRole, FailurePolicy, JobKind, JobPriority, JobSpec, JobState, LocalIpcRequest,
-    LocalIpcResponse, NodeBudget, NodeControlAction, RegisteredNode, RetryPolicy, ScopedWorkerCert,
-    ShardConstraints, ShardEdge, ShardSpec, SyncStats,
+    CacheEcosystem, CacheMode, CacheMountPolicy, CacheMountSpec, CacheStatusView, DeviceRole,
+    FailurePolicy, JobKind, JobPriority, JobSpec, JobState, LocalIpcRequest, LocalIpcResponse,
+    NodeBudget, NodeControlAction, PresetCategory, RegisteredNode, RetryPolicy, ScopedWorkerCert,
+    ShardConstraints, ShardEdge, ShardSpec, SyncStats, WorkloadPresetView,
+};
+use compute_core::cache_policy::{
+    cache_ecosystems_for_framework, default_mounts_for_ecosystems,
+    detect_cache_ecosystems_from_command, normalize_and_validate_policy, normalize_scope_key,
 };
 use compute_core::dag::DagPlan;
 use compute_core::policy::{normalize_mac_address, validate_quiet_hours};
 use compute_core::sparse::normalize_sparse_paths;
-use compute_core::workflows::{find_workload_preset, workload_presets};
+use compute_core::workflows::{
+    PlannedTestShard, ShardedTestPlan, TestFramework, find_workload_preset, plan_generic_shards,
+    validate_shard_count, workload_preset_views, workload_presets,
+};
 use compute_crypto::{DeviceKeys, DevicePublic, ManifestInputFile, sign_scoped_worker_cert};
+use compute_node::affected::{
+    AffectedRunExtendedOptions, default_image_for_runner,
+    plan_affected_tests_for_workspace_with_options,
+};
 use compute_node::aok::{AokStore, rotate_aok};
 use compute_node::approval::current_device_state;
 use compute_node::cache::CasStore;
@@ -31,9 +43,10 @@ use compute_node::client::{
     ScopedTrustedPeer, ScopedWorkerCredentialsFile, redeem_pairing_code,
 };
 use compute_node::client_ops::{
-    LoginDeviceRequest, SignUpDeviceRequest, SubmitEncryptedShardsParams, collect_sync_dir,
-    compute_workspace_fingerprint, format_submit_sync_summary, load_saved_job_key, login_device,
-    logout_device, resend_account_verification, resolve_data_dir, scan_and_plan_test_run,
+    LoginDeviceRequest, SignUpDeviceRequest, SubmitEncryptedShardsParams, TestRunScanOptions,
+    collect_sync_dir, compute_workspace_fingerprint, format_submit_sync_summary,
+    load_saved_job_key, login_device, logout_device, record_completed_job_shard_durations,
+    resend_account_verification, resolve_data_dir, scan_and_plan_test_run_with_options,
     signup_device, submit_encrypted_shards_with_aok_and_stats, validate_scope_id,
     verify_account_email,
 };
@@ -57,10 +70,11 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use cli::{
-    Cli, Commands, DagSpecFile, DeviceAction, FanoutSpecFile, HubSubcommand, KeysSubcommand,
-    LimitsSubcommand, McpAction, NodeSubcommand, QueueSubcommand, ShareToggle, SnapshotsSubcommand,
-    SpecShardInput, SubmitPlacementArgs, WorkerSubcommand, parse_byte_size, parse_edge_arg,
-    parse_shard_arg,
+    Cli, CliTestFramework, Commands, DagSpecFile, DeviceAction, FanoutSpecFile, HubSubcommand,
+    KeysSubcommand, LimitsSubcommand, McpAction, NodeSubcommand, QueueSubcommand, RunArgs,
+    ShareToggle, SnapshotsSubcommand, SpecShardInput, SubmitPlacementArgs, WarmCacheArgs,
+    WorkerSubcommand, parse_byte_size, parse_cache_mount_spec, parse_edge_arg, parse_shard_arg,
+    split_command_words,
 };
 
 #[tokio::main]
@@ -705,40 +719,81 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
         },
         Commands::Cache(args) => match args.action {
             cli::CacheAction::Status => {
-                let mgr = PolicyManager::load_or_init(policy_path, &data_dir.to_string_lossy())?;
-                let snap = mgr.snapshot().await;
-                let cache = CasStore::open(&snap.data_dir)?;
-                let st = cache.status(
-                    snap.ceiling.max_storage_bytes,
-                    snap.ceiling.min_free_disk_bytes,
-                )?;
-                print_output(
-                    json_mode,
-                    &st,
-                    &format!(
-                        "cache used={}B / {}B (blobs={}, host_free={}B, disk_pressure={})",
-                        st.used_bytes,
-                        st.max_storage_bytes,
-                        st.blob_count,
-                        st.host_free_bytes,
-                        st.disk_pressure
-                    ),
-                );
+                let st = match send_ipc_request(&ipc_endpoint, &LocalIpcRequest::GetCacheStatus)
+                    .await
+                {
+                    Ok(LocalIpcResponse::CacheStatus { cache }) => cache,
+                    Ok(LocalIpcResponse::Error { error }) => {
+                        return Err(format!(
+                            "cache status failed ({}): {}",
+                            error.code, error.message
+                        )
+                        .into());
+                    }
+                    _ => {
+                        let mgr =
+                            PolicyManager::load_or_init(policy_path, &data_dir.to_string_lossy())?;
+                        let snap = mgr.snapshot().await;
+                        let cache = CasStore::open(&snap.data_dir)?;
+                        cache.status(
+                            snap.ceiling.max_storage_bytes,
+                            snap.ceiling.min_free_disk_bytes,
+                        )?
+                    }
+                };
+                print_output(json_mode, &st, &format_cache_status_human(&st));
             }
             cli::CacheAction::Prune { target_free } => {
-                let mgr = PolicyManager::load_or_init(policy_path, &data_dir.to_string_lossy())?;
-                let snap = mgr.snapshot().await;
-                let cache = CasStore::open(&snap.data_dir)?;
                 let target = target_free.as_deref().map(parse_byte_size).transpose()?;
-                let reclaimed = cache.prune(
-                    target,
-                    snap.ceiling.max_storage_bytes,
-                    snap.ceiling.min_free_disk_bytes,
-                )?;
+                let (reclaimed, st) = match send_ipc_request(
+                    &ipc_endpoint,
+                    &LocalIpcRequest::PruneCache {
+                        target_free_bytes: target,
+                    },
+                )
+                .await
+                {
+                    Ok(LocalIpcResponse::CachePruned {
+                        reclaimed_bytes,
+                        cache,
+                    }) => (reclaimed_bytes, cache),
+                    Ok(LocalIpcResponse::Error { error }) => {
+                        return Err(format!(
+                            "cache prune failed ({}): {}",
+                            error.code, error.message
+                        )
+                        .into());
+                    }
+                    _ => {
+                        let mgr =
+                            PolicyManager::load_or_init(policy_path, &data_dir.to_string_lossy())?;
+                        let snap = mgr.snapshot().await;
+                        let cache = CasStore::open(&snap.data_dir)?;
+                        let reclaimed = cache.prune(
+                            target,
+                            snap.ceiling.max_storage_bytes,
+                            snap.ceiling.min_free_disk_bytes,
+                        )?;
+                        let st = cache.status(
+                            snap.ceiling.max_storage_bytes,
+                            snap.ceiling.min_free_disk_bytes,
+                        )?;
+                        (reclaimed, st)
+                    }
+                };
                 print_output(
                     json_mode,
-                    &serde_json::json!({ "reclaimed_bytes": reclaimed }),
-                    &format!("pruned {reclaimed} bytes from local CAS"),
+                    &serde_json::json!({
+                        "reclaimed_bytes": reclaimed,
+                        "cache": st,
+                    }),
+                    &format!(
+                        "pruned {reclaimed} bytes from local CAS + warm caches (cas_used={}B, warm_cache={}B, warm_entries={}, warm_pinned={})",
+                        st.used_bytes,
+                        st.warm_cache_bytes,
+                        st.warm_cache_entries,
+                        st.warm_cache_pinned
+                    ),
                 );
             }
         },
@@ -749,69 +804,21 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             print_output(json_mode, &nodes, &human);
         }
         Commands::Run(args) => {
-            let preset = match args.preset.as_deref() {
-                Some(id) => {
-                    let found = find_workload_preset(id).ok_or_else(|| {
-                        let valid: Vec<&str> = workload_presets().iter().map(|p| p.id).collect();
-                        format!(
-                            "unknown preset `{id}`; available presets: {}",
-                            valid.join(", ")
-                        )
-                    })?;
-                    Some(found)
-                }
-                None => None,
-            };
-            let command: Vec<String> = if !args.command.is_empty() {
-                args.command.clone()
-            } else if let Some(p) = preset {
-                p.default_command.iter().map(|s| (*s).to_owned()).collect()
-            } else {
-                return Err("specify a command after `--` or pass `--preset <ID>`".into());
-            };
-            let effective_image = args
-                .image
-                .as_deref()
-                .map(str::trim)
-                .map(str::to_owned)
-                .or_else(|| preset.map(|p| p.image.to_owned()));
-            if let Some(ref img) = effective_image {
-                validate_container_image(img)?;
-            }
-            let placement = args.placement();
-            let mut constraints = constraints_from_placement(&placement);
-            let sparse_paths = normalize_sparse_paths(&args.sparse)?;
-            if let Some(p) = preset {
-                if p.requires_gpu {
-                    constraints.gpu_required = true;
-                }
-                if constraints.gpu_required
-                    && constraints.min_vram_bytes == 0
-                    && p.min_vram_bytes > 0
-                {
-                    constraints.min_vram_bytes = p.min_vram_bytes;
-                }
-            }
+            let planned = plan_cli_run_job(&args)?;
 
             if let (Some(lan_peer), Some(lan_peer_device)) =
                 (args.lan_peer.as_deref(), args.lan_peer_device.as_deref())
             {
-                let shard = ShardSpec {
-                    shard_id: "shard-0".to_string(),
-                    shard_index: 0,
-                    use_action_cache: false,
-                    constraints,
-                    ..ShardSpec::default()
-                };
-                let cmds = HashMap::from([(
-                    "shard-0".to_string(),
-                    EncryptedShardCommand {
-                        image: effective_image,
-                        command,
-                        env: Vec::new(),
-                        sparse_paths,
-                    },
-                )]);
+                if planned.shards.len() > 1 {
+                    return Err(
+                        "--lan-peer currently supports only single-shard runs (--shards 1)".into(),
+                    );
+                }
+                let shard = planned
+                    .shards
+                    .into_iter()
+                    .next()
+                    .ok_or("missing planned shard")?;
                 run_offline_lan_job(
                     json_mode,
                     &keystore_path,
@@ -819,53 +826,56 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     lan_peer,
                     lan_peer_device,
                     args.lan_output.as_deref(),
-                    placement.sync.as_deref(),
-                    placement.stats_json.as_deref(),
+                    args.sync.as_deref(),
+                    args.stats_json.as_deref(),
                     shard,
-                    cmds,
+                    planned.cmds,
                 )
                 .await?;
                 return Ok(ExitCode::SUCCESS);
             }
 
-            let shard_id = "shard-0".to_string();
-            let shard = ShardSpec {
-                shard_id: shard_id.clone(),
-                shard_index: 0,
-                use_action_cache: placement.cache,
-                constraints,
-                ..ShardSpec::default()
-            };
-            let cmds = HashMap::from([(
-                shard_id,
-                EncryptedShardCommand {
-                    image: effective_image,
-                    command,
-                    env: Vec::new(),
-                    sparse_paths,
-                },
-            )]);
             submit_cli_job(
                 json_mode,
                 &keystore_path,
                 &policy_path,
                 &data_dir,
-                JobKind::Single,
-                placement.priority.into(),
-                placement.retry_policy.into(),
+                planned.kind,
+                args.priority.into(),
+                args.retry_policy.into(),
                 FailurePolicy::FailFast,
-                if placement.no_wait { 0 } else { placement.wait },
-                placement.idempotency_key.clone(),
-                placement.sync.as_deref(),
-                placement.stats_json.as_deref(),
-                vec![shard],
+                if args.no_wait { 0 } else { args.wait },
+                args.idempotency_key.clone(),
+                args.sync.as_deref(),
+                args.stats_json.as_deref(),
+                planned.shards,
                 Vec::new(),
-                cmds,
+                planned.cmds,
             )
             .await?;
         }
         Commands::Test(args) => {
             let sparse_paths = normalize_sparse_paths(&args.sparse)?;
+            let filter_args = split_filter_args(&args.filter)?;
+            let default_scope = args
+                .dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.trim().is_empty());
+            // Fail fast on malformed `--cache-mount` flags before scanning the workspace.
+            let _ = parse_warm_cache_mounts(&args.warm_cache)?;
+
+            let use_nextest = match args.nextest {
+                Some(v) => v,
+                None => args.framework == CliTestFramework::CargoNextest,
+            };
+            let nextest_available = match args.nextest {
+                Some(true) => Some(true),
+                Some(false) => Some(false),
+                None if args.framework == CliTestFramework::CargoNextest => Some(true),
+                None => None,
+            };
+
             if args.affected {
                 if let Some(raw_img) = args.image.as_deref() {
                     validate_container_image(raw_img.trim())?;
@@ -886,25 +896,44 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     no_cache: args.no_cache,
                     timeout_secs: None,
                 };
+                let ext_opts = AffectedRunExtendedOptions {
+                    use_nextest,
+                    nextest_available,
+                    check_only: args.check,
+                    shards: args.shards.map(u32::from),
+                    ..AffectedRunExtendedOptions::default()
+                };
                 let cfg_for_plan = cfg.clone();
                 let mut result = tokio::task::spawn_blocking(move || {
-                    compute_node::affected::plan_affected_tests_for_workspace(
+                    plan_affected_tests_for_workspace_with_options(
                         &scan_dir,
                         &cfg_for_plan,
+                        &ext_opts,
                     )
                 })
                 .await
                 .map_err(|e| format!("affected test planner task failed: {e}"))??;
+
+                if !filter_args.is_empty() && !args.check {
+                    apply_filter_to_affected_targets(&mut result.affected_targets, &filter_args)?;
+                }
 
                 if args.dry_run || result.affected_targets.is_empty() {
                     let rows = result
                         .affected_targets
                         .iter()
                         .map(|t| {
+                            let shard_tag = match (t.shard_index, t.shard_count) {
+                                (Some(idx), Some(total)) if total > 1 => {
+                                    format!(" (shard {}/{total})", idx + 1)
+                                }
+                                _ => String::new(),
+                            };
                             format!(
-                                "  [{}] {}  cmd=`{}`",
+                                "  [{}] {}{}  cmd=`{}`",
                                 t.runner,
                                 t.target,
+                                shard_tag,
                                 t.command.join(" ")
                             )
                         })
@@ -923,18 +952,38 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     return Ok(ExitCode::SUCCESS);
                 }
 
-                let (job, mut cmds) = compute_node::affected::build_affected_job_spec(
+                let (job, mut cmds) = compute_node::affected::build_affected_job_spec_with_scope(
                     String::new(),
                     String::new(),
                     String::new(),
                     &result.affected_targets,
                     &cfg,
+                    args.warm_cache.cache_scope.as_deref().or(default_scope),
                 );
-                if !sparse_paths.is_empty() {
-                    for cmd in cmds.values_mut() {
+                let has_warm_override = args.warm_cache.no_warm_cache
+                    || args.warm_cache.cache_scope.is_some()
+                    || args.warm_cache.cache_read_only
+                    || !args.warm_cache.cache_mounts.is_empty()
+                    || !args.warm_cache.cache_ecosystems.is_empty();
+                for cmd in cmds.values_mut() {
+                    if !sparse_paths.is_empty() {
                         cmd.sparse_paths = sparse_paths.clone();
                     }
+                    if has_warm_override {
+                        let fallback_ecos: Vec<CacheEcosystem> = cmd
+                            .cache_policy
+                            .as_ref()
+                            .map(|p| p.mounts.iter().map(|m| m.ecosystem).collect())
+                            .unwrap_or_default();
+                        cmd.cache_policy = resolve_warm_cache_policy(
+                            &args.warm_cache,
+                            &fallback_ecos,
+                            &cmd.command,
+                            default_scope,
+                        )?;
+                    }
                 }
+                let exec_started = Instant::now();
                 let (resp, job_key, hub, sync_stats) = submit_encrypted_job_with_local_config(
                     &keystore_path,
                     &policy_path,
@@ -961,6 +1010,39 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 let Some(status) = final_status else {
                     return Ok(ExitCode::FAILURE);
                 };
+                if status.state == JobState::Completed {
+                    let elapsed_ms = u64::try_from(exec_started.elapsed().as_millis())
+                        .unwrap_or(u64::MAX)
+                        .max(1);
+                    let history_plan = ShardedTestPlan {
+                        framework: TestFramework::Cargo,
+                        image: String::new(),
+                        idempotent: true,
+                        shards: result
+                            .affected_targets
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, t)| PlannedTestShard {
+                                shard_id: format!("affected-{idx}"),
+                                shard_index: u32::try_from(idx).unwrap_or(u32::MAX),
+                                targets: vec![t.target.clone()],
+                                command: t.command.clone(),
+                                image: default_image_for_runner(&t.runner).to_owned(),
+                                estimated_ms: 15_000,
+                                use_action_cache: !args.no_cache,
+                                env: Default::default(),
+                            })
+                            .collect(),
+                    };
+                    if let Err(err) = record_completed_job_shard_durations(
+                        &config_dir,
+                        &history_plan,
+                        &status,
+                        elapsed_ms,
+                    ) {
+                        tracing::warn!(error = %err, "failed to record affected shard durations");
+                    }
+                }
                 result.status = if status.state == JobState::Completed {
                     "completed".into()
                 } else {
@@ -977,16 +1059,26 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
 
             let scan_dir = args.dir.clone();
             let framework_override = args.framework.into_override();
-            let shards_cap = usize::from(args.shards);
+            let shards_cap = usize::from(args.shards.unwrap_or(4));
             let image_override = args.image.clone();
             let no_cache = args.no_cache;
+            let scan_opts = TestRunScanOptions {
+                config_dir: Some(config_dir.clone()),
+                use_nextest,
+                nextest_available,
+                cargo_check: args.check,
+                cargo_clippy: args.include_clippy,
+                cargo_filter_args: filter_args,
+                ..TestRunScanOptions::default()
+            };
             let plan = tokio::task::spawn_blocking(move || {
-                scan_and_plan_test_run(
+                scan_and_plan_test_run_with_options(
                     &scan_dir,
                     framework_override,
                     shards_cap,
                     image_override.as_deref(),
                     no_cache,
+                    &scan_opts,
                 )
             })
             .await
@@ -1017,9 +1109,16 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 return Ok(ExitCode::SUCCESS);
             }
 
+            let fallback_ecosystems = cache_ecosystems_for_framework(plan.framework);
             let mut shards = Vec::with_capacity(plan.shards.len());
             let mut cmds = HashMap::with_capacity(plan.shards.len());
-            for s in plan.shards {
+            for s in &plan.shards {
+                let cache_policy = resolve_warm_cache_policy(
+                    &args.warm_cache,
+                    &fallback_ecosystems,
+                    &s.command,
+                    default_scope,
+                )?;
                 shards.push(ShardSpec {
                     shard_id: s.shard_id.clone(),
                     shard_index: s.shard_index,
@@ -1030,21 +1129,27 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     ..ShardSpec::default()
                 });
                 cmds.insert(
-                    s.shard_id,
+                    s.shard_id.clone(),
                     EncryptedShardCommand {
-                        image: Some(s.image),
-                        command: s.command,
-                        env: Vec::new(),
+                        image: Some(s.image.clone()),
+                        command: s.command.clone(),
+                        env: s.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
                         sparse_paths: sparse_paths.clone(),
+                        cache_policy,
                     },
                 );
             }
+            let exec_started = Instant::now();
             let (resp, job_key, hub, sync_stats) = submit_encrypted_job_with_local_config(
                 &keystore_path,
                 &policy_path,
                 &data_dir,
                 SubmitEncryptedShardsParams {
-                    kind: JobKind::Fanout,
+                    kind: if shards.len() > 1 {
+                        JobKind::Fanout
+                    } else {
+                        JobKind::Single
+                    },
                     priority: args.priority.into(),
                     retry_policy: RetryPolicy::Idempotent,
                     failure_policy: FailurePolicy::ContinueOnError,
@@ -1070,6 +1175,16 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             let Some(status) = final_status else {
                 return Ok(ExitCode::FAILURE);
             };
+            if status.state == JobState::Completed {
+                let elapsed_ms = u64::try_from(exec_started.elapsed().as_millis())
+                    .unwrap_or(u64::MAX)
+                    .max(1);
+                if let Err(err) =
+                    record_completed_job_shard_durations(&config_dir, &plan, &status, elapsed_ms)
+                {
+                    tracing::warn!(error = %err, "failed to record test shard durations");
+                }
+            }
             if json_mode && let Ok(summary) = serde_json::to_string_pretty(&status) {
                 println!("{summary}");
             }
@@ -1218,31 +1333,14 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 }
             }
         }
-        Commands::Presets => {
-            let presets = workload_presets();
-            let human = presets
-                .iter()
-                .map(|p| {
-                    let vram_gib = p.min_vram_bytes / (1024 * 1024 * 1024);
-                    let gpu_col = if p.requires_gpu {
-                        format!("GPU >= {vram_gib} GiB")
-                    } else if vram_gib > 0 {
-                        format!("Optional GPU ({vram_gib} GiB)")
-                    } else {
-                        "CPU".to_owned()
-                    };
-                    format!(
-                        "{:<20}  {:<24}  image={}  cmd=`{}`  ({})",
-                        p.id,
-                        gpu_col,
-                        p.image,
-                        p.default_command.join(" "),
-                        p.description
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            print_output(json_mode, &presets, &human);
+        Commands::Presets(args) => {
+            let mut views = workload_preset_views();
+            if let Some(cat) = args.category {
+                let target: PresetCategory = cat.into();
+                views.retain(|v| v.category == target);
+            }
+            let human = format_presets_human(&views);
+            print_output(json_mode, &views, &human);
         }
         Commands::Fanout(args) => {
             let mut base_constraints = constraints_from_placement(&args.placement);
@@ -1257,7 +1355,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             let mut idempotency_key = args.placement.idempotency_key.clone();
             let mut sync_root = args.placement.sync.clone();
 
-            let (shards, cmds) = if let Some(spec_path) = &args.spec {
+            let (shards, mut cmds) = if let Some(spec_path) = &args.spec {
                 if !args.shards.is_empty() {
                     return Err("cannot combine --spec with --shard flags".into());
                 }
@@ -1289,6 +1387,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 )?
             };
 
+            apply_warm_cache_to_cmds(&args.placement.warm_cache, sync_root.as_deref(), &mut cmds)?;
             submit_cli_job(
                 json_mode,
                 &keystore_path,
@@ -1321,7 +1420,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             let mut idempotency_key = args.placement.idempotency_key.clone();
             let mut sync_root = args.placement.sync.clone();
 
-            let (shards, edges, cmds) = if let Some(spec_path) = &args.spec {
+            let (shards, edges, mut cmds) = if let Some(spec_path) = &args.spec {
                 if !args.shards.is_empty() || !args.edges.is_empty() {
                     return Err("cannot combine --spec with --shard or --edge flags".into());
                 }
@@ -1360,6 +1459,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             };
 
             let _ = DagPlan::build(&shards, &edges)?;
+            apply_warm_cache_to_cmds(&args.placement.warm_cache, sync_root.as_deref(), &mut cmds)?;
             submit_cli_job(
                 json_mode,
                 &keystore_path,
@@ -1952,7 +2052,11 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
             None => {
                 let store = Arc::new(FileKeyStore::new(&keystore_path));
-                let backend = Arc::new(compute_mcp::LiveHubBackend::new(store));
+                let backend = Arc::new(compute_mcp::LiveHubBackend::new(store).with_local_paths(
+                    config_dir,
+                    data_dir.clone(),
+                    ipc_endpoint,
+                ));
                 let mcp_data_dir = resolve_data_dir(&policy_path, &data_dir);
                 if let Some(addr_raw) = args.http {
                     let addr = compute_mcp::parse_loopback_addr(&addr_raw)?;
@@ -1984,6 +2088,388 @@ fn constraints_from_placement(p: &SubmitPlacementArgs) -> ShardConstraints {
         pinned_node_id: p.node.clone(),
         ..ShardConstraints::default()
     }
+}
+
+fn format_cache_status_human(st: &CacheStatusView) -> String {
+    format!(
+        "cache used={}B / {}B (blobs={}, warm_cache={}B, warm_entries={}, warm_pinned={}, host_free={}B, disk_pressure={})",
+        st.used_bytes,
+        st.max_storage_bytes,
+        st.blob_count,
+        st.warm_cache_bytes,
+        st.warm_cache_entries,
+        st.warm_cache_pinned,
+        st.host_free_bytes,
+        st.disk_pressure
+    )
+}
+
+fn format_presets_human(views: &[WorkloadPresetView]) -> String {
+    if views.is_empty() {
+        return "no presets matched".to_owned();
+    }
+    views
+        .iter()
+        .map(|v| {
+            let cat = match v.category {
+                PresetCategory::BuildTest => "build-test",
+                PresetCategory::AiBatch => "ai-batch",
+            };
+            let aliases = if v.aliases.is_empty() {
+                String::new()
+            } else {
+                format!(" (aliases: {})", v.aliases.join(", "))
+            };
+            let ecos = if v.cache_ecosystems.is_empty() {
+                "none".to_owned()
+            } else {
+                v.cache_ecosystems
+                    .iter()
+                    .map(|e| e.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            format!(
+                "{:<18}  [{:<10}]  shards={}  cache=[{}]  image={}  cmd=`{}`{}  — {}",
+                v.id,
+                cat,
+                v.recommended_shards,
+                ecos,
+                v.default_image,
+                v.command_template,
+                aliases,
+                v.description
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn parse_warm_cache_mounts(
+    warm: &WarmCacheArgs,
+) -> Result<Vec<CacheMountSpec>, Box<dyn std::error::Error>> {
+    let mut mounts = Vec::with_capacity(warm.cache_mounts.len());
+    for raw in &warm.cache_mounts {
+        mounts.push(parse_cache_mount_spec(raw)?);
+    }
+    Ok(mounts)
+}
+
+fn resolve_warm_cache_policy(
+    warm: &WarmCacheArgs,
+    fallback_ecosystems: &[CacheEcosystem],
+    command: &[String],
+    default_scope: Option<&str>,
+) -> Result<Option<CacheMountPolicy>, Box<dyn std::error::Error>> {
+    if warm.no_warm_cache {
+        return Ok(Some(CacheMountPolicy {
+            enabled: false,
+            ..CacheMountPolicy::default()
+        }));
+    }
+
+    let explicit_mounts = parse_warm_cache_mounts(warm)?;
+    let has_explicit_opts = warm.cache_scope.is_some()
+        || warm.cache_read_only
+        || !explicit_mounts.is_empty()
+        || !warm.cache_ecosystems.is_empty();
+
+    if !has_explicit_opts && fallback_ecosystems.is_empty() {
+        return Ok(None);
+    }
+
+    let mut ecosystems: Vec<CacheEcosystem> = warm
+        .cache_ecosystems
+        .iter()
+        .copied()
+        .map(Into::into)
+        .collect();
+    if ecosystems.is_empty() && explicit_mounts.is_empty() {
+        if !fallback_ecosystems.is_empty() {
+            ecosystems.extend_from_slice(fallback_ecosystems);
+        } else {
+            ecosystems = detect_cache_ecosystems_from_command(command);
+        }
+    }
+
+    let mut mounts = default_mounts_for_ecosystems(&ecosystems);
+    for mut m in explicit_mounts {
+        if warm.cache_read_only {
+            m.mode = CacheMode::ReadOnly;
+        }
+        mounts.push(m);
+    }
+
+    if mounts.is_empty() && !has_explicit_opts {
+        return Ok(None);
+    }
+
+    let scope_key = warm
+        .cache_scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| default_scope.map(str::trim).filter(|s| !s.is_empty()))
+        .map(normalize_scope_key);
+
+    let policy = CacheMountPolicy {
+        enabled: true,
+        scope_key,
+        toolchain_tag: None,
+        mounts,
+        read_only: warm.cache_read_only,
+        max_cache_bytes: None,
+    };
+    Ok(Some(normalize_and_validate_policy(&policy)?))
+}
+
+fn apply_warm_cache_to_cmds(
+    warm: &WarmCacheArgs,
+    sync_root: Option<&Path>,
+    cmds: &mut HashMap<String, EncryptedShardCommand>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let has_override = warm.no_warm_cache
+        || warm.cache_scope.is_some()
+        || warm.cache_read_only
+        || !warm.cache_mounts.is_empty()
+        || !warm.cache_ecosystems.is_empty();
+    if !has_override {
+        return Ok(());
+    }
+    let default_scope = sync_root
+        .and_then(|d| d.file_name())
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.trim().is_empty());
+    for cmd in cmds.values_mut() {
+        cmd.cache_policy = resolve_warm_cache_policy(warm, &[], &cmd.command, default_scope)?;
+    }
+    Ok(())
+}
+
+fn split_filter_args(raw: &[String]) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let mut out = Vec::new();
+    for item in raw {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            return Err("--filter expression cannot be empty".into());
+        }
+        let words = split_command_words(trimmed)?;
+        out.extend(words);
+    }
+    Ok(out)
+}
+
+fn apply_filter_to_affected_targets(
+    targets: &mut [compute_contracts::AffectedTarget],
+    filter_args: &[String],
+) -> Result<(), Box<dyn std::error::Error>> {
+    if filter_args.is_empty() {
+        return Ok(());
+    }
+    for tok in filter_args {
+        if tok.is_empty() || tok.chars().any(|c| c.is_control() || c == '\0') {
+            return Err(format!("unsafe --filter token `{tok}`").into());
+        }
+    }
+    for target in targets {
+        if target.target.ends_with(":check") || target.target.ends_with(":clippy") {
+            continue;
+        }
+        match target.runner.as_str() {
+            "cargo" | "cargo-nextest" => {
+                target.command.push("--".to_owned());
+                target.command.extend(filter_args.iter().cloned());
+            }
+            "vitest" => {
+                let expr = filter_args.join(" ");
+                if expr.starts_with('-') {
+                    return Err(format!("unsafe vitest --filter expression `{expr}`").into());
+                }
+                target.command.push("-t".to_owned());
+                target.command.push(expr);
+            }
+            "playwright" => {
+                let expr = filter_args.join(" ");
+                if expr.starts_with('-') {
+                    return Err(format!("unsafe playwright --filter expression `{expr}`").into());
+                }
+                target.command.push("--grep".to_owned());
+                target.command.push(expr);
+            }
+            "pytest" => {
+                let expr = filter_args.join(" ");
+                if expr.starts_with('-') {
+                    return Err(format!("unsafe pytest --filter expression `{expr}`").into());
+                }
+                target.command.push("-k".to_owned());
+                target.command.push(expr);
+            }
+            "go" | "go-test" => {
+                let expr = filter_args.join(" ");
+                if expr.starts_with('-') {
+                    return Err(format!("unsafe go --filter expression `{expr}`").into());
+                }
+                target.command.push("-run".to_owned());
+                target.command.push(expr);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+struct PlannedCliRun {
+    kind: JobKind,
+    shards: Vec<ShardSpec>,
+    cmds: HashMap<String, EncryptedShardCommand>,
+}
+
+fn command_has_shard_placeholders(command: &[String]) -> bool {
+    command.iter().any(|tok| {
+        tok.contains("{shard_index}")
+            || tok.contains("{shard_zero_index}")
+            || tok.contains("{shard_count}")
+    })
+}
+
+fn plan_cli_run_job(args: &RunArgs) -> Result<PlannedCliRun, Box<dyn std::error::Error>> {
+    let preset = match args.preset.as_deref() {
+        Some(id) => {
+            let found = find_workload_preset(id).ok_or_else(|| {
+                let valid: Vec<&str> = workload_presets().iter().map(|p| p.id).collect();
+                format!(
+                    "unknown preset `{id}`; available presets: {}",
+                    valid.join(", ")
+                )
+            })?;
+            Some(found)
+        }
+        None => None,
+    };
+
+    let requested_shards = args
+        .shards
+        .map(usize::from)
+        .or_else(|| preset.map(|p| usize::try_from(p.recommended_shards).unwrap_or(1)))
+        .unwrap_or(1);
+    validate_shard_count(requested_shards)?;
+
+    let command: Vec<String> = if !args.command.is_empty() {
+        args.command.clone()
+    } else if let Some(p) = preset {
+        if requested_shards > 1
+            && (p.command_template.contains("{shard_index}")
+                || p.command_template.contains("{shard_zero_index}"))
+        {
+            split_command_words(p.command_template)?
+        } else {
+            p.default_command.iter().map(|s| (*s).to_owned()).collect()
+        }
+    } else {
+        return Err("specify a command after `--` or pass `--preset <ID>`".into());
+    };
+
+    let effective_image = args
+        .image
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| preset.map(|p| p.image.to_owned()));
+    if let Some(ref img) = effective_image {
+        validate_container_image(img)?;
+    }
+
+    let placement = args.placement();
+    let mut constraints = constraints_from_placement(&placement);
+    let sparse_paths = normalize_sparse_paths(&args.sparse)?;
+    if let Some(p) = preset {
+        if p.requires_gpu {
+            constraints.gpu_required = true;
+        }
+        if constraints.gpu_required && constraints.min_vram_bytes == 0 && p.min_vram_bytes > 0 {
+            constraints.min_vram_bytes = p.min_vram_bytes;
+        }
+    }
+
+    let default_scope = args
+        .sync
+        .as_deref()
+        .and_then(|d| d.file_name())
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.trim().is_empty());
+    let fallback_ecosystems: Vec<CacheEcosystem> = preset
+        .map(|p| p.cache_ecosystems.to_vec())
+        .unwrap_or_default();
+    let cache_policy = resolve_warm_cache_policy(
+        &args.warm_cache,
+        &fallback_ecosystems,
+        &command,
+        default_scope,
+    )?;
+
+    if requested_shards > 1 || command_has_shard_placeholders(&command) {
+        let plan = plan_generic_shards(
+            &command,
+            requested_shards,
+            effective_image.as_deref(),
+            placement.cache,
+        )?;
+        let kind = if plan.shards.len() > 1 {
+            JobKind::Fanout
+        } else {
+            JobKind::Single
+        };
+        let mut shards = Vec::with_capacity(plan.shards.len());
+        let mut cmds = HashMap::with_capacity(plan.shards.len());
+        for s in plan.shards {
+            let mut env: Vec<(String, String)> = s.env.into_iter().collect();
+            env.sort_by(|a, b| a.0.cmp(&b.0));
+            shards.push(ShardSpec {
+                shard_id: s.shard_id.clone(),
+                shard_index: s.shard_index,
+                estimated_ms: s.estimated_ms,
+                use_action_cache: s.use_action_cache,
+                constraints: constraints.clone(),
+                ..ShardSpec::default()
+            });
+            cmds.insert(
+                s.shard_id,
+                EncryptedShardCommand {
+                    image: Some(s.image),
+                    command: s.command,
+                    env,
+                    sparse_paths: sparse_paths.clone(),
+                    cache_policy: cache_policy.clone(),
+                },
+            );
+        }
+        return Ok(PlannedCliRun { kind, shards, cmds });
+    }
+
+    let shard_id = "shard-0".to_string();
+    let shard = ShardSpec {
+        shard_id: shard_id.clone(),
+        shard_index: 0,
+        use_action_cache: placement.cache,
+        constraints,
+        ..ShardSpec::default()
+    };
+    let cmds = HashMap::from([(
+        shard_id,
+        EncryptedShardCommand {
+            image: effective_image,
+            command,
+            env: Vec::new(),
+            sparse_paths,
+            cache_policy,
+        },
+    )]);
+    Ok(PlannedCliRun {
+        kind: JobKind::Single,
+        shards: vec![shard],
+        cmds,
+    })
 }
 
 async fn stream_job_logs(
@@ -2821,5 +3307,284 @@ mod tests {
         let parsed: SyncStats = serde_json::from_str(&raw).expect("parse stats json");
         assert_eq!(parsed, stats);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage3_plan_cli_run_expands_generic_shards_presets_aliases_and_warm_caches() {
+        use super::{format_cache_status_human, format_presets_human, plan_cli_run_job};
+        use compute_contracts::{CacheEcosystem, CacheMode, CacheStatusView, JobKind};
+
+        // 1. Generic multi-shard run expands placeholders and injects ORBYN_SHARD_* env vars.
+        let generic_cli = Cli::try_parse_from([
+            "orbyn-compute",
+            "run",
+            "--shards",
+            "3",
+            "--image",
+            "python:3.12-slim",
+            "--cache-scope",
+            "My/Repo",
+            "--cache-read-only",
+            "--cache-ecosystem",
+            "python",
+            "--cache-mount",
+            "custom:extra=/cache/extra:EXTRA_DIR",
+            "--",
+            "python3",
+            "worker.py",
+            "--part",
+            "{shard_index}/{shard_count}",
+            "--zero",
+            "{shard_zero_index}",
+        ])
+        .expect("parse generic sharded run");
+        let Commands::Run(run_args) = generic_cli.command else {
+            panic!("expected Run");
+        };
+        let planned = plan_cli_run_job(&run_args).expect("plan generic sharded run");
+        assert_eq!(planned.kind, JobKind::Fanout);
+        assert_eq!(planned.shards.len(), 3);
+        assert_eq!(
+            planned.cmds["shard-0"].command,
+            vec!["python3", "worker.py", "--part", "1/3", "--zero", "0"]
+        );
+        assert_eq!(
+            planned.cmds["shard-2"].command,
+            vec!["python3", "worker.py", "--part", "3/3", "--zero", "2"]
+        );
+        assert_eq!(
+            planned.cmds["shard-1"].env,
+            vec![
+                ("ORBYN_SHARD_COUNT".to_owned(), "3".to_owned()),
+                ("ORBYN_SHARD_INDEX".to_owned(), "2".to_owned()),
+                ("ORBYN_SHARD_ZERO_INDEX".to_owned(), "1".to_owned()),
+            ]
+        );
+        let pol = planned.cmds["shard-0"]
+            .cache_policy
+            .as_ref()
+            .expect("cache policy");
+        assert!(pol.enabled);
+        assert!(pol.read_only);
+        assert_eq!(pol.scope_key.as_deref(), Some("my-repo"));
+        assert!(pol.mounts.iter().all(|m| m.mode == CacheMode::ReadOnly));
+        assert!(
+            pol.mounts
+                .iter()
+                .any(|m| m.ecosystem == CacheEcosystem::Python)
+        );
+        assert!(
+            pol.mounts
+                .iter()
+                .any(|m| m.key == "extra" && m.env_var.as_deref() == Some("EXTRA_DIR"))
+        );
+
+        // 2. Preset alias (`node-vitest`) supplies defaults while explicit --image/--shards override.
+        let vitest_alias_cli = Cli::try_parse_from([
+            "orbyn-compute",
+            "run",
+            "--preset",
+            "node-vitest",
+            "--shards",
+            "2",
+            "--image",
+            "node:22-bookworm",
+        ])
+        .expect("parse preset alias");
+        let Commands::Run(vitest_args) = vitest_alias_cli.command else {
+            panic!("expected Run");
+        };
+        let vitest_plan = plan_cli_run_job(&vitest_args).expect("plan vitest preset");
+        assert_eq!(vitest_plan.kind, JobKind::Fanout);
+        assert_eq!(vitest_plan.shards.len(), 2);
+        assert_eq!(
+            vitest_plan.cmds["shard-0"].image.as_deref(),
+            Some("node:22-bookworm")
+        );
+        assert_eq!(
+            vitest_plan.cmds["shard-1"].command,
+            vec!["npx", "vitest", "run", "--shard=2/2"]
+        );
+        assert!(
+            vitest_plan.cmds["shard-0"]
+                .cache_policy
+                .as_ref()
+                .is_some_and(
+                    |p| p.enabled && p.mounts.iter().any(|m| m.ecosystem == CacheEcosystem::Node)
+                )
+        );
+
+        // 3. Preset alias (`python-pytest`) + --no-warm-cache disables warm cache mounts.
+        let pytest_alias_cli = Cli::try_parse_from([
+            "orbyn-compute",
+            "run",
+            "--preset",
+            "python-pytest",
+            "--no-warm-cache",
+            "--shards",
+            "1",
+            "--",
+            "pytest",
+            "-q",
+        ])
+        .expect("parse python-pytest");
+        let Commands::Run(py_args) = pytest_alias_cli.command else {
+            panic!("expected Run");
+        };
+        let py_plan = plan_cli_run_job(&py_args).expect("plan pytest override");
+        assert_eq!(py_plan.kind, JobKind::Single);
+        assert_eq!(py_plan.cmds["shard-0"].command, vec!["pytest", "-q"]);
+        assert_eq!(
+            py_plan.cmds["shard-0"]
+                .cache_policy
+                .as_ref()
+                .map(|p| p.enabled),
+            Some(false)
+        );
+
+        // 4. CacheStatusView human formatter surfaces warm_cache_bytes, entries, and pinned.
+        let cache_view = CacheStatusView {
+            data_dir: "/tmp/cas".into(),
+            used_bytes: 1024,
+            max_storage_bytes: 2048,
+            host_free_bytes: 4096,
+            min_free_disk_bytes: 512,
+            blob_count: 3,
+            disk_pressure: false,
+            warm_cache_bytes: 9876,
+            warm_cache_entries: 4,
+            warm_cache_pinned: 2,
+        };
+        let cache_text = format_cache_status_human(&cache_view);
+        assert!(cache_text.contains("warm_cache=9876B"), "{cache_text}");
+        assert!(cache_text.contains("warm_entries=4"), "{cache_text}");
+        assert!(cache_text.contains("warm_pinned=2"), "{cache_text}");
+
+        // 5. Presets human formatter includes all 10 curated presets.
+        let preset_views = compute_core::workflows::workload_preset_views();
+        let presets_text = format_presets_human(&preset_views);
+        assert!(presets_text.contains("rust-test"), "{presets_text}");
+        assert!(presets_text.contains("playwright-e2e"), "{presets_text}");
+        assert!(presets_text.contains("llama-cpp-batch"), "{presets_text}");
+    }
+
+    #[tokio::test]
+    async fn stage3_cli_presets_category_and_affected_nextest_check_shards_dry_run() {
+        use super::run_cli;
+        use std::process::Command as StdCommand;
+        use std::process::ExitCode;
+
+        // 1. `presets --category build-test` and `presets --category ai-batch` run offline.
+        for cat in ["build-test", "ai-batch"] {
+            let cli =
+                Cli::try_parse_from(["orbyn-compute", "--json", "presets", "--category", cat])
+                    .expect("parse presets category");
+            let code = run_cli(cli).await.expect("presets category");
+            assert_eq!(code, ExitCode::SUCCESS);
+        }
+
+        // 2. `test --nextest --clippy --filter` and `test --affected --shards 2 --nextest` dry-run.
+        let repo = std::env::temp_dir().join(format!("orbyn-cli-stage3-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(repo.join("crates/alpha/src")).expect("mkdir");
+        std::fs::write(
+            repo.join("Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = [\"crates/alpha\"]\n",
+        )
+        .expect("root toml");
+        std::fs::write(
+            repo.join("crates/alpha/Cargo.toml"),
+            "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("alpha toml");
+        std::fs::write(
+            repo.join("crates/alpha/src/lib.rs"),
+            "pub fn a() -> i32 { 1 }\n",
+        )
+        .expect("lib");
+
+        let git = |args: &[&str]| {
+            let status = StdCommand::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "test@orbyn.dev"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+
+        git(&["checkout", "-b", "feat/stage3"]);
+        std::fs::write(
+            repo.join("crates/alpha/src/lib.rs"),
+            "pub fn a() -> i32 { 2 }\n",
+        )
+        .expect("edit lib");
+        git(&["add", "."]);
+        git(&["commit", "-m", "edit alpha"]);
+
+        let test_dry = Cli::try_parse_from([
+            "orbyn-compute",
+            "--json",
+            "test",
+            repo.to_str().expect("utf8"),
+            "--nextest",
+            "--clippy",
+            "--filter",
+            "smoke",
+            "--shards",
+            "2",
+            "--dry-run",
+        ])
+        .expect("parse test nextest dry-run");
+        assert_eq!(
+            run_cli(test_dry).await.expect("test dry-run"),
+            ExitCode::SUCCESS
+        );
+
+        let aff_dry = Cli::try_parse_from([
+            "orbyn-compute",
+            "--json",
+            "test",
+            repo.to_str().expect("utf8"),
+            "--affected",
+            "--base-ref",
+            "main",
+            "--nextest",
+            "--clippy",
+            "--shards",
+            "2",
+            "--filter",
+            "smoke",
+            "--dry-run",
+        ])
+        .expect("parse affected nextest sharded dry-run");
+        assert_eq!(
+            run_cli(aff_dry).await.expect("affected dry-run"),
+            ExitCode::SUCCESS
+        );
+
+        let check_dry = Cli::try_parse_from([
+            "orbyn-compute",
+            "--json",
+            "test",
+            repo.to_str().expect("utf8"),
+            "--affected",
+            "--base-ref",
+            "main",
+            "--check",
+            "--clippy",
+            "--dry-run",
+        ])
+        .expect("parse affected check dry-run");
+        assert_eq!(
+            run_cli(check_dry).await.expect("check dry-run"),
+            ExitCode::SUCCESS
+        );
+
+        let _ = std::fs::remove_dir_all(&repo);
     }
 }

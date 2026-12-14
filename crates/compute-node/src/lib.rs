@@ -20,6 +20,7 @@ pub mod runner;
 pub mod service;
 pub mod shell;
 pub mod snapshots;
+pub mod warm_cache;
 pub mod worker;
 
 pub use error::NodeError;

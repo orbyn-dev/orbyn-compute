@@ -9,19 +9,30 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use compute_contracts::{
-    DeviceRole, FailurePolicy, JobKind, JobPriority, JobSpec, JobStatusResponse, LocalIpcRequest,
-    LocalIpcResponse, RetryPolicy, SandboxKind, ShardConstraints, ShardEdge, ShardSpec,
-    SubmitJobResponse, SubmitSyncStats, SyncStats,
+    CacheEcosystem, CacheMountPolicy, DeviceRole, FailurePolicy, JobKind, JobPriority, JobSpec,
+    JobStatusResponse, LocalIpcRequest, LocalIpcResponse, RetryPolicy, SandboxKind,
+    ShardConstraints, ShardEdge, ShardSpec, ShardState, SubmitJobResponse, SubmitSyncStats,
+    SyncStats,
 };
+use compute_core::cache_policy::{
+    build_cache_policy, detect_cache_ecosystems_from_command, detect_cache_ecosystems_from_files,
+    normalize_scope_key,
+};
+use compute_core::derived::ShardDurationHistory;
 use compute_core::sparse::normalize_sparse_paths;
 use compute_core::workflows::{
-    CargoDiscovery, ShardedTestPlan, TestDiscoveryInput, TestFramework, TestTarget,
-    package_json_uses_vitest, parse_cargo_toml_summary, plan_sharded_test_run,
+    CargoDiscovery, JsPackageManager, PythonRunner, ShardedTestPlan, TestDiscoveryInput,
+    TestFramework, TestTarget, package_json_uses_playwright, package_json_uses_vitest,
+    parse_cargo_toml_summary, plan_sharded_test_run,
 };
 use compute_crypto::{AccountObjectKey, JobKey, ManifestInputFile};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+use crate::affected::{
+    detect_cargo_nextest_available, detect_python_runner, find_playwright_config,
+};
 
 use crate::aok::{AokStore, EngineKeychainClient, sync_and_ensure_aok};
 use crate::client::{
@@ -482,12 +493,29 @@ pub async fn submit_encrypted_shards_with_aok_and_stats(
             data: bytes,
         })
         .collect();
+    let file_paths: Vec<String> = synced.iter().map(|(path, _, _)| path.clone()).collect();
+    let default_scope = params
+        .sync_dir
+        .and_then(|d| d.file_name())
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&identity.account_id);
 
     let mut shard_commands = params.shard_commands;
-    for cmd in shard_commands.values_mut() {
+    for (shard_id, cmd) in &mut shard_commands {
         if !cmd.sparse_paths.is_empty() {
             cmd.sparse_paths = normalize_sparse_paths(&cmd.sparse_paths)
                 .map_err(|e| NodeError::InvalidInput(e.to_string()))?;
+        }
+        let constraint_disabled = params
+            .shards
+            .iter()
+            .find(|s| &s.shard_id == shard_id)
+            .and_then(|s| s.constraints.cache_policy.as_ref())
+            .is_some_and(|p| !p.enabled);
+        if cmd.cache_policy.is_none() && !constraint_disabled {
+            cmd.cache_policy =
+                detect_default_cache_policy(&file_paths, &cmd.command, default_scope);
         }
     }
 
@@ -1361,8 +1389,31 @@ pub async fn login_device_with_client(
     Ok(summary)
 }
 
+/// Detects ecosystems from synced workspace files and command tokens, returning a normalized
+/// [`CacheMountPolicy`] (or `None` when no known ecosystem is active).
+pub fn detect_default_cache_policy(
+    file_paths: &[String],
+    command: &[String],
+    raw_scope_key: &str,
+) -> Option<CacheMountPolicy> {
+    let file_ecos = detect_cache_ecosystems_from_files(file_paths);
+    let cmd_ecos = detect_cache_ecosystems_from_command(command);
+    let mut combined: Vec<CacheEcosystem> = Vec::new();
+    for eco in cmd_ecos.into_iter().chain(file_ecos) {
+        if !combined.contains(&eco) {
+            combined.push(eco);
+        }
+    }
+    if combined.is_empty() {
+        return None;
+    }
+    let scope = normalize_scope_key(raw_scope_key);
+    build_cache_policy(&combined, Some(&scope), None, false, None).ok()
+}
+
 /// Signs out the current session, notifies the running local daemon IPC if reachable, and
-/// clears `identity.json` and `pending-signup.json` on disk via a blocking worker thread when `forget_keys` is true.
+/// clears `identity.json`, `pending-signup.json`, approval/AOK/snapshot state, and warm caches
+/// via a blocking worker thread when `forget_keys` is true.
 pub async fn logout_device(
     config_dir: &Path,
     ipc_endpoint: &str,
@@ -1378,7 +1429,15 @@ pub async fn logout_device(
             FilePendingSignupStore::new(pending_path).clear()?;
             crate::approval::clear_approval_state(&approval_dir)?;
             AokStore::for_config_dir(&approval_dir).delete()?;
-            crate::snapshots::SnapshotStore::for_config_dir(&approval_dir).delete()
+            crate::snapshots::SnapshotStore::for_config_dir(&approval_dir).delete()?;
+            let policy_path = approval_dir.join("node-policy.toml");
+            if policy_path.exists() {
+                let data_dir = resolve_data_dir(&policy_path, &crate::platform::default_data_dir());
+                crate::warm_cache::WarmCacheStore::wipe_dir(&data_dir)?;
+            } else if approval_dir == crate::platform::default_config_dir() {
+                crate::warm_cache::WarmCacheStore::wipe_dir(&crate::platform::default_data_dir())?;
+            }
+            crate::warm_cache::WarmCacheStore::wipe_dir(&approval_dir)
         })
         .await?;
     }
@@ -1589,18 +1648,133 @@ fn discover_cargo_workspace_crates(
     crates
 }
 
-/// Scans `dir` for Cargo, Pytest, or Vitest test targets and builds a deterministic sharded
-/// execution plan via `compute_core::workflows::plan_sharded_test_run`.
-pub fn scan_and_plan_test_run(
+/// Options controlling polyglot test discovery and sharded test planning.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TestRunScanOptions {
+    pub config_dir: Option<PathBuf>,
+    pub duration_history: Option<ShardDurationHistory>,
+    pub use_nextest: bool,
+    pub nextest_available: Option<bool>,
+    pub cargo_check: bool,
+    pub cargo_clippy: bool,
+    pub cargo_filter_args: Vec<String>,
+    pub prefer_native_sharding: bool,
+    pub generic_command: Vec<String>,
+    pub js_package_manager: Option<JsPackageManager>,
+    pub python_runner: Option<PythonRunner>,
+}
+
+/// Loads persisted [`ShardDurationHistory`] from `<config_dir>/snapshots.json` (falling back
+/// to empty history when missing or unreadable).
+pub fn load_shard_duration_history(config_dir: &Path) -> ShardDurationHistory {
+    crate::snapshots::SnapshotStore::for_config_dir(config_dir)
+        .load()
+        .map(|doc| doc.shard_durations)
+        .unwrap_or_default()
+}
+
+/// Persists raw `(shard_key, duration_ms)` observations into `<config_dir>/snapshots.json`.
+pub fn record_shard_duration_observations(
+    config_dir: &Path,
+    observations: &[(String, u64)],
+) -> Result<(), NodeError> {
+    crate::snapshots::SnapshotStore::for_config_dir(config_dir).record_shard_durations(observations)
+}
+
+/// Records observed per-shard durations `(shard_id, duration_ms)` against a [`ShardedTestPlan`],
+/// updating each target key in [`ShardDurationHistory`] for future LPT shard balancing.
+pub fn record_plan_shard_durations(
+    config_dir: &Path,
+    plan: &ShardedTestPlan,
+    shard_durations_ms: &[(String, u64)],
+) -> Result<(), NodeError> {
+    let mut observations = Vec::new();
+    for (shard_id, dur_ms) in shard_durations_ms {
+        let Some(planned) = plan.shards.iter().find(|s| &s.shard_id == shard_id) else {
+            continue;
+        };
+        if planned.targets.is_empty() {
+            continue;
+        }
+        let per_target = (*dur_ms / (planned.targets.len() as u64)).max(1);
+        for target in &planned.targets {
+            observations.push((target.clone(), per_target));
+        }
+    }
+    record_shard_duration_observations(config_dir, &observations)
+}
+
+/// Updates [`ShardDurationHistory`] from a completed [`JobStatusResponse`] and wall-clock `elapsed_ms`.
+pub fn record_completed_job_shard_durations(
+    config_dir: &Path,
+    plan: &ShardedTestPlan,
+    status: &JobStatusResponse,
+    elapsed_ms: u64,
+) -> Result<(), NodeError> {
+    let completed_ids: Vec<(String, u64)> = status
+        .shards
+        .iter()
+        .filter(|s| s.state == ShardState::Completed && !s.cache_hit)
+        .map(|s| (s.shard_id.clone(), elapsed_ms.max(1)))
+        .collect();
+    record_plan_shard_durations(config_dir, plan, &completed_ids)
+}
+
+fn is_playwright_file(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    let in_pw_dir = lower.starts_with("e2e/")
+        || lower.contains("/e2e/")
+        || lower.starts_with("playwright/")
+        || lower.contains("/playwright/");
+    in_pw_dir && is_vitest_file(rel)
+}
+
+fn collect_go_packages(files: &[(String, PathBuf, u64)]) -> Vec<TestTarget> {
+    let mut test_pkg_weights: std::collections::BTreeMap<String, u64> =
+        std::collections::BTreeMap::new();
+    let mut any_go_weights: std::collections::BTreeMap<String, u64> =
+        std::collections::BTreeMap::new();
+
+    for (rel, _, len) in files {
+        if !rel.ends_with(".go") {
+            continue;
+        }
+        let pkg = match rel.rsplit_once('/') {
+            Some((dir, _)) if !dir.is_empty() => format!("./{dir}"),
+            _ => ".".to_owned(),
+        };
+        let entry = any_go_weights.entry(pkg.clone()).or_insert(0);
+        *entry = entry.saturating_add(*len);
+        if rel.ends_with("_test.go") {
+            let t_entry = test_pkg_weights.entry(pkg).or_insert(0);
+            *t_entry = t_entry.saturating_add(*len);
+        }
+    }
+
+    let source = if test_pkg_weights.is_empty() {
+        any_go_weights
+    } else {
+        test_pkg_weights
+    };
+    source
+        .into_iter()
+        .map(|(label, weight_bytes)| TestTarget {
+            label,
+            weight_bytes: weight_bytes.max(512),
+        })
+        .collect()
+}
+
+/// Discovers Cargo, Pytest, Vitest, Playwright, Go, and Generic test metadata in `dir`.
+pub fn discover_test_input(
     dir: &Path,
-    framework: Option<TestFramework>,
-    max_shards: usize,
-    image: Option<&str>,
-    no_cache: bool,
-) -> Result<ShardedTestPlan, NodeError> {
+    opts: &TestRunScanOptions,
+) -> Result<TestDiscoveryInput, NodeError> {
     let mut files = Vec::new();
     walk_workspace_files_metadata(dir, dir, &mut files)?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let rel_paths: Vec<String> = files.iter().map(|(rel, _, _)| rel.clone()).collect();
 
     let cargo_toml_path = dir.join("Cargo.toml");
     let has_cargo_toml = is_non_symlink_file(&cargo_toml_path);
@@ -1648,10 +1822,18 @@ pub fn scan_and_plan_test_run(
             weight_bytes: *len,
         })
         .collect();
+    let seen_uv_lock = files
+        .iter()
+        .any(|(rel, _, _)| rel == "uv.lock" || rel.ends_with("/uv.lock"));
+    let python_runner = opts
+        .python_runner
+        .unwrap_or_else(|| detect_python_runner(dir, seen_uv_lock));
 
     let pkg_json_path = dir.join("package.json");
-    let has_vitest_package_json = read_bounded_text_file(&pkg_json_path, MAX_MANIFEST_READ_BYTES)
-        .is_some_and(|s| package_json_uses_vitest(&s))
+    let pkg_json_contents = read_bounded_text_file(&pkg_json_path, MAX_MANIFEST_READ_BYTES);
+    let has_vitest_package_json = pkg_json_contents
+        .as_deref()
+        .is_some_and(package_json_uses_vitest)
         || [
             "vitest.config.ts",
             "vitest.config.mts",
@@ -1662,22 +1844,111 @@ pub fn scan_and_plan_test_run(
         .any(|cfg| is_non_symlink_file(&dir.join(cfg)));
     let vitest_files: Vec<TestTarget> = files
         .iter()
-        .filter(|(rel, _, _)| is_vitest_file(rel))
+        .filter(|(rel, _, _)| is_vitest_file(rel) && !is_playwright_file(rel))
         .map(|(rel, _, len)| TestTarget {
             label: rel.clone(),
             weight_bytes: *len,
         })
         .collect();
 
-    let discovery = TestDiscoveryInput {
-        has_cargo_toml,
-        cargo,
-        has_pytest_config,
-        pytest_files,
-        has_vitest_package_json,
-        vitest_files,
+    let has_playwright_config = find_playwright_config(dir).is_some()
+        || pkg_json_contents
+            .as_deref()
+            .is_some_and(package_json_uses_playwright)
+        || files.iter().any(|(rel, _, _)| {
+            let base = rel.rsplit('/').next().unwrap_or(rel);
+            base.starts_with("playwright.config.")
+        });
+    let playwright_files: Vec<TestTarget> = if has_playwright_config {
+        files
+            .iter()
+            .filter(|(rel, _, _)| is_playwright_file(rel))
+            .map(|(rel, _, len)| TestTarget {
+                label: rel.clone(),
+                weight_bytes: *len,
+            })
+            .collect()
+    } else {
+        Vec::new()
     };
 
+    let js_package_manager = opts
+        .js_package_manager
+        .unwrap_or_else(|| JsPackageManager::from_lockfiles(&rel_paths));
+
+    let has_go_mod = is_non_symlink_file(&dir.join("go.mod"))
+        || files
+            .iter()
+            .any(|(rel, _, _)| rel == "go.mod" || rel.ends_with("/go.mod"));
+    let go_packages = if has_go_mod {
+        collect_go_packages(&files)
+    } else {
+        Vec::new()
+    };
+
+    let nextest_available = Some(
+        opts.nextest_available
+            .unwrap_or_else(detect_cargo_nextest_available),
+    );
+    let duration_history = opts
+        .duration_history
+        .clone()
+        .or_else(|| opts.config_dir.as_deref().map(load_shard_duration_history));
+
+    Ok(TestDiscoveryInput {
+        has_cargo_toml,
+        cargo,
+        use_nextest: opts.use_nextest,
+        nextest_available,
+        cargo_check: opts.cargo_check,
+        cargo_clippy: opts.cargo_clippy,
+        cargo_filter_args: opts.cargo_filter_args.clone(),
+        has_pytest_config,
+        pytest_files,
+        python_runner,
+        has_vitest_package_json,
+        vitest_files,
+        has_playwright_config,
+        playwright_files,
+        js_package_manager,
+        prefer_native_sharding: opts.prefer_native_sharding,
+        has_go_mod,
+        go_packages,
+        generic_command: opts.generic_command.clone(),
+        duration_history,
+    })
+}
+
+/// Scans `dir` for Cargo, Pytest, Vitest, Playwright, or Go test targets and builds a
+/// deterministic sharded execution plan via `compute_core::workflows::plan_sharded_test_run`.
+pub fn scan_and_plan_test_run(
+    dir: &Path,
+    framework: Option<TestFramework>,
+    max_shards: usize,
+    image: Option<&str>,
+    no_cache: bool,
+) -> Result<ShardedTestPlan, NodeError> {
+    scan_and_plan_test_run_with_options(
+        dir,
+        framework,
+        max_shards,
+        image,
+        no_cache,
+        &TestRunScanOptions::default(),
+    )
+}
+
+/// Extended variant of [`scan_and_plan_test_run`] supporting `cargo-nextest`, `--check`,
+/// `--clippy`, `--filter`, `playwright`, `go`, generic `--shards 1..=64`, and `ShardDurationHistory`.
+pub fn scan_and_plan_test_run_with_options(
+    dir: &Path,
+    framework: Option<TestFramework>,
+    max_shards: usize,
+    image: Option<&str>,
+    no_cache: bool,
+    opts: &TestRunScanOptions,
+) -> Result<ShardedTestPlan, NodeError> {
+    let discovery = discover_test_input(dir, opts)?;
     plan_sharded_test_run(framework, &discovery, max_shards, image, !no_cache)
         .map_err(|e| NodeError::InvalidInput(e.to_string()))
 }
@@ -2364,6 +2635,287 @@ mod tests {
             std::os::unix::fs::symlink(dir.join("Cargo.toml"), &link_toml).expect("symlink");
             assert!(read_bounded_text_file(&link_toml, MAX_MANIFEST_READ_BYTES).is_none());
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn polyglot_discovery_and_shard_duration_history_balance_pytest_shards() {
+        let dir = std::env::temp_dir().join(format!("orbyn-polyglot-test-{}", Uuid::new_v4()));
+        let cfg_dir = dir.join("cfg");
+        let py_dir = dir.join("py-ws");
+        std::fs::create_dir_all(py_dir.join("tests")).expect("mkdir py");
+        std::fs::create_dir_all(&cfg_dir).expect("mkdir cfg");
+        std::fs::write(py_dir.join("uv.lock"), "version = 1\n").expect("uv.lock");
+        std::fs::write(py_dir.join("pyproject.toml"), "[tool.pytest.ini_options]\n")
+            .expect("pyproject");
+        // Three equal-size files so without history LPT sees equal weights.
+        for name in ["test_fast_a.py", "test_fast_b.py", "test_slow_c.py"] {
+            std::fs::write(
+                py_dir.join("tests").join(name),
+                b"def test_ok(): assert True\n",
+            )
+            .expect("write py test");
+        }
+
+        let initial_plan = scan_and_plan_test_run_with_options(
+            &py_dir,
+            Some(TestFramework::Pytest),
+            2,
+            None,
+            false,
+            &TestRunScanOptions {
+                config_dir: Some(cfg_dir.clone()),
+                ..TestRunScanOptions::default()
+            },
+        )
+        .expect("initial pytest plan");
+        assert_eq!(initial_plan.framework, TestFramework::Pytest);
+        assert_eq!(initial_plan.shards.len(), 2);
+        assert!(initial_plan.shards[0].command.starts_with(&[
+            "uv".to_owned(),
+            "run".to_owned(),
+            "pytest".to_owned()
+        ]));
+
+        // Record historical durations showing test_slow_c.py takes 60_000 ms while the other two are 1_000 ms.
+        record_shard_duration_observations(
+            &cfg_dir,
+            &[
+                ("tests/test_fast_a.py".to_owned(), 1_000),
+                ("tests/test_fast_b.py".to_owned(), 1_000),
+                ("tests/test_slow_c.py".to_owned(), 60_000),
+            ],
+        )
+        .expect("record history");
+
+        // Next plan loads ShardDurationHistory from config_dir and isolates test_slow_c.py onto its own shard!
+        let balanced_plan = scan_and_plan_test_run_with_options(
+            &py_dir,
+            Some(TestFramework::Pytest),
+            2,
+            None,
+            false,
+            &TestRunScanOptions {
+                config_dir: Some(cfg_dir.clone()),
+                ..TestRunScanOptions::default()
+            },
+        )
+        .expect("balanced pytest plan");
+        assert_eq!(balanced_plan.shards.len(), 2);
+        let slow_shard = balanced_plan
+            .shards
+            .iter()
+            .find(|s| s.targets.contains(&"tests/test_slow_c.py".to_owned()))
+            .expect("slow shard");
+        assert_eq!(slow_shard.targets, vec!["tests/test_slow_c.py".to_owned()]);
+
+        // Record completion from JobStatusResponse back into history.
+        let fake_status = JobStatusResponse {
+            job_id: "job-py-1".into(),
+            state: JobState::Completed,
+            shards: balanced_plan
+                .shards
+                .iter()
+                .map(|s| ShardStatusView {
+                    shard_id: s.shard_id.clone(),
+                    shard_index: s.shard_index,
+                    state: ShardState::Completed,
+                    attempt: 1,
+                    max_attempts: 2,
+                    lease_id: Some(1),
+                    assigned_device_id: Some("n1".into()),
+                    output_digest: None,
+                    exit_code: Some(0),
+                    cache_hit: false,
+                    cached_from_job_id: None,
+                    cached_submitter_device_id: None,
+                    cached_wrapped_keys: Vec::new(),
+                })
+                .collect(),
+            ..JobStatusResponse::default()
+        };
+        record_completed_job_shard_durations(&cfg_dir, &balanced_plan, &fake_status, 12_000)
+            .expect("record completion");
+        let reloaded = load_shard_duration_history(&cfg_dir);
+        assert!(reloaded.entries.contains_key("tests/test_slow_c.py"));
+
+        // Verify nextest fallback, clippy/check, filter, playwright, go, generic --shards, and cache policy detection.
+        let cargo_dir = dir.join("rust-ws");
+        std::fs::create_dir_all(cargo_dir.join("src")).expect("mkdir rust");
+        std::fs::write(
+            cargo_dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("cargo toml");
+        std::fs::write(cargo_dir.join("src/lib.rs"), "pub fn x() {}\n").expect("lib.rs");
+        let nextest_plan = scan_and_plan_test_run_with_options(
+            &cargo_dir,
+            None,
+            2,
+            None,
+            false,
+            &TestRunScanOptions {
+                use_nextest: true,
+                nextest_available: Some(true),
+                cargo_clippy: true,
+                cargo_filter_args: vec!["--nocapture".into()],
+                ..TestRunScanOptions::default()
+            },
+        )
+        .expect("nextest plan");
+        assert_eq!(nextest_plan.framework, TestFramework::CargoNextest);
+        assert!(
+            nextest_plan.shards[0]
+                .command
+                .contains(&"--partition".to_owned())
+        );
+        assert!(
+            nextest_plan
+                .shards
+                .last()
+                .expect("clippy")
+                .command
+                .contains(&"clippy".to_owned())
+        );
+
+        let fallback_plan = scan_and_plan_test_run_with_options(
+            &cargo_dir,
+            None,
+            2,
+            None,
+            false,
+            &TestRunScanOptions {
+                use_nextest: true,
+                nextest_available: Some(false),
+                cargo_check: true,
+                ..TestRunScanOptions::default()
+            },
+        )
+        .expect("cargo check fallback");
+        assert_eq!(fallback_plan.framework, TestFramework::Cargo);
+        assert!(
+            fallback_plan.shards[0]
+                .command
+                .contains(&"check".to_owned())
+        );
+
+        let pw_dir = dir.join("pw-ws");
+        std::fs::create_dir_all(pw_dir.join("e2e")).expect("mkdir pw");
+        std::fs::write(pw_dir.join("pnpm-lock.yaml"), "").expect("pnpm");
+        std::fs::write(pw_dir.join("playwright.config.ts"), "export default {};").expect("pw cfg");
+        let pw_plan = scan_and_plan_test_run_with_options(
+            &pw_dir,
+            Some(TestFramework::Playwright),
+            3,
+            None,
+            false,
+            &TestRunScanOptions::default(),
+        )
+        .expect("playwright plan");
+        assert_eq!(pw_plan.framework, TestFramework::Playwright);
+        assert_eq!(pw_plan.shards.len(), 3);
+        assert!(
+            pw_plan.shards[1]
+                .command
+                .contains(&"--shard=2/3".to_owned())
+        );
+
+        let go_dir = dir.join("go-ws");
+        std::fs::create_dir_all(go_dir.join("pkg/a")).expect("mkdir go a");
+        std::fs::create_dir_all(go_dir.join("pkg/b")).expect("mkdir go b");
+        std::fs::write(go_dir.join("go.mod"), "module example.com/demo\n").expect("go.mod");
+        std::fs::write(go_dir.join("pkg/a/a_test.go"), "package a\n").expect("go a");
+        std::fs::write(go_dir.join("pkg/b/b_test.go"), "package b\n").expect("go b");
+        let go_plan = scan_and_plan_test_run_with_options(
+            &go_dir,
+            Some(TestFramework::GoTest),
+            2,
+            None,
+            false,
+            &TestRunScanOptions::default(),
+        )
+        .expect("go plan");
+        assert_eq!(go_plan.framework, TestFramework::GoTest);
+        assert_eq!(go_plan.shards.len(), 2);
+
+        let generic_plan = scan_and_plan_test_run_with_options(
+            &go_dir,
+            Some(TestFramework::Generic),
+            4,
+            None,
+            false,
+            &TestRunScanOptions {
+                generic_command: vec![
+                    "runner".into(),
+                    "--shard".into(),
+                    "{shard_index}/{shard_count}".into(),
+                ],
+                ..TestRunScanOptions::default()
+            },
+        )
+        .expect("generic plan");
+        assert_eq!(generic_plan.framework, TestFramework::Generic);
+        assert_eq!(generic_plan.shards.len(), 4);
+        assert_eq!(
+            generic_plan.shards[2].command,
+            vec!["runner", "--shard", "3/4"]
+        );
+        assert_eq!(
+            generic_plan.shards[2]
+                .env
+                .get("ORBYN_SHARD_INDEX")
+                .map(String::as_str),
+            Some("3")
+        );
+        assert_eq!(
+            generic_plan.shards[2]
+                .env
+                .get("ORBYN_SHARD_COUNT")
+                .map(String::as_str),
+            Some("4")
+        );
+
+        let detected_policy = detect_default_cache_policy(
+            &["Cargo.toml".into(), "web/pnpm-lock.yaml".into()],
+            &["cargo".into(), "test".into()],
+            "Orbyn/Repo",
+        )
+        .expect("detected policy");
+        assert!(detected_policy.enabled);
+        assert_eq!(detected_policy.scope_key.as_deref(), Some("orbyn-repo"));
+        assert!(
+            detected_policy
+                .mounts
+                .iter()
+                .any(|m| m.env_var.as_deref() == Some("CARGO_TARGET_DIR"))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn logout_forget_wipes_warm_caches_in_policy_data_dir() {
+        let dir = std::env::temp_dir().join(format!("orbyn-logout-warm-{}", Uuid::new_v4()));
+        let cfg_dir = dir.join("cfg");
+        let data_dir = dir.join("data");
+        std::fs::create_dir_all(&cfg_dir).expect("mkdir cfg");
+        let pol = crate::policy::default_policy(data_dir.to_string_lossy().into_owned());
+        crate::policy::save_policy(&cfg_dir.join("node-policy.toml"), &pol).expect("save policy");
+
+        let warm = crate::warm_cache::WarmCacheStore::open(&data_dir).expect("open warm");
+        let cache_pol = build_cache_policy(&[CacheEcosystem::Go], Some("demo"), None, false, None)
+            .expect("cache pol");
+        let prep = warm.prepare_mounts("acct-1", &cache_pol).expect("prepare");
+        std::fs::write(prep.mounts[0].host_dir.join("a.bin"), b"123").expect("write");
+        prep.release();
+        assert!(data_dir.join("warm_caches").exists());
+
+        let missing_ep = dir.join("missing.ipc").to_string_lossy().into_owned();
+        logout_device(&cfg_dir, &missing_ep, true)
+            .await
+            .expect("logout");
+        assert!(!data_dir.join("warm_caches").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

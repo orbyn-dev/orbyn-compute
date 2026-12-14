@@ -6,9 +6,10 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use compute_contracts::{
-    DeviceRole, FailurePolicy, JobPriority, PolitenessMode, RetryPolicy, SandboxKind,
-    ShardConstraints, ShardEdge,
+    CacheEcosystem, CacheMode, CacheMountSpec, DeviceRole, FailurePolicy, JobPriority,
+    PolitenessMode, PresetCategory, RetryPolicy, SandboxKind, ShardConstraints, ShardEdge,
 };
+use compute_core::cache_policy::normalize_and_validate_mount;
 use compute_core::workflows::TestFramework;
 use serde::Deserialize;
 
@@ -66,7 +67,7 @@ pub enum Commands {
     /// Watch a directory for content changes and re-run an E2E-encrypted command over CAS.
     Watch(WatchArgs),
     /// List curated build and AI workload presets (images, commands, GPU/VRAM defaults).
-    Presets,
+    Presets(PresetsArgs),
     /// Submit an E2E-encrypted multi-shard fan-out job (LPT work-stealing).
     Fanout(FanoutArgs),
     /// Submit an E2E-encrypted multi-stage DAG job over BLAKE3 CAS chunks.
@@ -617,6 +618,77 @@ pub struct JobsArgs {
     pub limit: Option<usize>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum CliPresetCategory {
+    #[value(name = "build-test")]
+    BuildTest,
+    #[value(name = "ai-batch")]
+    AiBatch,
+}
+
+impl From<CliPresetCategory> for PresetCategory {
+    fn from(value: CliPresetCategory) -> Self {
+        match value {
+            CliPresetCategory::BuildTest => Self::BuildTest,
+            CliPresetCategory::AiBatch => Self::AiBatch,
+        }
+    }
+}
+
+#[derive(Args, Debug, Default)]
+pub struct PresetsArgs {
+    /// Optional preset category filter (`build-test` or `ai-batch`).
+    #[arg(long, value_enum, ignore_case = true)]
+    pub category: Option<CliPresetCategory>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum CliCacheEcosystem {
+    Rust,
+    Node,
+    Python,
+    Go,
+    Cxx,
+    Custom,
+}
+
+impl From<CliCacheEcosystem> for CacheEcosystem {
+    fn from(value: CliCacheEcosystem) -> Self {
+        match value {
+            CliCacheEcosystem::Rust => Self::Rust,
+            CliCacheEcosystem::Node => Self::Node,
+            CliCacheEcosystem::Python => Self::Python,
+            CliCacheEcosystem::Go => Self::Go,
+            CliCacheEcosystem::Cxx => Self::Cxx,
+            CliCacheEcosystem::Custom => Self::Custom,
+        }
+    }
+}
+
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
+pub struct WarmCacheArgs {
+    /// Disable persistent warm dependency/build cache mounts for this job.
+    #[arg(long)]
+    pub no_warm_cache: bool,
+    /// Normalized repository/project scope key for warm cache isolation.
+    #[arg(long, value_name = "KEY")]
+    pub cache_scope: Option<String>,
+    /// Mount warm caches in read-only mode (never write back from shards).
+    #[arg(long)]
+    pub cache_read_only: bool,
+    /// Explicit warm cache mount (`[ecosystem:]key=/container/path[:ENV_VAR]`, repeatable).
+    #[arg(long = "cache-mount", value_name = "SPEC")]
+    pub cache_mounts: Vec<String>,
+    /// Warm cache ecosystem to mount (`rust`, `node`, `python`, `go`, `cxx`, `custom`, repeatable).
+    #[arg(
+        long = "cache-ecosystem",
+        value_enum,
+        ignore_case = true,
+        value_name = "ECOSYSTEM"
+    )]
+    pub cache_ecosystems: Vec<CliCacheEcosystem>,
+}
+
 #[derive(Args, Debug, Clone)]
 pub struct SubmitPlacementArgs {
     #[arg(long)]
@@ -651,6 +723,8 @@ pub struct SubmitPlacementArgs {
     /// Write full submit-side sync telemetry JSON to this file path.
     #[arg(long, value_name = "PATH")]
     pub stats_json: Option<PathBuf>,
+    #[command(flatten)]
+    pub warm_cache: WarmCacheArgs,
 }
 
 #[derive(Args, Debug)]
@@ -667,6 +741,9 @@ pub struct RunArgs {
     /// Pre-configured build or AI preset ID (see `orbyn-compute presets`).
     #[arg(long, value_name = "ID")]
     pub preset: Option<String>,
+    /// Number of parallel generic shards (`1..=64`); expands `{shard_index}`, `{shard_zero_index}`, `{shard_count}` and injects `ORBYN_SHARD_*` env vars.
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=64))]
+    pub shards: Option<u16>,
     #[arg(long)]
     pub node: Option<String>,
     #[arg(long, value_enum, default_value = "container")]
@@ -690,6 +767,8 @@ pub struct RunArgs {
     /// Write full submit-side sync telemetry JSON to this file path.
     #[arg(long, value_name = "PATH")]
     pub stats_json: Option<PathBuf>,
+    #[command(flatten)]
+    pub warm_cache: WarmCacheArgs,
     /// Optional direct LAN peer endpoint URL for offline execution with zero Hub connectivity.
     #[arg(long, requires = "lan_peer_device", value_name = "URL")]
     pub lan_peer: Option<String>,
@@ -725,6 +804,7 @@ impl RunArgs {
             retry_policy: self.retry_policy,
             idempotency_key: self.idempotency_key.clone(),
             stats_json: self.stats_json.clone(),
+            warm_cache: self.warm_cache.clone(),
         }
     }
 }
@@ -733,8 +813,14 @@ impl RunArgs {
 pub enum CliTestFramework {
     Auto,
     Cargo,
+    #[value(name = "cargo-nextest", alias = "nextest")]
+    CargoNextest,
     Pytest,
     Vitest,
+    Playwright,
+    #[value(name = "go-test", alias = "go")]
+    GoTest,
+    Generic,
 }
 
 impl CliTestFramework {
@@ -743,8 +829,12 @@ impl CliTestFramework {
         match self {
             Self::Auto => None,
             Self::Cargo => Some(TestFramework::Cargo),
+            Self::CargoNextest => Some(TestFramework::CargoNextest),
             Self::Pytest => Some(TestFramework::Pytest),
             Self::Vitest => Some(TestFramework::Vitest),
+            Self::Playwright => Some(TestFramework::Playwright),
+            Self::GoTest => Some(TestFramework::GoTest),
+            Self::Generic => Some(TestFramework::Generic),
         }
     }
 }
@@ -754,12 +844,18 @@ pub struct TestArgs {
     /// Workspace directory to scan and shard (defaults to current working directory).
     #[arg(default_value = ".")]
     pub dir: PathBuf,
-    /// Test framework override (`auto`, `cargo`, `pytest`, or `vitest`).
-    #[arg(long, value_enum, default_value = "auto")]
+    /// Test framework override (`auto`, `cargo`, `cargo-nextest`, `vitest`, `playwright`, `pytest`, `go-test`, or `generic`).
+    #[arg(long, value_enum, ignore_case = true, default_value = "auto")]
     pub framework: CliTestFramework,
-    /// Maximum number of parallel shards (`1..=64`).
-    #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u16).range(1..=64))]
-    pub shards: u16,
+    /// Maximum number of parallel shards (`1..=64`; defaults to `4` for full runs).
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=64))]
+    pub shards: Option<u16>,
+    /// Force or prefer `cargo nextest run` for Cargo targets (`--nextest`, `--nextest=true`, or `--nextest=false`).
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    pub nextest: Option<bool>,
+    /// Run static checks (`cargo check`/`clippy`, `tsc`/`tsgo`, `eslint`) instead of executing tests.
+    #[arg(long)]
+    pub check: bool,
     /// Override container image for all test shards.
     #[arg(long)]
     pub image: Option<String>,
@@ -784,12 +880,17 @@ pub struct TestArgs {
     /// Comma-separated Cargo feature flags passed to `--affected` Cargo targets.
     #[arg(long, value_delimiter = ',')]
     pub features: Vec<String>,
-    /// Also run `cargo clippy --all-targets -- -D warnings` on affected Cargo crates.
-    #[arg(long)]
+    /// Also run `cargo clippy --all-targets -- -D warnings` on Cargo crates.
+    #[arg(long = "clippy", visible_alias = "include-clippy")]
     pub include_clippy: bool,
+    /// Filter expression or extra test argument passed to the test runner (repeatable).
+    #[arg(long = "filter", value_name = "EXPR", allow_hyphen_values = true)]
+    pub filter: Vec<String>,
     /// Sparse checkout path prefixes (repeatable); materializes only matching files and subtrees.
     #[arg(long = "sparse", value_name = "PATH")]
     pub sparse: Vec<String>,
+    #[command(flatten)]
+    pub warm_cache: WarmCacheArgs,
 }
 
 #[derive(Args, Debug)]
@@ -1163,6 +1264,48 @@ pub fn parse_shard_arg(raw: &str, default_index: usize) -> Result<(String, Vec<S
     let id = format!("shard-{default_index}");
     let cmd = split_command_words(trimmed)?;
     Ok((id, cmd))
+}
+
+/// Parses `--cache-mount [ECOSYSTEM:]KEY=/CONTAINER/PATH[:ENV_VAR]` and validates it via
+/// [`normalize_and_validate_mount`].
+pub fn parse_cache_mount_spec(raw: &str) -> Result<CacheMountSpec, String> {
+    let trimmed = raw.trim();
+    let (lhs, rhs) = trimmed.split_once('=').ok_or_else(|| {
+        format!(
+            "invalid --cache-mount `{raw}`: expected `[ecosystem:]key=/container/path[:ENV_VAR]`"
+        )
+    })?;
+    let (ecosystem, key) = if let Some((eco_raw, key_raw)) = lhs.split_once(':') {
+        let eco = match eco_raw.trim().to_ascii_lowercase().as_str() {
+            "rust" => CacheEcosystem::Rust,
+            "node" => CacheEcosystem::Node,
+            "python" => CacheEcosystem::Python,
+            "go" => CacheEcosystem::Go,
+            "cxx" => CacheEcosystem::Cxx,
+            "custom" => CacheEcosystem::Custom,
+            other => {
+                return Err(format!(
+                    "unknown cache ecosystem `{other}` in --cache-mount `{raw}` (expected rust, node, python, go, cxx, or custom)"
+                ));
+            }
+        };
+        (eco, key_raw.trim())
+    } else {
+        (CacheEcosystem::Custom, lhs.trim())
+    };
+    let (container_path, env_var) = if let Some((path_raw, env_raw)) = rhs.split_once(':') {
+        (path_raw.trim(), Some(env_raw.trim().to_owned()))
+    } else {
+        (rhs.trim(), None)
+    };
+    let spec = CacheMountSpec {
+        key: key.to_owned(),
+        ecosystem,
+        container_path: container_path.to_owned(),
+        env_var,
+        mode: CacheMode::ReadWrite,
+    };
+    normalize_and_validate_mount(&spec).map_err(|e| e.to_string())
 }
 
 /// Parses `--edge PARENT->CHILD` into a validated [`ShardEdge`].
@@ -1646,7 +1789,7 @@ mod tests {
             Commands::Test(t) => {
                 assert_eq!(t.dir, PathBuf::from("./my-repo"));
                 assert_eq!(t.framework, CliTestFramework::Pytest);
-                assert_eq!(t.shards, 6);
+                assert_eq!(t.shards, Some(6));
                 assert_eq!(t.image.as_deref(), Some("python:3.12-slim"));
                 assert_eq!(t.priority, CliJobPriority::Batch);
                 assert!(t.dry_run);
@@ -1703,7 +1846,7 @@ mod tests {
             Cli::try_parse_from(["orbyn-compute", "presets"])
                 .expect("parse presets")
                 .command,
-            Commands::Presets
+            Commands::Presets(_)
         ));
     }
 
@@ -1911,6 +2054,203 @@ mod tests {
                 }
             },
             other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_stage3_polyglot_test_run_presets_and_warm_cache_flags() {
+        for (raw, expected) in [
+            ("cargo", CliTestFramework::Cargo),
+            ("CARGO", CliTestFramework::Cargo),
+            ("cargo-nextest", CliTestFramework::CargoNextest),
+            ("nextest", CliTestFramework::CargoNextest),
+            ("vitest", CliTestFramework::Vitest),
+            ("Playwright", CliTestFramework::Playwright),
+            ("pytest", CliTestFramework::Pytest),
+            ("go", CliTestFramework::GoTest),
+            ("go-test", CliTestFramework::GoTest),
+            ("generic", CliTestFramework::Generic),
+        ] {
+            let parsed = Cli::try_parse_from(["orbyn-compute", "test", ".", "--framework", raw])
+                .unwrap_or_else(|e| panic!("failed to parse framework {raw}: {e}"));
+            match parsed.command {
+                Commands::Test(t) => assert_eq!(t.framework, expected, "{raw}"),
+                other => panic!("unexpected: {other:?}"),
+            }
+        }
+
+        let test_flags = Cli::try_parse_from([
+            "orbyn-compute",
+            "test",
+            ".",
+            "--nextest",
+            "--clippy",
+            "--check",
+            "--filter",
+            "smoke",
+            "--filter",
+            "--nocapture",
+            "--shards",
+            "64",
+            "--affected",
+            "--no-warm-cache",
+            "--cache-scope",
+            "org/repo",
+            "--cache-read-only",
+            "--cache-ecosystem",
+            "rust",
+            "--cache-mount",
+            "rust:custom-target=/cache/custom:MY_CARGO_DIR",
+        ])
+        .expect("parse stage3 test flags");
+        match test_flags.command {
+            Commands::Test(t) => {
+                assert_eq!(t.nextest, Some(true));
+                assert!(t.include_clippy);
+                assert!(t.check);
+                assert_eq!(t.filter, vec!["smoke", "--nocapture"]);
+                assert_eq!(t.shards, Some(64));
+                assert!(t.affected);
+                assert!(t.warm_cache.no_warm_cache);
+                assert_eq!(t.warm_cache.cache_scope.as_deref(), Some("org/repo"));
+                assert!(t.warm_cache.cache_read_only);
+                assert_eq!(t.warm_cache.cache_ecosystems, vec![CliCacheEcosystem::Rust]);
+                assert_eq!(
+                    t.warm_cache.cache_mounts,
+                    vec!["rust:custom-target=/cache/custom:MY_CARGO_DIR"]
+                );
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let nextest_false = Cli::try_parse_from(["orbyn-compute", "test", "--nextest=false", "."])
+            .expect("parse --nextest=false");
+        match nextest_false.command {
+            Commands::Test(t) => {
+                assert_eq!(t.nextest, Some(false));
+                assert_eq!(t.dir, PathBuf::from("."));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        for bad_shards in ["0", "65"] {
+            assert!(
+                Cli::try_parse_from(["orbyn-compute", "test", ".", "--shards", bad_shards])
+                    .is_err(),
+                "test --shards {bad_shards} must fail"
+            );
+            assert!(
+                Cli::try_parse_from([
+                    "orbyn-compute",
+                    "run",
+                    "--shards",
+                    bad_shards,
+                    "--",
+                    "echo",
+                    "hi"
+                ])
+                .is_err(),
+                "run --shards {bad_shards} must fail"
+            );
+        }
+
+        let run_sharded = Cli::try_parse_from([
+            "orbyn-compute",
+            "run",
+            "--preset",
+            "node-vitest",
+            "--shards",
+            "3",
+            "--cache-scope",
+            "my-app",
+            "--cache-read-only",
+            "--cache-ecosystem",
+            "node",
+            "--cache-mount",
+            "custom=/cache/extra:EXTRA_CACHE",
+        ])
+        .expect("parse run --preset --shards --cache-*");
+        match run_sharded.command {
+            Commands::Run(r) => {
+                assert_eq!(r.preset.as_deref(), Some("node-vitest"));
+                assert_eq!(r.shards, Some(3));
+                assert_eq!(r.warm_cache.cache_scope.as_deref(), Some("my-app"));
+                assert!(r.warm_cache.cache_read_only);
+                assert_eq!(r.warm_cache.cache_ecosystems, vec![CliCacheEcosystem::Node]);
+                assert_eq!(
+                    r.warm_cache.cache_mounts,
+                    vec!["custom=/cache/extra:EXTRA_CACHE"]
+                );
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let dag_cache = Cli::try_parse_from([
+            "orbyn-compute",
+            "dag",
+            "--shard",
+            "A=echo a",
+            "--no-warm-cache",
+            "--cache-ecosystem",
+            "cxx",
+        ])
+        .expect("parse dag warm cache flags");
+        match dag_cache.command {
+            Commands::Dag(d) => {
+                assert!(d.placement.warm_cache.no_warm_cache);
+                assert_eq!(
+                    d.placement.warm_cache.cache_ecosystems,
+                    vec![CliCacheEcosystem::Cxx]
+                );
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let presets_bt = Cli::try_parse_from([
+            "orbyn-compute",
+            "--json",
+            "presets",
+            "--category",
+            "build-test",
+        ])
+        .expect("parse presets --category build-test");
+        match presets_bt.command {
+            Commands::Presets(p) => assert_eq!(p.category, Some(CliPresetCategory::BuildTest)),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let presets_ai =
+            Cli::try_parse_from(["orbyn-compute", "presets", "--category", "ai-batch"])
+                .expect("parse presets --category ai-batch");
+        match presets_ai.command {
+            Commands::Presets(p) => assert_eq!(p.category, Some(CliPresetCategory::AiBatch)),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let m1 = parse_cache_mount_spec("cargo-target=/cache/cargo-target:CARGO_TARGET_DIR")
+            .expect("parse mount without eco");
+        assert_eq!(m1.ecosystem, CacheEcosystem::Custom);
+        assert_eq!(m1.key, "cargo-target");
+        assert_eq!(m1.container_path, "/cache/cargo-target");
+        assert_eq!(m1.env_var.as_deref(), Some("CARGO_TARGET_DIR"));
+
+        let m2 = parse_cache_mount_spec("python:uv=/cache/uv").expect("parse mount with eco");
+        assert_eq!(m2.ecosystem, CacheEcosystem::Python);
+        assert_eq!(m2.key, "uv");
+        assert_eq!(m2.container_path, "/cache/uv");
+        assert_eq!(m2.env_var, None);
+
+        for bad in [
+            "missing-equals",
+            "key=relative/path",
+            "key=/cache/../etc",
+            "badeco:key=/cache/a",
+            "key=/cache/a:1BAD",
+        ] {
+            assert!(
+                parse_cache_mount_spec(bad).is_err(),
+                "mount spec {bad:?} must be rejected"
+            );
         }
     }
 }

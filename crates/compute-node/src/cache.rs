@@ -9,6 +9,7 @@ use compute_crypto::CasIntegrityError;
 
 use crate::error::NodeError;
 use crate::platform::{host_free_disk_bytes, set_restrictive_file_permissions};
+use crate::warm_cache::WarmCacheStore;
 
 const MAX_WARM_DIGESTS: usize = 256;
 
@@ -47,6 +48,7 @@ pub struct CasStore {
     root: PathBuf,
     index: Arc<Mutex<CacheIndex>>,
     disk_probe: Arc<dyn DiskSpaceProbe>,
+    warm_cache: WarmCacheStore,
 }
 
 fn validate_hex_digest(hex: &str) -> Result<(), NodeError> {
@@ -111,11 +113,20 @@ impl CasStore {
             );
         }
 
+        let warm_cache =
+            WarmCacheStore::open_with_probe(data_dir.as_ref(), Arc::clone(&disk_probe))?;
+
         Ok(Self {
             root,
             index: Arc::new(Mutex::new(index)),
             disk_probe,
+            warm_cache,
         })
+    }
+
+    /// Returns the paired persistent [`WarmCacheStore`] sharing `<data_dir>`.
+    pub fn warm_cache(&self) -> &WarmCacheStore {
+        &self.warm_cache
     }
 
     fn blob_path(&self, hex: &str) -> PathBuf {
@@ -305,36 +316,69 @@ impl CasStore {
         self.disk_probe.free_bytes(&self.root) < min_free_disk_bytes
     }
 
-    /// Evicts oldest-used unpinned blobs to satisfy `max_storage_bytes`, `min_free_disk_bytes`,
-    /// or an explicit `target_free_bytes` prune budget. Returns total reclaimed bytes.
+    /// Evicts oldest-used unpinned warm caches + CAS blobs to satisfy combined
+    /// `max_storage_bytes`, `min_free_disk_bytes`, or an explicit `target_free_bytes` prune budget.
+    /// Returns total reclaimed bytes.
     pub fn prune(
         &self,
         target_free_bytes: Option<u64>,
         max_storage_bytes: u64,
         min_free_disk_bytes: u64,
     ) -> Result<u64, NodeError> {
-        let mut reclaimed = self.evict_until_used_at_most(max_storage_bytes)?;
+        let mut reclaimed = 0u64;
+
+        let cas_used = self
+            .index
+            .lock()
+            .map_err(|_| NodeError::Ipc("CAS index lock poisoned".into()))?
+            .used_bytes;
+        let warm_used = self.warm_cache.stats()?.total_bytes;
+        let combined_used = cas_used.saturating_add(warm_used);
+        if combined_used > max_storage_bytes {
+            let excess = combined_used.saturating_sub(max_storage_bytes);
+            let warm_goal = warm_used.saturating_sub(excess);
+            reclaimed = reclaimed.saturating_add(self.warm_cache.prune_for_bytes(warm_goal)?);
+            let remaining_warm = self.warm_cache.stats()?.total_bytes;
+            let cas_goal = max_storage_bytes.saturating_sub(remaining_warm);
+            reclaimed = reclaimed.saturating_add(self.evict_until_used_at_most(cas_goal)?);
+        }
 
         if let Some(extra_free) = target_free_bytes {
-            let current_used = self
-                .index
-                .lock()
-                .map_err(|_| NodeError::Ipc("CAS index lock poisoned".into()))?
-                .used_bytes;
-            let goal_used = current_used.saturating_sub(extra_free);
-            reclaimed = reclaimed.saturating_add(self.evict_until_used_at_most(goal_used)?);
+            let warm_cur = self.warm_cache.stats()?.total_bytes;
+            let warm_reclaimed = self
+                .warm_cache
+                .prune_for_bytes(warm_cur.saturating_sub(extra_free))?;
+            reclaimed = reclaimed.saturating_add(warm_reclaimed);
+            let remaining_extra = extra_free.saturating_sub(warm_reclaimed);
+            if remaining_extra > 0 {
+                let current_used = self
+                    .index
+                    .lock()
+                    .map_err(|_| NodeError::Ipc("CAS index lock poisoned".into()))?
+                    .used_bytes;
+                let goal_used = current_used.saturating_sub(remaining_extra);
+                reclaimed = reclaimed.saturating_add(self.evict_until_used_at_most(goal_used)?);
+            }
         }
 
         let host_free = self.disk_probe.free_bytes(&self.root);
         if host_free < min_free_disk_bytes {
             let deficit = min_free_disk_bytes.saturating_sub(host_free);
-            let current_used = self
-                .index
-                .lock()
-                .map_err(|_| NodeError::Ipc("CAS index lock poisoned".into()))?
-                .used_bytes;
-            let goal_used = current_used.saturating_sub(deficit);
-            reclaimed = reclaimed.saturating_add(self.evict_until_used_at_most(goal_used)?);
+            let warm_cur = self.warm_cache.stats()?.total_bytes;
+            let warm_reclaimed = self
+                .warm_cache
+                .prune_for_bytes(warm_cur.saturating_sub(deficit))?;
+            reclaimed = reclaimed.saturating_add(warm_reclaimed);
+            let remaining_deficit = deficit.saturating_sub(warm_reclaimed);
+            if remaining_deficit > 0 {
+                let current_used = self
+                    .index
+                    .lock()
+                    .map_err(|_| NodeError::Ipc("CAS index lock poisoned".into()))?
+                    .used_bytes;
+                let goal_used = current_used.saturating_sub(remaining_deficit);
+                reclaimed = reclaimed.saturating_add(self.evict_until_used_at_most(goal_used)?);
+            }
         }
 
         Ok(reclaimed)
@@ -382,6 +426,7 @@ impl CasStore {
         min_free_disk_bytes: u64,
     ) -> Result<CacheStatusView, NodeError> {
         let host_free = self.disk_probe.free_bytes(&self.root);
+        let warm_stats = self.warm_cache.stats()?;
         let guard = self
             .index
             .lock()
@@ -394,6 +439,9 @@ impl CasStore {
             min_free_disk_bytes,
             blob_count: guard.blobs.len() as u64,
             disk_pressure: host_free < min_free_disk_bytes,
+            warm_cache_bytes: warm_stats.total_bytes,
+            warm_cache_entries: warm_stats.entry_count,
+            warm_cache_pinned: warm_stats.pinned_count,
         })
     }
 
@@ -564,6 +612,59 @@ mod tests {
             !store.contains(&h1),
             "h1 should be evicted once unpinned twice"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coordinated_status_and_prune_include_warm_caches_and_respect_pins() {
+        use compute_contracts::CacheEcosystem;
+        use compute_core::cache_policy::build_cache_policy;
+
+        let dir = temp_dir();
+        let probe = Arc::new(MockDiskProbe {
+            free: AtomicU64::new(100_000),
+        });
+        let store = CasStore::open_with_probe(&dir, probe).expect("open");
+
+        let blob = vec![5u8; 200];
+        let hex = blake3::hash(&blob).to_hex().to_string();
+        store.put_verified(&hex, &blob, 10_000).expect("put cas");
+
+        let pol_a = build_cache_policy(&[CacheEcosystem::Cxx], Some("repo-a"), None, false, None)
+            .expect("pol a");
+        let prep_a = store
+            .warm_cache()
+            .prepare_mounts("acct", &pol_a)
+            .expect("prep a");
+        std::fs::write(prep_a.mounts[0].host_dir.join("a.o"), vec![1u8; 300]).expect("write a");
+        prep_a.release();
+
+        let pol_b = build_cache_policy(&[CacheEcosystem::Go], Some("repo-b"), None, false, None)
+            .expect("pol b");
+        let prep_b = store
+            .warm_cache()
+            .prepare_mounts("acct", &pol_b)
+            .expect("prep b");
+        std::fs::write(prep_b.mounts[0].host_dir.join("b.a"), vec![2u8; 150]).expect("write b");
+
+        // While prep_b is pinned, status reflects warm_cache_bytes, entries, and pinned count.
+        let status = store.status(10_000, 1_000).expect("status");
+        assert_eq!(status.used_bytes, 200);
+        assert_eq!(status.warm_cache_bytes, 300);
+        assert_eq!(status.warm_cache_entries, 3);
+        assert_eq!(status.warm_cache_pinned, 2);
+
+        // Prune combined usage to 200 bytes -> evicts unpinned warm cache (300 bytes) first,
+        // leaving pinned prep_b and CAS blob intact.
+        let reclaimed = store.prune(None, 200, 1_000).expect("prune");
+        assert_eq!(reclaimed, 300);
+        assert!(store.contains(&hex));
+
+        prep_b.release();
+        let status_after = store.status(10_000, 1_000).expect("status after");
+        assert_eq!(status_after.warm_cache_bytes, 150);
+        assert_eq!(status_after.warm_cache_pinned, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

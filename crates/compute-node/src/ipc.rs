@@ -310,6 +310,11 @@ pub async fn handle_ipc_request(req: LocalIpcRequest, state: &DaemonState) -> Lo
                         }
                     }
                 }
+                if let Err(e) = state.cache.warm_cache().wipe_all() {
+                    return LocalIpcResponse::Error {
+                        error: ApiError::new("cache_error", e.to_string()),
+                    };
+                }
                 if let Some(w) = state.worker.read().await.as_ref() {
                     w.cancel_all_leases();
                     w.close_all_shells();
@@ -744,7 +749,7 @@ mod tests {
             std::fs::write(cfg.join("snapshots.json"), b"{}").expect("write snapshots");
         };
 
-        // 1. Local IPC Logout { forget_keys: true } removes identity, pending-signup, device-trust, approval-join.
+        // 1. Local IPC Logout { forget_keys: true } removes identity, pending-signup, device-trust, approval-join, and warm_caches.
         let ipc_dir = dir.join("ipc");
         std::fs::create_dir_all(&ipc_dir).expect("mkdir ipc");
         seed_files(&ipc_dir);
@@ -754,6 +759,21 @@ mod tests {
         )
         .expect("policy");
         let cache = CasStore::open(ipc_dir.join("cas")).expect("cas");
+        let warm_pol = compute_core::cache_policy::build_cache_policy(
+            &[compute_contracts::CacheEcosystem::Cxx],
+            Some("ipc-test"),
+            None,
+            false,
+            None,
+        )
+        .expect("warm pol");
+        let prep = cache
+            .warm_cache()
+            .prepare_mounts(&id.account_id, &warm_pol)
+            .expect("prep warm");
+        std::fs::write(prep.mounts[0].host_dir.join("cc.o"), vec![4u8; 64]).expect("write warm");
+        prep.release();
+
         let (shutdown_tx, _) = watch::channel(false);
         let state = DaemonState {
             policy,
@@ -765,8 +785,21 @@ mod tests {
             worker: Arc::new(RwLock::new(None)),
             identity_reload: None,
         };
+        let status_resp = handle_ipc_request(LocalIpcRequest::GetCacheStatus, &state).await;
+        match status_resp {
+            LocalIpcResponse::CacheStatus { cache } => {
+                assert_eq!(cache.warm_cache_bytes, 64);
+                assert_eq!(cache.warm_cache_entries, 1);
+                assert_eq!(cache.warm_cache_pinned, 0);
+            }
+            other => panic!("expected CacheStatus, got {other:?}"),
+        }
         let resp = handle_ipc_request(LocalIpcRequest::Logout { forget_keys: true }, &state).await;
         assert!(matches!(resp, LocalIpcResponse::Ok { .. }), "{resp:?}");
+        assert!(
+            !ipc_dir.join("cas").join("warm_caches").exists(),
+            "warm_caches must be wiped by IPC logout --forget"
+        );
         for f in [
             "identity.json",
             "pending-signup.json",

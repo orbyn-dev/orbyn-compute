@@ -2,6 +2,7 @@
 
 pub mod affected;
 pub mod bisect;
+pub mod cache_policy;
 pub mod dag;
 pub mod derived;
 pub mod policy;

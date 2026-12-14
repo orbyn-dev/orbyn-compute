@@ -1,5 +1,6 @@
 import { vi } from "vitest";
 import type { ComputeBridge } from "../lib/bridge";
+import { toWorkloadPresetViews } from "../lib/presets";
 import type {
   CacheTierStats,
   DaemonStatusView,
@@ -150,6 +151,9 @@ export function makeDaemonStatus(overrides: Partial<DaemonStatusView> = {}): Dae
       min_free_disk_bytes: 15 * GIB,
       blob_count: 14,
       disk_pressure: false,
+      warm_cache_bytes: 0,
+      warm_cache_entries: 0,
+      warm_cache_pinned: 0,
     },
     auth: {
       logged_in: true,
@@ -506,5 +510,6 @@ export function makeMockBridge(
       snapshot: DEMO_SOURCE_SNAPSHOT,
       bisect: DEMO_BISECT_TIMELINE,
     })),
+    listWorkloadPresets: vi.fn(async () => toWorkloadPresetViews()),
   };
 }

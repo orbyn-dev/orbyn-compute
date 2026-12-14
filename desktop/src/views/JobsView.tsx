@@ -2,6 +2,14 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../components/Icon";
 import { bridge, getRuntimeMode, type ComputeBridge } from "../lib/bridge";
 import {
+  WORKLOAD_PRESETS,
+  cacheEcosystemLabel,
+  findWorkloadPreset,
+  mergeWorkloadPresetViews,
+  presetCategoryLabel,
+  type WorkloadPresetOption,
+} from "../lib/presets";
+import {
   formatBytes,
   jobStateTone,
   priorityLabel,
@@ -29,67 +37,8 @@ const IMAGE_PRESETS = [
   "node:22-alpine",
   "python:3.12-slim",
   "rust:1.86-slim",
+  "golang:1.24-bookworm",
 ] as const;
-
-interface WorkloadPresetOption {
-  id: string;
-  label: string;
-  image: string;
-  command: string;
-  requiresGpu: boolean;
-  minVramGib: number;
-}
-
-const WORKLOAD_PRESETS: readonly WorkloadPresetOption[] = [
-  {
-    id: "rust-test",
-    label: "Rust Test",
-    image: "rust:1.86-slim",
-    command: "cargo test",
-    requiresGpu: false,
-    minVramGib: 0,
-  },
-  {
-    id: "python-pytest",
-    label: "Pytest",
-    image: "python:3.12-slim",
-    command: "pytest",
-    requiresGpu: false,
-    minVramGib: 0,
-  },
-  {
-    id: "node-vitest",
-    label: "Vitest",
-    image: "node:22-alpine",
-    command: "npm test",
-    requiresGpu: false,
-    minVramGib: 0,
-  },
-  {
-    id: "whisper-transcribe",
-    label: "Whisper",
-    image: "python:3.12-slim",
-    command: "whisper audio.wav --model small --output_dir out",
-    requiresGpu: false,
-    minVramGib: 4,
-  },
-  {
-    id: "pytorch-cuda",
-    label: "PyTorch GPU",
-    image: "pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime",
-    command: 'python3 -c "import torch; print(torch.cuda.is_available(), torch.cuda.device_count())"',
-    requiresGpu: true,
-    minVramGib: 8,
-  },
-  {
-    id: "llama-cpp-batch",
-    label: "llama.cpp",
-    image: "ghcr.io/ggml-org/llama.cpp:full-cuda",
-    command: "llama-cli -m model.gguf -p Hello -n 128",
-    requiresGpu: true,
-    minVramGib: 8,
-  },
-];
 
 export function parseCommandArgs(raw: string, wrapInShell: boolean): string[] {
   const trimmed = raw.trim();
@@ -199,6 +148,8 @@ export function JobsView({
   const [downloadError, setDownloadError] = useState<string | null>(null);
 
   const [runModalOpen, setRunModalOpen] = useState(false);
+  const [workloadPresets, setWorkloadPresets] =
+    useState<readonly WorkloadPresetOption[]>(WORKLOAD_PRESETS);
   const [runPresetId, setRunPresetId] = useState<string | null>(null);
   const [runCommand, setRunCommand] = useState("");
   const [runWrapShell, setRunWrapShell] = useState(false);
@@ -428,6 +379,16 @@ export function JobsView({
       .listFleetNodes()
       .then((res) => setFleetNodes(res.nodes.filter((n) => n.role !== "client")))
       .catch(() => undefined);
+    if (bridgeApi.listWorkloadPresets) {
+      void bridgeApi
+        .listWorkloadPresets()
+        .then((views) => {
+          if (views.length > 0) {
+            setWorkloadPresets(mergeWorkloadPresetViews(views));
+          }
+        })
+        .catch(() => undefined);
+    }
   }, [bridgeApi, loggedIn, webMode]);
 
   useEffect(() => {
@@ -537,7 +498,7 @@ export function JobsView({
 
   const applyWorkloadPreset = (preset: WorkloadPresetOption) => {
     setRunPresetId(preset.id);
-    setRunImage(preset.image);
+    setRunImage(preset.default_image);
     setRunCommand(preset.command);
     setRunWrapShell(false);
     setRunRequiresGpu(preset.requiresGpu);
@@ -630,6 +591,19 @@ export function JobsView({
 
   const selectedArtifact =
     artifacts.find((a) => `${a.shard_name}:${a.path}` === selectedArtifactKey) ?? null;
+  const selectedPreset = runPresetId ? findWorkloadPreset(runPresetId, workloadPresets) : undefined;
+  const presetGroups = [
+    {
+      category: "build-test" as const,
+      label: presetCategoryLabel("build-test"),
+      items: workloadPresets.filter((preset) => preset.category === "build-test"),
+    },
+    {
+      category: "ai-batch" as const,
+      label: presetCategoryLabel("ai-batch"),
+      items: workloadPresets.filter((preset) => preset.category === "ai-batch"),
+    },
+  ].filter((group) => group.items.length > 0);
 
   return (
     <>
@@ -1284,19 +1258,56 @@ export function JobsView({
 
               <div className="modal-field">
                 <span>Preset</span>
-                <div className="preset-pills" aria-label="Workload presets">
-                  {WORKLOAD_PRESETS.map((preset) => (
-                    <button
-                      key={preset.id}
-                      type="button"
-                      className={`preset-pill${runPresetId === preset.id ? " on" : ""}`}
-                      disabled={runBusy}
-                      onClick={() => applyWorkloadPreset(preset)}
+                <div className="preset-groups" aria-label="Workload presets">
+                  {presetGroups.map((group) => (
+                    <div
+                      key={group.category}
+                      className="preset-group"
+                      role="group"
+                      aria-label={group.label}
                     >
-                      {preset.label}
-                    </button>
+                      <span className="preset-group-label t3">{group.label}</span>
+                      <div className="preset-pills">
+                        {group.items.map((preset) => (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            className={`preset-pill${runPresetId === preset.id ? " on" : ""}`}
+                            title={`${preset.description}${preset.aliases.length > 0 ? ` (aliases: ${preset.aliases.join(", ")})` : ""}`}
+                            disabled={runBusy}
+                            onClick={() => applyWorkloadPreset(preset)}
+                          >
+                            {preset.title}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
                   ))}
                 </div>
+                {selectedPreset && (
+                  <div className="preset-meta" aria-label="Selected preset details">
+                    <span className="pillx">{presetCategoryLabel(selectedPreset.category)}</span>
+                    {selectedPreset.cache_ecosystems.length > 0 && (
+                      <span
+                        className="pillx"
+                        title={selectedPreset.cache_ecosystems.map(cacheEcosystemLabel).join(", ")}
+                      >
+                        Warm cache: {selectedPreset.cache_ecosystems.join(", ")}
+                      </span>
+                    )}
+                    {selectedPreset.recommended_shards > 1 && (
+                      <span className="pillx mono">{selectedPreset.recommended_shards} shards</span>
+                    )}
+                    {selectedPreset.supports_affected && (
+                      <span className="pillx">Affected-aware</span>
+                    )}
+                    {selectedPreset.aliases.length > 0 && (
+                      <span className="t3 mono">
+                        Aliases: {selectedPreset.aliases.join(", ")}
+                      </span>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div className="modal-field">

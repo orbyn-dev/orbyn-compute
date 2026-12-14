@@ -350,6 +350,7 @@ fn sample_submit_request(
             manifest_version: 1,
             wrapped_key_recipients: recipients,
             idempotency_key,
+            cache_policy: None,
             shards: vec![ShardSpec {
                 shard_id: "s1".into(),
                 shard_index: 0,

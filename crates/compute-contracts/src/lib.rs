@@ -927,6 +927,7 @@ mod tests {
                     "crates/compute-core/Cargo.toml".into(),
                 ],
                 features: vec!["full".into()],
+                ..AffectedTarget::default()
             }],
             fallback_full_suite: false,
             job_id: None,
@@ -1051,6 +1052,118 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<TelemetrySummary>(val).expect("de telemetry"),
             summary
+        );
+    }
+
+    #[test]
+    fn wave6_cache_policy_presets_and_affected_sharding_serde_compat() {
+        // Legacy CacheStatusView without warm_cache_* fields deserializes with zeros.
+        let legacy_cache: CacheStatusView =
+            serde_json::from_str(r#"{"data_dir":"/tmp/cas","used_bytes":100}"#)
+                .expect("legacy cache status");
+        assert_eq!(legacy_cache.warm_cache_bytes, 0);
+        assert_eq!(legacy_cache.warm_cache_entries, 0);
+        assert_eq!(legacy_cache.warm_cache_pinned, 0);
+
+        // Kebab-case enum serialization.
+        assert_eq!(
+            serde_json::to_string(&CacheEcosystem::Cxx).expect("ser ecosystem"),
+            r#""cxx""#
+        );
+        assert_eq!(
+            serde_json::to_string(&CacheMode::WarmOnce).expect("ser cache mode"),
+            r#""warm-once""#
+        );
+        assert_eq!(
+            serde_json::to_string(&PresetCategory::BuildTest).expect("ser preset cat"),
+            r#""build-test""#
+        );
+        assert_eq!(
+            serde_json::to_string(&PresetCategory::AiBatch).expect("ser ai preset cat"),
+            r#""ai-batch""#
+        );
+
+        // JobSpec & ShardConstraints omit cache_policy when None.
+        let default_job_val = serde_json::to_value(JobSpec::default()).expect("default job");
+        assert!(
+            !default_job_val
+                .as_object()
+                .expect("job obj")
+                .contains_key("cache_policy")
+        );
+        let default_constraints_val =
+            serde_json::to_value(ShardConstraints::default()).expect("default constraints");
+        assert!(
+            !default_constraints_val
+                .as_object()
+                .expect("constraints obj")
+                .contains_key("cache_policy")
+        );
+
+        // CacheMountPolicy roundtrip & optional omission.
+        let policy = CacheMountPolicy {
+            enabled: true,
+            scope_key: Some("orbyn/compute".into()),
+            toolchain_tag: Some("rustc-1.86-x86_64".into()),
+            mounts: vec![CacheMountSpec {
+                key: "cargo-target".into(),
+                ecosystem: CacheEcosystem::Rust,
+                container_path: "/cache/cargo-target".into(),
+                env_var: Some("CARGO_TARGET_DIR".into()),
+                mode: CacheMode::ReadWrite,
+            }],
+            read_only: false,
+            max_cache_bytes: Some(8 * 1024 * 1024 * 1024),
+        };
+        let policy_json = serde_json::to_string(&policy).expect("ser policy");
+        assert_eq!(
+            serde_json::from_str::<CacheMountPolicy>(&policy_json).expect("de policy"),
+            policy
+        );
+
+        // WorkloadPresetView roundtrip.
+        let preset_view = WorkloadPresetView {
+            id: "web-test".into(),
+            aliases: vec!["node-vitest".into()],
+            category: PresetCategory::BuildTest,
+            title: "Web Test (Vitest)".into(),
+            description: "Vitest sharded test runner".into(),
+            command_template: "npx vitest run --shard={shard_index}/{shard_count}".into(),
+            default_image: "node:22-alpine".into(),
+            recommended_shards: 4,
+            supports_affected: true,
+            cache_ecosystems: vec![CacheEcosystem::Node],
+        };
+        let preset_json = serde_json::to_string(&preset_view).expect("ser preset");
+        assert_eq!(
+            serde_json::from_str::<WorkloadPresetView>(&preset_json).expect("de preset"),
+            preset_view
+        );
+
+        // AffectedTarget omits shard_index/shard_count when None and roundtrips when Some.
+        let aff_default = serde_json::to_value(AffectedTarget::default()).expect("aff default");
+        let aff_obj = aff_default.as_object().expect("obj");
+        assert!(!aff_obj.contains_key("shard_index"));
+        assert!(!aff_obj.contains_key("shard_count"));
+
+        let aff_sharded = AffectedTarget {
+            runner: "playwright".into(),
+            target: "e2e".into(),
+            manifest_path: Some("playwright.config.ts".into()),
+            command: vec![
+                "npx".into(),
+                "playwright".into(),
+                "test".into(),
+                "--shard=1/4".into(),
+            ],
+            features: Vec::new(),
+            shard_index: Some(0),
+            shard_count: Some(4),
+        };
+        let aff_sharded_json = serde_json::to_string(&aff_sharded).expect("ser aff sharded");
+        assert_eq!(
+            serde_json::from_str::<AffectedTarget>(&aff_sharded_json).expect("de aff sharded"),
+            aff_sharded
         );
     }
 }

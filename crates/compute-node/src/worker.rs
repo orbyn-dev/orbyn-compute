@@ -11,12 +11,13 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use chrono::Timelike as _;
 use compute_contracts::{
-    ActiveLeaseRef, CasDigest, DeviceRole, JobSpec, JobStatusResponse, LeaseGrant,
-    LogsPageResponse, MANIFEST_VERSION_V1, MANIFEST_VERSION_V2, MANIFEST_VERSION_V3, ManifestRef,
-    MaterializeSyncStats, MerkleManifest, NodeBudget, NodeClientMessage, NodeConnectProof,
-    NodeControlAction, NodeListResponse, NodeServerMessage, PolitenessMode, RegisteredNode,
-    ScopedWorkerCert, ScopedWorkerView, ShardEdge, ShardFailureKind, ShardOutputRef, ShardSpec,
-    ShardState, SubmitJobRequest, SubmitSyncStats, TreeEntryKind, TreeObject, WrappedKeyEnvelope,
+    ActiveLeaseRef, CacheMountPolicy, CasDigest, DeviceRole, JobSpec, JobStatusResponse,
+    LeaseGrant, LogsPageResponse, MANIFEST_VERSION_V1, MANIFEST_VERSION_V2, MANIFEST_VERSION_V3,
+    ManifestRef, MaterializeSyncStats, MerkleManifest, NodeBudget, NodeClientMessage,
+    NodeConnectProof, NodeControlAction, NodeListResponse, NodeServerMessage, PolitenessMode,
+    RegisteredNode, ScopedWorkerCert, ScopedWorkerView, ShardEdge, ShardFailureKind,
+    ShardOutputRef, ShardSpec, ShardState, SubmitJobRequest, SubmitSyncStats, TreeEntryKind,
+    TreeObject, WrappedKeyEnvelope,
 };
 use compute_core::dag::DagPlan;
 use compute_core::policy::{build_wol_magic_packet, is_within_quiet_hours};
@@ -53,7 +54,8 @@ use crate::object_store::{
 use crate::platform::{clamp_budget_to_host, probe_capabilities};
 use crate::policy::{PolicyManager, effective_node_name};
 use crate::politeness::{IdleProbe, OsIdleProbe};
-use crate::runner::{RunJobRequest, RunOutcome, SandboxRunner};
+use crate::runner::{RunJobRequest, RunOutcome, SandboxRunner, WarmCacheMount};
+use crate::warm_cache::PreparedWarmCaches;
 
 const DEFAULT_HEARTBEAT_SECS: u64 = 10;
 const WOL_BROADCAST_ADDR: &str = "255.255.255.255:9";
@@ -451,6 +453,8 @@ pub struct EncryptedShardCommand {
     pub env: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sparse_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_policy: Option<CacheMountPolicy>,
 }
 
 /// Metadata path prefix inside [`MerkleManifest`] reserved for E2E shard commands.
@@ -3101,6 +3105,26 @@ impl WorkerRuntime {
             .timeout_secs
             .unwrap_or(DEFAULT_JOB_TIMEOUT_SECS)
             .min(policy.active_budget.max_job_timeout_secs);
+
+        let effective_cache_policy = exec_cmd
+            .cache_policy
+            .as_ref()
+            .or(shard.constraints.cache_policy.as_ref())
+            .or(job.cache_policy.as_ref());
+        let mut prepared_warm_caches: Option<PreparedWarmCaches> = None;
+        let cache_mounts: Vec<WarmCacheMount> = match effective_cache_policy {
+            Some(cache_pol) if cache_pol.enabled && !cache_pol.mounts.is_empty() => {
+                let prepared = self
+                    .cache
+                    .warm_cache()
+                    .prepare_mounts(&job.account_id, cache_pol)?;
+                let mounts = prepared.mounts.iter().map(WarmCacheMount::from).collect();
+                prepared_warm_caches = Some(prepared);
+                mounts
+            }
+            _ => Vec::new(),
+        };
+
         let req = RunJobRequest {
             job_id: lease.job_id.clone(),
             shard_id: lease.shard_id.clone(),
@@ -3108,6 +3132,7 @@ impl WorkerRuntime {
             image: exec_cmd.image,
             command: exec_cmd.command,
             env: exec_cmd.env,
+            cache_mounts,
             workspace_dir: workspace_dir.clone(),
             sandbox: shard.constraints.sandbox,
             allow_bridge_network: shard.constraints.network_bridge,
@@ -3163,6 +3188,9 @@ impl WorkerRuntime {
             },
         };
 
+        if let Some(prepared) = prepared_warm_caches.take() {
+            prepared.release();
+        }
         for h in pinned_hashes {
             let _ = self.cache.unpin(&h);
         }
@@ -10315,6 +10343,7 @@ mod tests {
                     command: vec!["echo".into(), "sparse-v2".into()],
                     env: Vec::new(),
                     sparse_paths: vec!["pkg-03".into()],
+                    ..EncryptedShardCommand::default()
                 },
             ),
             (
@@ -10519,6 +10548,7 @@ mod tests {
                     command: vec!["echo".into(), "sparse-v3".into()],
                     env: Vec::new(),
                     sparse_paths: vec!["pkg-03".into()],
+                    ..EncryptedShardCommand::default()
                 },
             ),
             (
@@ -10697,6 +10727,7 @@ mod tests {
             command: vec!["cargo".into(), "test".into()],
             env: Vec::new(),
             sparse_paths: vec!["crates/a".into(), "Cargo.toml".into()],
+            ..EncryptedShardCommand::default()
         };
         let encoded = serde_json::to_string(&with_sparse).expect("serialize sparse");
         let decoded: EncryptedShardCommand =
@@ -10747,6 +10778,7 @@ mod tests {
                 command: vec!["echo".into(), "v1".into()],
                 env: Vec::new(),
                 sparse_paths: vec!["./pkg-03/".into()],
+                ..EncryptedShardCommand::default()
             },
         )]);
 
@@ -10848,6 +10880,7 @@ mod tests {
                 command: vec!["true".into()],
                 env: Vec::new(),
                 sparse_paths: vec!["../escape".into()],
+                ..EncryptedShardCommand::default()
             },
         )]);
 
@@ -11094,6 +11127,207 @@ mod tests {
                 "unexpected v3 {label} diamond error: {err_v3:?}"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn execute_leased_shard_prepares_warm_caches_outside_workspace_and_keeps_hub_blind() {
+        use compute_contracts::{CacheEcosystem, CacheMountPolicy};
+        use compute_core::cache_policy::build_cache_policy;
+
+        let dir = std::env::temp_dir().join(format!("orbyn-worker-warm-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let cas = Arc::new(MemoryCas::default());
+        let sub_keys = DeviceKeys::generate().expect("sub keys");
+        let worker_keys = DeviceKeys::generate().expect("worker keys");
+        let recipients = vec![("node-1".to_string(), worker_keys.public())];
+
+        let cache_policy = build_cache_policy(
+            &[CacheEcosystem::Rust],
+            Some("orbyn-demo"),
+            Some("rustc-1.86"),
+            false,
+            None,
+        )
+        .expect("cache policy");
+
+        let job = JobSpec {
+            job_id: "job-warm-e2e".into(),
+            account_id: "acct-warm".into(),
+            submitter_device_id: "sub-1".into(),
+            shards: vec![ShardSpec {
+                shard_id: "s0".into(),
+                ..ShardSpec::default()
+            }],
+            ..JobSpec::default()
+        };
+        let cmds = HashMap::from([(
+            "s0".to_string(),
+            EncryptedShardCommand {
+                image: Some("rust:1.86-slim".into()),
+                command: vec!["cargo".into(), "test".into()],
+                env: Vec::new(),
+                sparse_paths: Vec::new(),
+                cache_policy: Some(cache_policy.clone()),
+            },
+        )]);
+
+        let roundtrip: EncryptedShardCommand =
+            serde_json::from_str(&serde_json::to_string(&cmds["s0"]).expect("ser")).expect("de");
+        assert_eq!(roundtrip.cache_policy.as_ref(), Some(&cache_policy));
+
+        let files = [ManifestInputFile {
+            path: "src/lib.rs",
+            executable: false,
+            data: b"pub fn ok() {}",
+        }];
+        let (submit_req, job_key, _manifest, _stats) =
+            prepare_and_upload_job_v1_with_key_and_stats(
+                &job,
+                &sub_keys,
+                &recipients,
+                &files,
+                &cmds,
+                cas.as_ref(),
+                None,
+            )
+            .await
+            .expect("upload v1");
+
+        // Hub payload remains completely blind to cache_policy scope_key/toolchain/mounts.
+        let wire_json = serde_json::to_string(&submit_req).expect("wire json");
+        assert!(!wire_json.contains("orbyn-demo"));
+        assert!(!wire_json.contains("CARGO_TARGET_DIR"));
+
+        struct WarmCacheVerifyingRunner {
+            observed_mounts: Arc<Mutex<Vec<WarmCacheMount>>>,
+        }
+        impl SandboxRunner for WarmCacheVerifyingRunner {
+            fn run_shard<'a>(
+                &'a self,
+                req: RunJobRequest,
+                _log_tx: mpsc::Sender<crate::runner::LogChunk>,
+                _cancel: watch::Receiver<bool>,
+            ) -> crate::runner::RunFuture<'a> {
+                Box::pin(async move {
+                    if let Ok(mut guard) = self.observed_mounts.lock() {
+                        *guard = req.cache_mounts.clone();
+                    }
+                    // Write a file into the warm cache mount (outside workspace_dir) and an artifact inside workspace_dir.
+                    if let Some(m) = req.cache_mounts.first() {
+                        std::fs::write(m.host_dir.join("cached.rlib"), b"warm-bytes")
+                            .expect("write warm cache");
+                    }
+                    std::fs::write(req.workspace_dir.join("result.txt"), b"artifact-ok")
+                        .expect("write artifact");
+                    Ok(RunOutcome::Completed { exit_code: 0 })
+                })
+            }
+        }
+
+        let w_dir = dir.join("worker");
+        let cache = CasStore::open(&w_dir).expect("cas");
+        let mut pol = crate::policy::default_policy(w_dir.to_string_lossy().into_owned());
+        pol.role = DeviceRole::Node;
+        pol.ceiling.max_storage_bytes = 100 * 1024 * 1024;
+        let policy = PolicyManager::from_policy(w_dir.join("policy.toml"), pol).expect("policy");
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let runner = Arc::new(WarmCacheVerifyingRunner {
+            observed_mounts: Arc::clone(&observed),
+        });
+        let rt = WorkerRuntime::new(
+            test_identity(&worker_keys, "https://compute.orbyn.dev"),
+            policy,
+            cache.clone(),
+            cas.clone(),
+            Arc::new(StaticPeerResolver::from_public_keys([(
+                "sub-1".to_string(),
+                sub_keys.public(),
+            )])),
+            runner,
+            WorkerConfig::default(),
+            w_dir.join("work"),
+        );
+
+        let wrapped = submit_req
+            .wrapped_keys
+            .iter()
+            .find(|w| w.device_id == "node-1")
+            .expect("wrapped key")
+            .clone();
+        let lease = LeaseGrant {
+            lease_id: 1,
+            job_id: job.job_id.clone(),
+            shard_id: "s0".into(),
+            device_id: "node-1".into(),
+            attempt: 1,
+            ttl_secs: 60,
+            issued_at_unix_ms: 0,
+            expires_at_unix_ms: 60_000,
+        };
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let outcome = rt
+            .execute_leased_shard(
+                &lease,
+                &submit_req.job,
+                &submit_req.job.shards[0],
+                &wrapped,
+                &submit_req.sealed_manifest,
+                submit_req.manifest.as_ref(),
+                &[],
+                cancel_rx,
+            )
+            .await
+            .expect("execute shard");
+
+        let out_digest = match outcome {
+            LeaseExecutionOutcome::Completed(Some(d)) => d,
+            _ => panic!("expected Completed(Some(_))"),
+        };
+
+        // Warm cache lease was released after completion & artifact upload; warm bytes persisted outside workspace.
+        let stats = cache.warm_cache().stats().expect("warm stats");
+        assert_eq!(stats.pinned_count, 0);
+        assert_eq!(stats.entry_count, 3);
+        assert_eq!(stats.total_bytes, 10);
+
+        let mounts = observed.lock().expect("observed").clone();
+        assert_eq!(mounts.len(), 3);
+        assert!(mounts[0].host_dir.join("cached.rlib").exists());
+        assert!(
+            mounts[0]
+                .host_dir
+                .starts_with(cache.warm_cache().root_dir())
+        );
+
+        // Verify uploaded output manifest contains only `result.txt`, never `cached.rlib`.
+        let sealed_out_bytes = cas
+            .get_chunk_scoped(&job.job_id, &out_digest.blake3_hex)
+            .await
+            .expect("fetch out manifest");
+        let sealed_out = SealedPayload::from_bytes(&sealed_out_bytes).expect("sealed out");
+        let out_manifest = job_key
+            .open_manifest(
+                &job.account_id,
+                &job.job_id,
+                &out_digest.blake3_hex,
+                &sealed_out,
+            )
+            .expect("open out manifest");
+        assert!(out_manifest.entries.iter().any(|e| e.path == "result.txt"));
+        assert!(
+            !out_manifest
+                .entries
+                .iter()
+                .any(|e| e.path.contains("cached.rlib"))
+        );
+
+        let disabled = CacheMountPolicy {
+            enabled: false,
+            ..cache_policy
+        };
+        assert!(!disabled.enabled);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

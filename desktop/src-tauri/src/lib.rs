@@ -15,7 +15,7 @@ use compute_contracts::{
     AuthStatusView, CacheStatusView, CreatePairingCodeRequest, CreatePairingCodeResponse,
     DaemonStatusView, DeviceRole, JobPriority, JobStatusResponse, LocalIpcRequest,
     LocalIpcResponse, NodeBudget, NodeControlAction, NodeListResponse, NodePolicyFile, NodeStatus,
-    QueueStatusResponse, QuietHoursPolicy, SandboxKind, WakeNodeResponse,
+    QueueStatusResponse, QuietHoursPolicy, SandboxKind, WakeNodeResponse, WorkloadPresetView,
 };
 use compute_crypto::JobKey;
 use compute_node::approval::{
@@ -481,6 +481,9 @@ fn empty_cache_status(policy: &NodePolicyFile) -> CacheStatusView {
         min_free_disk_bytes: policy.ceiling.min_free_disk_bytes,
         blob_count: 0,
         disk_pressure: false,
+        warm_cache_bytes: 0,
+        warm_cache_entries: 0,
+        warm_cache_pinned: 0,
     }
 }
 
@@ -1576,6 +1579,11 @@ async fn set_start_on_login(enabled: bool) -> Result<ServiceStatusView, String> 
 }
 
 #[tauri::command]
+fn list_workload_presets() -> Vec<WorkloadPresetView> {
+    compute_core::workflows::workload_preset_views()
+}
+
+#[tauri::command]
 fn get_mcp_config() -> McpConfigSnippet {
     let json = serde_json::json!({
         "mcpServers": {
@@ -1837,6 +1845,7 @@ pub fn run() {
             resume_queue,
             set_job_priority,
             run_job,
+            list_workload_presets,
             list_job_artifacts,
             download_job_artifacts,
             get_service_status,
@@ -2767,5 +2776,54 @@ mod tests {
             let _ = std::fs::remove_file(p);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lists_all_curated_workload_presets_and_initializes_warm_cache_status() {
+        use compute_contracts::{CacheEcosystem, PresetCategory};
+
+        let presets = list_workload_presets();
+        assert_eq!(presets.len(), 10);
+        let ids: Vec<&str> = presets.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "rust-check",
+                "rust-test",
+                "web-check",
+                "web-test",
+                "playwright-e2e",
+                "python-test",
+                "go-test",
+                "whisper-transcribe",
+                "pytorch-cuda",
+                "llama-cpp-batch",
+            ]
+        );
+        assert_eq!(
+            presets
+                .iter()
+                .filter(|p| p.category == PresetCategory::BuildTest)
+                .count(),
+            7
+        );
+        assert_eq!(
+            presets
+                .iter()
+                .filter(|p| p.category == PresetCategory::AiBatch)
+                .count(),
+            3
+        );
+        let web_test = presets
+            .iter()
+            .find(|p| p.id == "web-test")
+            .expect("web-test preset");
+        assert!(web_test.aliases.iter().any(|a| a == "node-vitest"));
+        assert_eq!(web_test.cache_ecosystems, vec![CacheEcosystem::Node]);
+
+        let cache = empty_cache_status(&NodePolicyFile::default());
+        assert_eq!(cache.warm_cache_bytes, 0);
+        assert_eq!(cache.warm_cache_entries, 0);
+        assert_eq!(cache.warm_cache_pinned, 0);
     }
 }

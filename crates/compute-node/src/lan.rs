@@ -36,7 +36,8 @@ use crate::cache::CasStore;
 use crate::client::{BoxFuture, CasTransport, StoredDeviceIdentity};
 use crate::error::NodeError;
 use crate::policy::PolicyManager;
-use crate::runner::{LogChunk, RunJobRequest, RunOutcome, SandboxRunner};
+use crate::runner::{LogChunk, RunJobRequest, RunOutcome, SandboxRunner, WarmCacheMount};
+use crate::warm_cache::PreparedWarmCaches;
 use crate::worker::{
     DecryptedLogEntry, EncryptedShardCommand, MaterializeStatsAccumulator, PeerKeyResolver,
     collect_workspace_files, emit_materialize_sync_stats, now_unix_secs,
@@ -675,6 +676,38 @@ async fn run_lan_job(
         .timeout_secs
         .unwrap_or(DEFAULT_LAN_JOB_TIMEOUT_SECS)
         .min(snap.active_budget.max_job_timeout_secs);
+
+    let effective_cache_policy = exec_cmd
+        .cache_policy
+        .as_ref()
+        .or(shard.constraints.cache_policy.as_ref())
+        .or(job.cache_policy.as_ref());
+    let mut prepared_warm_caches: Option<PreparedWarmCaches> = None;
+    let cache_mounts: Vec<WarmCacheMount> = match effective_cache_policy {
+        Some(cache_pol) if cache_pol.enabled && !cache_pol.mounts.is_empty() => {
+            match state
+                .cache
+                .warm_cache()
+                .prepare_mounts(&job.account_id, cache_pol)
+            {
+                Ok(prepared) => {
+                    let mounts = prepared.mounts.iter().map(WarmCacheMount::from).collect();
+                    prepared_warm_caches = Some(prepared);
+                    mounts
+                }
+                Err(err) => {
+                    let _ = std::fs::remove_dir_all(&workspace_dir);
+                    return lan_error(
+                        StatusCode::BAD_REQUEST,
+                        "cache_policy_invalid",
+                        err.to_string(),
+                    );
+                }
+            }
+        }
+        _ => Vec::new(),
+    };
+
     let run_req = RunJobRequest {
         job_id: job.job_id.clone(),
         shard_id: shard.shard_id.clone(),
@@ -682,6 +715,7 @@ async fn run_lan_job(
         image: exec_cmd.image,
         command: exec_cmd.command,
         env: exec_cmd.env,
+        cache_mounts,
         workspace_dir: workspace_dir.clone(),
         sandbox: shard.constraints.sandbox,
         allow_bridge_network: shard.constraints.network_bridge,
@@ -736,6 +770,9 @@ async fn run_lan_job(
         )),
     };
 
+    if let Some(prepared) = prepared_warm_caches.take() {
+        prepared.release();
+    }
     let _ = std::fs::remove_dir_all(&workspace_dir);
     match resp {
         Ok(body) => (StatusCode::OK, Json(body)).into_response(),
@@ -1643,6 +1680,7 @@ mod tests {
                 command: vec!["true".into()],
                 env: Vec::new(),
                 sparse_paths: vec!["pkg-03".into()],
+                ..EncryptedShardCommand::default()
             },
         )]);
         let files = [

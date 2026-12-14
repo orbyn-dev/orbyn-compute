@@ -14,10 +14,10 @@ use crate::protocol::{JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, MCP_
 use crate::tools::{
     DEFAULT_POLL_INTERVAL_MS, DEFAULT_TASK_TTL_MS, JobKeyStore, TaskRegistry,
     handle_compute_affected_tests, handle_compute_artifacts, handle_compute_bisect,
-    handle_compute_cancel, handle_compute_dag, handle_compute_fanout, handle_compute_logs,
-    handle_compute_nodes, handle_compute_plan, handle_compute_run, handle_compute_status,
-    handle_compute_telemetry_summary, is_terminal_job_state, map_job_state_to_task_status,
-    tool_definitions,
+    handle_compute_cache_status, handle_compute_cancel, handle_compute_dag, handle_compute_fanout,
+    handle_compute_logs, handle_compute_nodes, handle_compute_plan, handle_compute_presets,
+    handle_compute_run, handle_compute_status, handle_compute_telemetry_summary,
+    is_terminal_job_state, map_job_state_to_task_status, tool_definitions,
 };
 
 /// Stateful MCP JSON-RPC server over a [`McpHubBackend`].
@@ -144,6 +144,10 @@ impl McpServer {
 
         match call.name.as_str() {
             "compute_nodes" => sync_tool_result(handle_compute_nodes(self.backend.as_ref()).await?),
+            "compute_presets" => sync_tool_result(handle_compute_presets(args).await?),
+            "compute_cache_status" => {
+                sync_tool_result(handle_compute_cache_status(self.backend.as_ref(), args).await?)
+            }
             "compute_telemetry_summary" => sync_tool_result(
                 handle_compute_telemetry_summary(self.backend.as_ref(), args).await?,
             ),

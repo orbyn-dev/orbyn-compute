@@ -41,7 +41,7 @@ export function ApprovalEmail({
           await onApproved?.();
         } catch {
           if (request === generation.current) {
-            setError("Approved, but couldn’t refresh device status. Select Check again.");
+            setError("Couldn’t refresh device status. Select Check again.");
           }
         }
       } else {
@@ -53,7 +53,7 @@ export function ApprovalEmail({
       }
     } catch {
       if (request === generation.current) setError(action === "verify"
-        ? "Couldn’t verify the code. Try again."
+        ? "Couldn’t verify the code. Select Check again before retrying."
         : "Couldn’t send the email. Try again later.");
     } finally {
       if (request === generation.current) {
@@ -63,18 +63,14 @@ export function ApprovalEmail({
     }
   }
 
-  const approved = limited?.state === "trusted" && !error;
-
   return (
     <div className="approval-card">
       <p className="inline-note">
-        Select Email an 8-digit code and enter it here to approve this computer right away, or email
-        an approval link. Optional 6-digit pairing from another trusted device remains available if
-        sharing encrypted account keys.
+        An email link opens Devices in a trusted browser. The link itself does not approve this computer.
       </p>
       <div className="approval-actions">
         <button type="button" className="ghost" disabled={busy || cooldown} onClick={() => void submit("link")}>Email approval link</button>
-        {!approved && <button type="button" className="ghost" disabled={busy || cooldown} onClick={() => void submit("code")}>Email an 8-digit code</button>}
+        <button type="button" className="ghost" disabled={busy || cooldown} onClick={() => void submit("code")}>Email an 8-digit code</button>
       </div>
       {cooldown && <p className="inline-note">You can request another email in one minute.</p>}
       {sent === "link" && (
@@ -83,7 +79,7 @@ export function ApprovalEmail({
           Compare all six digits and confirm on both screens only if they match.
         </p>
       )}
-      {sent === "code" && !approved && (
+      {sent === "code" && (
         <form className="approval-actions" onSubmit={(event) => {
           event.preventDefault();
           if (/^[0-9]{8}$/.test(code)) void submit("verify");
@@ -97,9 +93,7 @@ export function ApprovalEmail({
       )}
       {limited && !error && (
         <p role="status" className="inline-note">
-          {limited.state === "trusted"
-            ? `Approved for ${limited.email}. Updating device status…`
-            : `${limited.email} · Trusted devices: ${limited.trusted_devices}. Waiting for device approval…`}
+          {limited.email} · Trusted devices: {limited.trusted_devices}. Waiting for device approval…
         </p>
       )}
       {error && <p className="inline-note" role="alert">{error}</p>}

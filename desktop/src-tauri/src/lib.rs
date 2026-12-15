@@ -1283,7 +1283,9 @@ async fn verify_approval_email(
     let status = approval::ops::email::verify(&default_config_dir(), &device_id, &code)
         .await
         .map_err(|_| "Could not verify the code.".to_owned())?;
-    notify_embedded_daemon_identity_changed(&app).await;
+    if status.state.as_deref() == Some("trusted") {
+        notify_embedded_daemon_identity_changed(&app).await;
+    }
     Ok(status)
 }
 
@@ -1295,8 +1297,8 @@ async fn get_device_approval_status() -> Result<DeviceStatusView, String> {
 }
 
 #[tauri::command]
-async fn accept_device_approval(app: AppHandle) -> Result<DeviceStatusView, String> {
-    let status = approval::accept_device_approval(&default_config_dir(), None)
+async fn accept_device_approval(app: AppHandle, sas: String) -> Result<DeviceStatusView, String> {
+    let status = approval::accept_device_approval(&default_config_dir(), Some(&sas))
         .await
         .map_err(|e| e.to_string())?;
     notify_embedded_daemon_identity_changed(&app).await;

@@ -511,6 +511,23 @@ impl ApproverSession {
         ))
     }
 
+    /// Recheck the recipient and signer against a fresh device list before signing.
+    pub(super) fn still_matches(
+        &self,
+        trust: &TrustState,
+        keys: &DeviceKeys,
+        peer: &EngineDevice,
+    ) -> bool {
+        trust.account() == self.pairing.account_id
+            && uuid_bytes(trust.device_id()).ok() == Some(self.pairing.approver_id)
+            && keys.public() == self.pairing.approver
+            && peer.id == self.device_id
+            && (peer.is_trusted() || peer.is_pending())
+            && trust.may_approve(&peer.id)
+            && device_public(peer) == Some(self.pairing.device)
+            && Descriptor::of(peer) == self.pairing.descriptor
+    }
+
     pub fn approval_id(&self) -> &str {
         &self.approval_id
     }

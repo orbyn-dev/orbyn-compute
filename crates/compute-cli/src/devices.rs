@@ -74,6 +74,14 @@ pub fn format_devices_human(view: &AccountDevicesView) -> String {
             verified
         ));
     }
+    if view.this_device_trusted
+        && view
+            .devices
+            .iter()
+            .any(|d| d.state == "trusted" && d.can_approve && !d.current)
+    {
+        out.push_str("Pair an enrolled device for encrypted data with `orbyn-compute devices approve <ID>`. Compare six digits on both devices. Pairing alone does not verify key receipt.\n");
+    }
     if view.devices.iter().any(|d| d.state == "pending") {
         if view.this_device_trusted {
             out.push_str("approve a pending device with `orbyn-compute devices approve <ID>`");
@@ -158,7 +166,7 @@ pub async fn status(config_dir: &Path, json: bool, args: DeviceStatusArgs) -> Cl
                     eprintln!("{}", format_status_human(&status));
                 }
                 match ask(&format!("Does the trusted device show {}?", spaced(&code)))? {
-                    Some(true) => status = accept_device_approval(config_dir, None).await?,
+                    Some(true) => status = accept_device_approval(config_dir, Some(&code)).await?,
                     Some(false) => {
                         reject_device_approval(config_dir).await?;
                         return Err("the codes differ; the approval was cancelled".into());
@@ -228,9 +236,11 @@ pub async fn approve(config_dir: &Path, json: bool, args: DeviceApproveArgs) -> 
     }
     let device_id = approver.device_id().to_owned();
     confirm_device_approval(config_dir, approver).await?;
-    let message = format!("approved {device_id}; confirm the code on the new device to finish");
+    let message = format!("signed for {device_id}; confirm the code on the other device to finish");
     if json {
-        print_json(&serde_json::json!({ "approved": true, "device_id": device_id }))
+        print_json(
+            &serde_json::json!({ "signed": true, "awaiting_peer_confirmation": true, "device_id": device_id }),
+        )
     } else {
         println!("{message}");
         Ok(())
@@ -294,6 +304,11 @@ mod tests {
             this_device_trusted: true,
             devices: vec![row("a", "trusted", true), row("b", "pending", false)],
         };
+        let enrolled = AccountDevicesView {
+            this_device_trusted: true,
+            devices: vec![row("a", "trusted", true), row("b", "trusted", false)],
+        };
+        assert!(format_devices_human(&enrolled).contains("Pair an enrolled device"));
         let text = format_devices_human(&view);
         assert!(text.contains("this device"));
         assert!(text.contains("devices approve <ID>"));

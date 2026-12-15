@@ -49,7 +49,7 @@ describe("DeviceApprovalPanel", () => {
     expect(await screen.findByText("Waiting for approval")).toBeInTheDocument();
     expect(screen.getByText("Approve this computer with an email code or a trusted device.")).toBeInTheDocument();
     expect(screen.getByText("Pending")).toBeInTheDocument();
-    expect(screen.getByText(/Approve this computer right away using the 8-digit email code below/)).toBeInTheDocument();
+    expect(screen.getByText(/Enter an 8-digit email code here/)).toBeInTheDocument();
     expect(screen.getByText(/Or use another trusted device/)).toHaveTextContent("Settings → Account");
     expect(screen.getByText(/orbyn-compute devices approve dddddddd/)).toBeInTheDocument();
     expect(screen.queryByText(/browser profile you used to sign up/)).not.toBeInTheDocument();
@@ -112,7 +112,7 @@ describe("DeviceApprovalPanel", () => {
     await userEvent.type(input, "00123456");
     await userEvent.click(approveBtn);
     expect(api.verifyApprovalEmail).toHaveBeenCalledWith(pendingDevice.id, "00123456");
-    expect(await screen.findByText("Pending Devices")).toBeInTheDocument();
+    expect(await screen.findByText("Device connections")).toBeInTheDocument();
     expect(screen.queryByText("Waiting for approval")).not.toBeInTheDocument();
     expect(trusted).toHaveBeenCalledTimes(1);
     expect(api.getDeviceApprovalStatus).toHaveBeenCalledTimes(2);
@@ -158,7 +158,7 @@ describe("DeviceApprovalPanel", () => {
     await userEvent.click(screen.getByRole("button", { name: "Approve this computer" }));
 
     expect(
-      await screen.findByText(/Approved, but couldn’t refresh device status/),
+      await screen.findByText(/hub unreachable/),
     ).toBeInTheDocument();
     expect(screen.queryByText(/Updating device status/)).not.toBeInTheDocument();
   });
@@ -187,11 +187,11 @@ describe("DeviceApprovalPanel", () => {
     await userEvent.type(await screen.findByLabelText("Eight-digit email code"), "00123456");
     await userEvent.click(screen.getByRole("button", { name: "Approve this computer" }));
 
-    expect(await screen.findByText("Pending Devices")).toBeInTheDocument();
+    expect(await screen.findByText("Device connections")).toBeInTheDocument();
     await act(async () => {
       resolveStale(pendingStatus());
     });
-    expect(screen.getByText("Pending Devices")).toBeInTheDocument();
+    expect(screen.getByText("Device connections")).toBeInTheDocument();
     expect(screen.queryByText("Waiting for approval")).not.toBeInTheDocument();
   });
 
@@ -204,9 +204,9 @@ describe("DeviceApprovalPanel", () => {
     render(<DeviceApprovalPanel bridgeApi={api} onTrusted={onTrusted} />);
 
     await userEvent.click(await screen.findByRole("button", { name: /Codes match/ }));
-    expect(api.acceptDeviceApproval).toHaveBeenCalledTimes(1);
+    expect(api.acceptDeviceApproval).toHaveBeenCalledWith("053631");
     expect(onTrusted).toHaveBeenCalled();
-    expect(await screen.findByText("Pending Devices")).toBeInTheDocument();
+    expect(await screen.findByText("Device connections")).toBeInTheDocument();
   });
 
   it("cancels on the new device when the codes differ", async () => {
@@ -224,8 +224,58 @@ describe("DeviceApprovalPanel", () => {
     const api = makeMockBridge();
     render(<DeviceApprovalPanel bridgeApi={api} />);
     expect(await screen.findByText("No devices waiting")).toBeInTheDocument();
-    const card = screen.getByLabelText("Pending devices");
+    const card = screen.getByLabelText("Device connections");
     expect(within(card).getAllByRole("button")).toHaveLength(1);
+  });
+
+  it("pairs enrolled peers without exposing deny, self, verified or revoked actions", async () => {
+    const api = makeMockBridge();
+    const peer = { ...pendingDevice, state: "trusted" };
+    vi.mocked(api.listAccountDevices).mockResolvedValue({
+      this_device_trusted: true,
+      devices: [
+        peer,
+        { ...peer, id: "self", current: true },
+        { ...peer, id: "verified", verified: true },
+        { ...peer, id: "removed", state: "revoked" },
+      ],
+    });
+    render(<DeviceApprovalPanel bridgeApi={api} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Connect encrypted data" }));
+    expect(api.startDeviceApproval).toHaveBeenCalledWith(peer.id);
+    expect(screen.queryByRole("button", { name: "Deny" })).not.toBeInTheDocument();
+  });
+
+  it("refreshes enrollment on resume and hides actions after revoked access", async () => {
+    const api = makeMockBridge();
+    const onTrusted = vi.fn();
+    vi.mocked(api.getDeviceApprovalStatus)
+      .mockResolvedValueOnce(pendingStatus())
+      .mockResolvedValueOnce(pendingStatus({ state: "trusted", phase: "trusted" }))
+      .mockRejectedValueOnce(new Error("Access removed"));
+    render(<DeviceApprovalPanel bridgeApi={api} onTrusted={onTrusted} />);
+    await screen.findByText("Waiting for approval");
+    act(() => { window.dispatchEvent(new Event("focus")); });
+    expect(await screen.findByText("Device connections")).toBeInTheDocument();
+    expect(onTrusted).toHaveBeenCalledTimes(1);
+    act(() => { window.dispatchEvent(new Event("online")); });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Access removed");
+    expect(screen.queryByText("Device connections")).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Check again" }));
+    expect(await screen.findByText("Device connections")).toBeInTheDocument();
+  });
+
+  it("ignores a trusted email response when the current device remains pending", async () => {
+    const api = makeMockBridge();
+    const onTrusted = vi.fn();
+    vi.mocked(api.getDeviceApprovalStatus).mockResolvedValue(pendingStatus());
+    render(<DeviceApprovalPanel bridgeApi={api} onTrusted={onTrusted} />);
+    await userEvent.click(await screen.findByText("Email an 8-digit code"));
+    await userEvent.type(await screen.findByLabelText("Eight-digit email code"), "12345678");
+    await userEvent.click(screen.getByText("Approve this computer"));
+    expect(await screen.findByRole("status")).toHaveTextContent("Waiting for device approval");
+    expect(onTrusted).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("Eight-digit email code")).toBeEnabled();
   });
 
   it("approves a pending device after the codes match", async () => {
@@ -257,7 +307,7 @@ describe("DeviceApprovalPanel", () => {
     await user.click(within(row).getByRole("button", { name: "Codes match" }));
     expect(api.confirmDeviceApproval).toHaveBeenCalledWith(pendingDevice.id);
     const statusNote = await screen.findByRole("status");
-    expect(statusNote).toHaveTextContent(/Approved. Confirm the code on linux-gpu-box/);
+    expect(statusNote).toHaveTextContent(/Signed. Confirm the code on linux-gpu-box/);
   });
 
   it("uses wrapping approval layout classes and non-settings-card padding", async () => {
@@ -267,7 +317,7 @@ describe("DeviceApprovalPanel", () => {
       devices: [pendingDevice],
     });
     render(<DeviceApprovalPanel bridgeApi={api} />);
-    const card = await screen.findByLabelText("Pending devices");
+    const card = await screen.findByLabelText("Device connections");
     expect(card).toHaveClass("card", "approval-card");
     expect(card).not.toHaveClass("settings-card");
 
@@ -334,7 +384,7 @@ describe("SettingsView device approval", () => {
   it("shows the panel on the desktop when signed in", async () => {
     const api = makeMockBridge();
     render(<SettingsView {...props} daemon={makeDaemonStatus()} bridgeApi={api} />);
-    expect(await screen.findByText("Pending Devices")).toBeInTheDocument();
+    expect(await screen.findByText("Device connections")).toBeInTheDocument();
   });
 
   it("discards late email verification after the signed-in account changes", async () => {
@@ -382,7 +432,7 @@ describe("SettingsView device approval", () => {
       />,
     );
     expect(screen.getByText("Approve new devices in the desktop app or CLI.")).toBeInTheDocument();
-    expect(screen.queryByText("Pending Devices")).not.toBeInTheDocument();
+    expect(screen.queryByText("Device connections")).not.toBeInTheDocument();
     expect(api.getDeviceApprovalStatus).not.toHaveBeenCalled();
   });
 });

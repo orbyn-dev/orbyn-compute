@@ -37,19 +37,6 @@ async fn pending(dir: &Path, device_id: &str) -> Result<Session, NodeError> {
     Ok(session)
 }
 
-async fn unchanged(session: &Session) -> Result<(), NodeError> {
-    let current = Session::load(&session.config_dir).await?.identity;
-    let original = &session.identity;
-    if current.account_id != original.account_id
-        || current.device_id != original.device_id
-        || current.engine_url != original.engine_url
-        || current.session_token != original.session_token
-    {
-        return Err(NodeError::NotSignedIn);
-    }
-    Ok(())
-}
-
 pub async fn request(dir: &Path, device_id: &str, method: MethodChoice) -> Result<(), NodeError> {
     let session = pending(dir, device_id).await?;
     let body = serde_json::to_vec(&serde_json::json!({"method":method}))?;
@@ -63,25 +50,39 @@ pub async fn verify(dir: &Path, device_id: &str, code: &str) -> Result<LimitedSt
     if code.len() != 8 || !code.bytes().all(|b| b.is_ascii_digit()) {
         return Err(NodeError::InvalidInput("Expected eight digits".into()));
     }
+    let _join = JOIN_LOCK.lock().await;
     let session = pending(dir, device_id).await?;
     verify_with_session(session, code).await
 }
 
 async fn verify_with_session(mut session: Session, code: &str) -> Result<LimitedStatus, NodeError> {
     let body = serde_json::to_vec(&serde_json::json!({ "code": code }))?;
-    let status: LimitedStatus = session
+    let response: Result<LimitedStatus, NodeError> = session
         .send(
             Method::POST,
             "/v1/devices/approval-email/verify",
             Some(body),
         )
-        .await?;
-    let list_result = session.devices().await;
+        .await;
+    // A lost response can follow a committed approval. Read back without replaying the code.
     unchanged(&session).await?;
-    clear_joined(&session.config_dir).await?;
-    if let Ok(list) = list_result {
-        let _ = session.trust.verify(&list);
-        session.save_trust().await?;
+    let current = session.current().await?;
+    if current.device.is_pending() {
+        let mut status = response?;
+        status.state = Some(current.device.state);
+        return Ok(status);
+    }
+    let (list, _) = session.verified_devices().await?;
+    ensure_this_device_trusted(&list, &session.identity.device_id)?;
+    let mut status = response.unwrap_or_else(|_| LimitedStatus {
+        email: session.identity.email.clone(),
+        trusted_devices: list.devices.iter().filter(|d| d.is_trusted()).count() as u32,
+        state: None,
+    });
+    status.state = Some(current.device.state);
+    unchanged(&session).await?;
+    if current.approval.is_none() {
+        clear_joined(&session.config_dir).await?;
     }
     Ok(status)
 }
@@ -111,6 +112,7 @@ mod tests {
         trusted: Arc<AtomicBool>,
         forbid_devices_list: bool,
         include_state: bool,
+        lose_response: bool,
         email: String,
         trusted_devices: u32,
         dev_public: compute_crypto::DevicePublic,
@@ -202,7 +204,7 @@ mod tests {
                 post(
                     |State(st): State<MockVerifyState>, Json(body): Json<serde_json::Value>| async move {
                         assert_eq!(body["code"], "12345678");
-                        st.trusted.store(true, Ordering::SeqCst);
+                        st.trusted.store(st.include_state, Ordering::SeqCst);
                         if let Some(ref dir) = st.mutate_identity_dir {
                             let swapped_keys = DeviceKeys::generate().expect("swapped keys");
                             write_identity(
@@ -220,7 +222,10 @@ mod tests {
                         if st.include_state {
                             resp["state"] = serde_json::json!("trusted");
                         }
-                        Json(resp)
+                        if st.lose_response {
+                            return StatusCode::BAD_GATEWAY.into_response();
+                        }
+                        Json(resp).into_response()
                     },
                 ),
             )
@@ -310,6 +315,7 @@ mod tests {
             trusted: Arc::new(AtomicBool::new(false)),
             forbid_devices_list: false,
             include_state: true,
+            lose_response: false,
             email: "u@example.com".into(),
             trusted_devices: 2,
             dev_public: keys.public(),
@@ -363,13 +369,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn verify_is_backward_compatible_without_state_and_on_403_devices_list() {
+    async fn legacy_status_only_response_keeps_pending_join() {
         let dir = std::env::temp_dir().join(format!("orbyn-email-legacy-{}", uuid::Uuid::new_v4()));
         let keys = DeviceKeys::generate().expect("keys");
         let state = MockVerifyState {
             trusted: Arc::new(AtomicBool::new(false)),
             forbid_devices_list: true,
             include_state: false,
+            lose_response: false,
             email: "legacy@example.com".into(),
             trusted_devices: 1,
             dev_public: keys.public(),
@@ -379,20 +386,55 @@ mod tests {
         let url = spawn_verify_engine(state).await;
         write_identity(&dir, ACCT_ID, DEV_ID, &keys, &url);
 
+        write_restricted_json_file(&dir.join(JOIN_FILE), b"{}", "write join").expect("join");
         let session = Session::load(&dir).await.expect("load session");
         let result = verify_with_session(session, "12345678")
             .await
-            .expect("403 on /v1/devices and missing state remain compatible");
+            .expect("missing state remains compatible");
         assert_eq!(
             result,
             LimitedStatus {
                 email: "legacy@example.com".into(),
                 trusted_devices: 1,
-                state: None,
+                state: Some("pending".into()),
             }
         );
 
+        assert!(dir.join(JOIN_FILE).exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lost_verify_response_reconciles_and_list_denial_preserves_join() {
+        for denied in [false, true] {
+            let dir =
+                std::env::temp_dir().join(format!("orbyn-lost-email-{}", uuid::Uuid::new_v4()));
+            let keys = DeviceKeys::generate().expect("keys");
+            let url = spawn_verify_engine(MockVerifyState {
+                trusted: Arc::new(AtomicBool::new(false)),
+                forbid_devices_list: denied,
+                include_state: true,
+                lose_response: true,
+                email: "u@example.com".into(),
+                trusted_devices: 1,
+                dev_public: keys.public(),
+                mutate_identity_dir: None,
+                mutate_identity_on_devices_dir: None,
+            })
+            .await;
+            write_identity(&dir, ACCT_ID, DEV_ID, &keys, &url);
+            write_restricted_json_file(&dir.join(JOIN_FILE), b"{}", "write join").expect("join");
+            let result =
+                verify_with_session(Session::load(&dir).await.expect("session"), "12345678").await;
+            if denied {
+                assert!(matches!(result, Err(NodeError::Server { status: 403, .. })));
+                assert!(!dir.join("device-trust.json").exists());
+            } else {
+                assert_eq!(result.expect("confirmed").state.as_deref(), Some("trusted"));
+            }
+            assert_eq!(dir.join(JOIN_FILE).exists(), denied);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[tokio::test]
@@ -403,6 +445,7 @@ mod tests {
             trusted: Arc::new(AtomicBool::new(false)),
             forbid_devices_list: false,
             include_state: true,
+            lose_response: false,
             email: "u@example.com".into(),
             trusted_devices: 2,
             dev_public: keys.public(),
@@ -431,6 +474,7 @@ mod tests {
             trusted: Arc::new(AtomicBool::new(false)),
             forbid_devices_list: false,
             include_state: true,
+            lose_response: false,
             email: "u@example.com".into(),
             trusted_devices: 2,
             dev_public: keys.public(),

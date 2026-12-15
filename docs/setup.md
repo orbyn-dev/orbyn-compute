@@ -218,7 +218,7 @@ an agent. See the [MCP guide](../crates/compute-mcp/README.md).
 | Symptom | Check |
 | --- | --- |
 | No verification email | Confirm the address, resend once, then ask the Engine operator to check the [mail worker](deployment.md#identity-and-email). |
-| Authenticated but pending | Compare the six-digit device codes. A sign-up or pairing code cannot approve a device. |
+| Authenticated but pending | Enter an 8-digit email approval code in Settings → Account, or compare the six-digit pairing codes from a trusted device. A sign-up or pairing code cannot approve a device. |
 | No capable node | Check role, sandbox, OS, architecture, CPU, free disk and Docker under the daemon user. Restart the daemon after starting Docker. |
 | Matching nodes offline | Check the worker process, Hub address, certificate expiry, sharing, battery state and quiet hours. |
 | Queue paused or full | Inspect `orbyn-compute queue status`. Resume only an intentionally paused queue you control. |

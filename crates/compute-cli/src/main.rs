@@ -127,6 +127,16 @@ async fn adaptive_count<'a>(
     Ok(optimization::recommend(&estimate, &capacity).map(|r| r.selected.shards))
 }
 
+fn login_pending_hint(device_state: Option<&str>, device_id: &str) -> String {
+    if device_state == Some("pending") {
+        format!(
+            "\nthis device is waiting for approval; approve with an 8-digit email code in Settings → Account, or run `orbyn-compute devices approve {device_id}` on a trusted device and `orbyn-compute devices status --wait` here"
+        )
+    } else {
+        String::new()
+    }
+}
+
 async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     let config_dir = cli.config_dir.unwrap_or_else(default_config_dir);
     let data_dir = default_data_dir();
@@ -281,13 +291,10 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 },
             )
             .await?;
-            // A second or later device starts pending until a trusted device approves it.
+            // Password login now trusts new devices immediately; legacy pending devices can still
+            // approve via an 8-digit email code in Settings → Account or via a trusted device.
             let device_state = current_device_state(&config_dir).await.ok();
-            let pending_hint = if device_state.as_deref() == Some("pending") {
-                "\nthis device is waiting for approval; run `orbyn-compute devices status --wait`"
-            } else {
-                ""
-            };
+            let pending_hint = login_pending_hint(device_state.as_deref(), &summary.device_id);
             print_output(
                 json_mode,
                 &serde_json::json!({
@@ -3802,5 +3809,16 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn login_pending_hint_covers_email_and_trusted_device_approval() {
+        let hint = super::login_pending_hint(Some("pending"), "dev-123");
+        assert!(hint.contains("8-digit email code"));
+        assert!(hint.contains("Settings → Account"));
+        assert!(hint.contains("orbyn-compute devices approve dev-123"));
+        assert!(hint.contains("orbyn-compute devices status --wait"));
+        assert_eq!(super::login_pending_hint(Some("trusted"), "dev-123"), "");
+        assert_eq!(super::login_pending_hint(None, "dev-123"), "");
     }
 }

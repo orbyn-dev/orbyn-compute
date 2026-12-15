@@ -65,7 +65,7 @@ export interface ComputeBridge {
   createPairingCode: (suggestedName?: string, accountEmail?: string) => Promise<CreatePairingCodeResponse>;
   listAccountDevices: () => Promise<AccountDevicesView>;
   requestApprovalEmail: (deviceId: string, method: "link" | "code") => Promise<void>;
-  verifyApprovalEmail: (deviceId: string, code: string) => Promise<{ email: string; trusted_devices: number }>;
+  verifyApprovalEmail: (deviceId: string, code: string) => Promise<{ email: string; trusted_devices: number; state?: string }>;
   getDeviceApprovalStatus: () => Promise<DeviceStatusView>;
   acceptDeviceApproval: () => Promise<DeviceStatusView>;
   rejectDeviceApproval: () => Promise<void>;
@@ -1413,7 +1413,7 @@ export const bridge: ComputeBridge = {
       : activeNonTauriBridge().requestApprovalEmail(deviceId, method),
   verifyApprovalEmail: (deviceId, code) =>
     isTauriRuntime()
-      ? invoke<{ email: string; trusted_devices: number }>("verify_approval_email", { deviceId, code })
+      ? invoke<{ email: string; trusted_devices: number; state?: string }>("verify_approval_email", { deviceId, code })
       : activeNonTauriBridge().verifyApprovalEmail(deviceId, code),
   getDeviceApprovalStatus: () =>
     isTauriRuntime()

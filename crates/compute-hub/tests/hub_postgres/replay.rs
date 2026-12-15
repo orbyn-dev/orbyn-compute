@@ -280,7 +280,7 @@ async fn fleet_replay() {
         None,
         DeviceRole::Node,
         &ready_caps(),
-        budget,
+        budget.clone(),
     )
     .await
     .expect("worker");
@@ -298,6 +298,20 @@ async fn fleet_replay() {
             .execute(&pool)
             .await
             .expect("reset replay data");
+            // The simulated worker has no heartbeat or session recheck loop.
+            db::update_node_heartbeat(
+                &pool,
+                WORKER,
+                DeviceRole::Node,
+                None,
+                &ready_caps(),
+                budget.clone(),
+            )
+            .await
+            .expect("synthetic heartbeat");
+            db::touch_node_session_checked(&pool, WORKER)
+                .await
+                .expect("synthetic recheck");
             for (case, sample) in cases.iter().zip(&mut samples) {
                 run_case(&state, &mut rx, sample, clients, case, trial).await;
             }

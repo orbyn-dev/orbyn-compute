@@ -4998,3 +4998,6 @@ async fn shared_action_deadline_releases_detached_owner_during_maintenance() {
 
 #[path = "hub_postgres/dashboard.rs"]
 mod dashboard;
+
+#[path = "hub_postgres/provenance.rs"]
+mod provenance;

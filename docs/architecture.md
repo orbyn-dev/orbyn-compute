@@ -337,6 +337,24 @@ lease keeps its original job keys and fence. Expiry, failure and revocation
 allow remaining eligible work to be scheduled again. Successful reuse
 requires a live cache entry and available output content where applicable.
 
+Migration 0011 ties each completed cache entry to its producing lease and
+the original shard constraints. The Hub checks its current node registry
+at reuse time. Only a ready, sharing producer in the same account can
+supply a hit. Revocation or changes to account, platform, role or active
+budget rotate a random policy epoch. Execution capabilities, including
+architecture, runtime list, container support and shell permission, also
+rotate it. Utilization and warm-cache telemetry do not. A hit locks the
+producer against concurrent revocation and requires a heartbeat less than
+30 seconds old and a session check less than 60 seconds old. These limits
+bound stale evidence after a Hub crash. Longer recheck intervals can reduce
+cache hits. Reconnecting after revocation cannot
+restore the previous epoch. Missing provenance, including entries from
+older writers, causes a miss. Compute-only worker certificates cannot
+supply reusable results because the Hub cannot revalidate the full issuer
+chain from the cache. Their work still completes for the submitting job.
+A worker disconnect or pause temporarily prevents reuse. This check uses
+Hub state and does not replace independent hosted verification.
+
 Only successful uncached execution samples train duration estimates.
 Desktop, Web and MCP distinguish reuse and measured worker elapsed time.
 The [optimizer](compute-throughput.md) evaluates fan-out within eligible

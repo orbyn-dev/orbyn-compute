@@ -485,15 +485,19 @@ pub async fn resolve_ready_action_cache_hits_in_tx(
     }
 
     loop {
+        // Serialize the hit with revocation and policy changes. Skip a busy producer
+        // instead of waiting with follower locks held in the opposite order.
         let hits: Vec<ReusableAction> = sqlx::query_as(
             "SELECT s.shard_id, a.source_job_id, a.source_submitter_device_id,
                     a.source_wrapped_keys_json, a.output_digest_json
              FROM shards s
              JOIN reusable_shard_actions a ON a.job_id = s.job_id AND a.shard_id = s.shard_id
+             JOIN nodes producer ON producer.device_id = a.producer_device_id
+                  AND producer.cache_epoch = a.producer_epoch AND producer.status = 'ready'
              WHERE s.job_id = $1 AND a.account_id = $2
                AND s.state IN ('queued', 'waiting_for_node') AND s.deps_remaining_count = 0
              ORDER BY s.shard_index, s.shard_id
-             FOR UPDATE OF s",
+             FOR UPDATE OF s FOR SHARE OF producer SKIP LOCKED",
         )
         .bind(job_id)
         .bind(account_id)

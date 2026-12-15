@@ -331,8 +331,11 @@ pub async fn grant_lease_for_ready_shard(
 
     let ttl_i32 = i32::try_from(lease_ttl_secs).unwrap_or(30);
     let lease_row: (i64, DateTime<Utc>, DateTime<Utc>) = sqlx::query_as(
-        "INSERT INTO leases (job_id, shard_id, device_id, expires_at)
-         VALUES ($1, $2, $3, now() + make_interval(secs => $4))
+        "INSERT INTO leases (job_id, shard_id, device_id, expires_at, producer_epoch)
+         VALUES ($1, $2, $3, now() + make_interval(secs => $4),
+             (SELECT n.cache_epoch FROM nodes n JOIN jobs j ON j.account_id = n.account_id
+              WHERE n.device_id = $3 AND j.id = $1 AND n.status = 'ready'
+                AND NOT EXISTS (SELECT FROM scoped_workers WHERE worker_device_id = $3)))
          RETURNING lease_id, created_at, expires_at",
     )
     .bind(job_id)
@@ -705,11 +708,16 @@ pub async fn complete_shard(
         sqlx::query(
             "INSERT INTO action_cache (
                  account_id, action_key_hash, source_job_id, source_submitter_device_id,
-                 source_wrapped_keys_json, output_digest_json, exit_code, created_at, expires_at
+                 source_wrapped_keys_json, output_digest_json, exit_code, created_at, expires_at,
+                 producer_lease_id
              )
-             VALUES ($1, $2, $3, $4, $5, $6, 0, now(), now() + interval '7 days')
+             SELECT $1, $2, $3, $4, $5, $6, 0, now(), now() + interval '7 days', l.lease_id
+             FROM leases l JOIN nodes n ON n.device_id = l.device_id
+             WHERE l.lease_id = $7 AND l.producer_epoch = n.cache_epoch AND n.account_id = $1
+               AND NOT EXISTS (SELECT FROM scoped_workers WHERE worker_device_id = n.device_id)
              ON CONFLICT (account_id, action_key_hash) DO UPDATE
-             SET source_job_id = EXCLUDED.source_job_id,
+             SET producer_lease_id = EXCLUDED.producer_lease_id,
+                 source_job_id = EXCLUDED.source_job_id,
                  source_submitter_device_id = EXCLUDED.source_submitter_device_id,
                  source_wrapped_keys_json = EXCLUDED.source_wrapped_keys_json,
                  output_digest_json = EXCLUDED.output_digest_json,
@@ -723,6 +731,7 @@ pub async fn complete_shard(
         .bind(&meta.2)
         .bind(&meta.3)
         .bind(&digest_json)
+        .bind(lid)
         .execute(&mut *tx)
         .await?;
     }

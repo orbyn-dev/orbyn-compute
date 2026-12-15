@@ -160,6 +160,7 @@ export function MachineView({
   const [draft, setDraft] = useState<NodeBudget | null>(
     daemon ? clampDraftToCeiling(daemon.active_budget, daemon) : null,
   );
+  const [review, setReview] = useState<string | null>(null);
   const [nameInput, setNameInput] = useState<string>(daemon?.node_name ?? "");
   const [nameDirty, setNameDirty] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -208,13 +209,14 @@ export function MachineView({
   }, [bridgeApi]);
 
   const policySyncKey = daemon
-    ? JSON.stringify([daemon.role, daemon.ceiling, daemon.active_budget])
+    ? JSON.stringify([daemon.role, daemon.ceiling, daemon.auth.device_id, daemon.auth.account_id, { ...daemon.active_budget, free_cpu_cores: undefined, free_memory_bytes: undefined, free_storage_bytes: undefined, free_vram_bytes: undefined }])
     : "";
   const prevPolicyKeyRef = useRef<string>("");
 
   useEffect(() => {
     if (daemon && policySyncKey !== prevPolicyKeyRef.current) {
       prevPolicyKeyRef.current = policySyncKey;
+      setReview(null);
       setDraft(clampDraftToCeiling(daemon.active_budget, daemon));
     }
   }, [daemon, policySyncKey]);
@@ -292,8 +294,8 @@ export function MachineView({
 
   const isClient = daemon.role === "client";
   const isRevoked = daemon.status === "revoked";
-  const canShare = daemon.running && !isClient && !isRevoked;
-  const canEditBudget = daemon.running && !isRevoked;
+  const canShare = daemon.running && !isClient && !isRevoked && !daemon.webScope;
+  const canEditBudget = daemon.running && !isRevoked && !daemon.webScope;
   const ceiling = daemon.ceiling;
 
   const ceilingCpuMax = Math.max(1, ceiling.max_cpu_cores);
@@ -321,6 +323,40 @@ export function MachineView({
     const fresh = await bridgeApi.getDaemonStatus();
     onDaemonChange(fresh);
     setNotice(msg);
+  };
+
+  const consent = JSON.stringify([daemon.auth.account_id, daemon.auth.device_id, daemon.auth.engine_url,
+    daemon.auth.hub_url, daemon.ceiling, draft]);
+  const eligibility = !daemon.auth.logged_in || !daemon.auth.account_id || !daemon.auth.device_id
+    ? "Sign in before sharing this machine."
+    : !canEditBudget || !bridgeApi.enableWorker || daemon.webScope
+      ? "Connect the local desktop daemon to share this machine."
+      : daemon.cache.disk_pressure ? "Free disk space before sharing."
+      : draft.sandbox === "container" && !daemon.capabilities.has_container_runtime
+        ? "Start the container runtime before sharing." : null;
+
+  const enableWorker = async () => {
+    if (!isClient || busy || eligibility || review !== consent || !bridgeApi.enableWorker ||
+        !daemon.auth.account_id || !daemon.auth.device_id) return;
+    setBusy(true);
+    setNotice(null);
+    setError(null);
+    try {
+      const policy = await bridgeApi.enableWorker(daemon.auth.account_id, daemon.auth.device_id,
+        { ...clampDraftToCeiling(draft, daemon), sharing_enabled: true });
+      if (!policy.sharing_enabled || policy.role !== "both") throw new Error("Sharing was not acknowledged.");
+      const fresh = await bridgeApi.getDaemonStatus();
+      onDaemonChange(fresh);
+      if (fresh.auth.device_id !== daemon.auth.device_id || fresh.role !== "both" || !fresh.sharing_enabled) {
+        throw new Error("Check this machine’s current sharing status before retrying.");
+      }
+      setReview(null);
+      setNotice("Sharing enabled with your selected limits.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleToggleSharing = async (next: boolean) => {
@@ -588,8 +624,7 @@ export function MachineView({
               Client-only role
             </span>
             <span className="msg">
-              Client role · run <span className="mono">orbyn-compute node init --role both</span>{" "}
-              to share.
+              You can submit jobs without sharing this machine. {eligibility ?? "Review resource limits below to opt in."}
             </span>
           </div>
         )}
@@ -828,8 +863,9 @@ export function MachineView({
           <div className="srow srow-toggle">
             <div className="lab2">
               <b>Share local compute</b>
+              {!isClient && <small>Drain stops new jobs and lets active work finish. Pause or switch off to cancel active work and close shells. Both persist after restart.</small>}
               {(isClient || !daemon.running) && (
-                <small>{isClient ? "Blocked for Client role." : "Daemon offline."}</small>
+                <small>{isClient ? "Sharing is optional. Set limits below." : "Daemon offline."}</small>
               )}
             </div>
             <div className="ctrl">
@@ -1121,6 +1157,24 @@ export function MachineView({
               {daemon.capabilities.has_container_runtime ? "Available" : "Unavailable"}
             </span>
           </div>
+          {isClient && !eligibility && (
+            <div className="card">
+              <h3>Share this machine</h3>
+              <p className="inline-note">Applying a budget alone leaves sharing off.</p>
+              {review !== consent ? (
+                <button type="button" className="ghost" disabled={busy} onClick={() => setReview(consent)}>Review sharing</button>
+              ) : (
+                <>
+                  <p>Allow jobs from this account to run here and read their decrypted inputs. Sharing stays on after restart until you stop it.</p>
+                  <p className="mono">{draft.max_cpu_cores} cores · {draft.max_cpu_percent}% CPU · {formatBytes(draft.max_memory_bytes)} RAM · {formatBytes(draft.max_storage_bytes)} storage · {draftLeases} concurrent jobs</p>
+                  <p>{sandboxLabel(draft.sandbox)} · {draft.gpu_enabled ? "GPU allowed" : "GPU off"} · {draft.allow_bridge_network ? "Bridge network allowed" : "Bridge network off"} · {ceiling.allow_shell ? "Remote shell allowed" : "Remote shell off"}</p>
+                  {draft.sandbox === "process" && <p role="alert">Process jobs run directly on this host. Use only workloads you trust.</p>}
+                  <button type="button" className="btn" disabled={busy} onClick={() => void enableWorker()}>Enable sharing</button>
+                  <button type="button" className="ghost" disabled={busy} onClick={() => setReview(null)}>Keep client only</button>
+                </>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="blk">

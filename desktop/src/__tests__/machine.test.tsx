@@ -2,10 +2,65 @@ import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { bridge } from "../lib/bridge";
+import { SettingsView } from "../views/SettingsView";
 import { MachineView, computeCacheTierPcts } from "../views/MachineView";
 import { GIB, makeDaemonStatus, makeMockBridge } from "./fixtures";
 
 describe("MachineView role guards, ceiling clamping, and local IPC", () => {
+  it("copies only diagnostic flags without account, paths or machine identifiers", async () => {
+    const user = userEvent.setup();
+    const status = makeDaemonStatus();
+    const api = makeMockBridge(status);
+    render(<SettingsView daemon={status} bridgeApi={api} initialSection="about"
+      themeChoice="system" darkTheme="dark" onThemeChange={vi.fn()} onDarkThemeChange={vi.fn()}
+      onRefreshDaemon={vi.fn()} />);
+    await user.click(screen.getByText("Copy diagnostics"));
+    expect(JSON.parse(await navigator.clipboard.readText())).toEqual({
+      running: true, sharing: true, containers: true, diskPressure: false,
+    });
+  });
+
+  it("requires review of the exact client budget, and keeps the draft after rejection", async () => {
+    const original = makeDaemonStatus();
+    const status = makeDaemonStatus({ role: "client", status: "paused", sharing_enabled: false,
+      active_budget: { ...original.active_budget, sharing_enabled: false } });
+    const api = makeMockBridge(status);
+    const enabled = makeDaemonStatus({ role: "both", sharing_enabled: true });
+    const policy = await api.setSharing(true);
+    api.enableWorker = vi.fn().mockRejectedValueOnce(new Error("Consent rejected"))
+      .mockResolvedValueOnce({ ...policy, role: "both", sharing_enabled: true });
+    const onDaemonChange = vi.fn();
+    render(<MachineView daemon={status} bridgeApi={api} onDaemonChange={onDaemonChange} />);
+    expect(screen.queryByText("Enable sharing")).toBeNull();
+    await userEvent.click(screen.getByText("Review sharing"));
+    fireEvent.change(screen.getByLabelText("CPU cores"), { target: { value: "1" } });
+    expect(screen.queryByText("Enable sharing")).toBeNull();
+    expect(api.enableWorker).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByText("Review sharing"));
+    await userEvent.click(screen.getByText("Enable sharing"));
+    expect(await screen.findByText("Consent rejected")).toBeInTheDocument();
+    expect(screen.getByLabelText("CPU cores")).toHaveValue("1");
+    expect(api.enableWorker).toHaveBeenCalledWith(status.auth.account_id, status.auth.device_id,
+      expect.objectContaining({ sharing_enabled: true, max_cpu_cores: 1 }));
+    expect(onDaemonChange).not.toHaveBeenCalled();
+    vi.mocked(api.getDaemonStatus).mockResolvedValueOnce(enabled);
+    await userEvent.click(screen.getByText("Enable sharing"));
+    expect(onDaemonChange).toHaveBeenCalledWith(enabled);
+  });
+
+  it("does not expose opt-in to a scoped browser or an offline runtime", async () => {
+    const status = makeDaemonStatus({ role: "client", webScope: "compute:read", sharing_enabled: false });
+    const api = makeMockBridge(status);
+    api.enableWorker = vi.fn();
+    const props = { bridgeApi: api, onDaemonChange: vi.fn() };
+    const view = render(<MachineView daemon={status} {...props} />);
+    expect(screen.queryByText("Review sharing")).toBeNull();
+    view.rerender(<MachineView daemon={{ ...status, webScope: undefined,
+      capabilities: { ...status.capabilities, has_container_runtime: false } }} {...props} />);
+    expect(screen.queryByText("Review sharing")).toBeNull();
+    await expect(bridge.enableWorker!("account", "device", status.active_budget)).rejects.toThrow(/desktop app/);
+  });
+
   it("disables sharing toggle and node controls when role is client", async () => {
     const status = makeDaemonStatus({
       role: "client",

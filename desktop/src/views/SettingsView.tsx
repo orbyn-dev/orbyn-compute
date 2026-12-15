@@ -1322,6 +1322,24 @@ export function SettingsView({
                 </div>
               </div>
 
+              {!webMode && daemon && <div className="card settings-card">
+                <h3>Diagnostics</h3>
+                <p className="inline-note">This summary excludes names, addresses, paths, credentials and job content.</p>
+                <div className="kv settings-row"><span>Daemon</span><b>{daemon.running ? "Running" : "Offline"}</b></div>
+                <div className="kv settings-row"><span>Sharing</span><b>{daemon.sharing_enabled ? "Enabled" : "Off"}</b></div>
+                <div className="kv settings-row"><span>Container runtime</span><b>{daemon.capabilities.has_container_runtime ? "Available" : "Unavailable"}</b></div>
+                <div className="kv settings-row"><span>Disk guard</span><b>{daemon.cache.disk_pressure ? "Low space" : "Clear"}</b></div>
+                <button className="ghost" type="button" onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(JSON.stringify({
+                      running: daemon.running, sharing: daemon.sharing_enabled,
+                      containers: daemon.capabilities.has_container_runtime, diskPressure: daemon.cache.disk_pressure,
+                    }));
+                    setNotice("Diagnostics copied.");
+                  } catch { setError("Could not copy diagnostics. Check clipboard permissions."); }
+                }}>Copy diagnostics</button>
+              </div>}
+
               <div className="card">
                 <div className="card-h">
                   <h3>Local-Only DeviceRole &amp; Privacy</h3>

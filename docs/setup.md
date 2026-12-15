@@ -144,6 +144,27 @@ daemon. The stock daemon probes the `docker` executable at startup and calls
 `docker run`. A Podman installation alone does not change this executable.
 If you use a compatible shim, verify both commands under that account.
 
+### Share a signed-in desktop
+
+Signing in lets you submit work to existing workers. To contribute this computer,
+open **This Machine** and set CPU, RAM, storage, concurrency and sandbox limits.
+**Apply Budget** saves limits without enabling sharing. Select **Review sharing**,
+check the limits and permissions, then select **Enable sharing**. The daemon
+checks the current Engine identity and local runtime. If it refuses, resolve the
+connection or runtime issue and retry. A browser dashboard cannot enable sharing.
+
+Choose **Drain** to stop taking new jobs and let current work finish. Choose
+**Pause** or turn sharing off to cancel active leases and close shells. Both
+local stops persist after restart. Only a local **Resume** or turning sharing
+on again can undo a local stop. A remote resume can undo a remote pause from
+the same worker identity. Wait for the worker to confirm readiness before submitting work.
+To remove that permission while already paused,
+select **Pause** locally. Remote edits can only lower existing resource limits.
+
+Find appearance and notification preferences in **Settings → Appearance**.
+**Settings → About → Copy diagnostics** copies only daemon, sharing, container
+runtime and disk guard flags. Review the summary before sending it to support.
+
 ### Dedicated worker with limited credentials
 
 On a trusted submitting device, issue the credential into a private directory

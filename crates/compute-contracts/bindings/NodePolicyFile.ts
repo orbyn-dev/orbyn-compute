@@ -7,4 +7,4 @@ import type { QuietHoursPolicy } from "./QuietHoursPolicy";
 /**
  * Local `node-policy.toml` representation (`schema_version = 1`).
  */
-export type NodePolicyFile = { schema_version: number, role: DeviceRole, ceiling: NodeCeiling, active_budget: NodeBudget, sharing_enabled: boolean, data_dir: string, node_name?: string, quiet_hours: QuietHoursPolicy, wol_mac_address?: string, };
+export type NodePolicyFile = { schema_version: number, role: DeviceRole, ceiling: NodeCeiling, active_budget: NodeBudget, sharing_enabled: boolean, desktop_owner?: string, remote_pause_owner?: string, data_dir: string, node_name?: string, quiet_hours: QuietHoursPolicy, wol_mac_address?: string, };

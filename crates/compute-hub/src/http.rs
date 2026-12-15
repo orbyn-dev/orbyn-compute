@@ -17,7 +17,7 @@ use chrono::Utc;
 use compute_contracts::{
     ApiError, CasMissingRequest, CasMissingResponse, ComputeAokHead, CreatePairingCodeRequest,
     CreatePairingCodeResponse, DeviceRole, JobStatusResponse, LogsPageResponse,
-    MANIFEST_VERSION_V3, NodeControlAction, NodeListResponse, NodeServerMessage, NodeStatus,
+    MANIFEST_VERSION_V3, NodeControlAction, NodeListResponse, NodeServerMessage,
     ObjectMissingRequest, ObjectMissingResponse, QueueStatusResponse, RedeemPairingCodeRequest,
     RedeemPairingCodeResponse, RegisterScopedWorkerRequest, RemoteBudgetUpdateRequest,
     RemoteNodeControlRequest, ScopedWorkerView, SignedSubmitterClaim, SubmitJobRequest,
@@ -663,22 +663,15 @@ async fn control_node(
     if node.role == DeviceRole::Client && req.action == NodeControlAction::Resume {
         return Err(HubError::ClientCannotShare);
     }
+    let mut tx = state.pool.begin().await?;
+    db::stage_node_control(&mut tx, &session.account_id, &device_id, req.action).await?;
     if !state.live_nodes.send_to(
         &device_id,
         NodeServerMessage::Control { action: req.action },
     ) {
         return Err(HubError::NodeOffline);
     }
-    let next_status = match req.action {
-        NodeControlAction::Pause | NodeControlAction::Drain => NodeStatus::Draining,
-        NodeControlAction::Resume => NodeStatus::Ready,
-    };
-    db::update_node_status(&state.pool, &device_id, next_status).await?;
-    if next_status == NodeStatus::Ready {
-        let live_ids = state.live_nodes.connected_device_ids();
-        let _ = db::activate_waiting_shards(&state.pool, &live_ids).await;
-        state.notify_scheduler();
-    }
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

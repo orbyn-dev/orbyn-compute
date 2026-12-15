@@ -168,6 +168,20 @@ impl fmt::Debug for StoredDeviceIdentity {
 }
 
 impl StoredDeviceIdentity {
+    /// Stable worker consent binding without a session token or private key.
+    pub(crate) fn worker_owner(&self) -> Result<String, NodeError> {
+        let public = self.decode_keys()?.public();
+        let context = serde_json::to_vec(&(
+            &self.engine_url,
+            &self.hub_url,
+            &self.account_id,
+            &self.device_id,
+            public.signing,
+            public.agreement,
+        ))?;
+        Ok(blake3::hash(&context).to_hex().to_string())
+    }
+
     /// Decodes the device's Ed25519 + X25519 keypair.
     pub fn decode_keys(&self) -> Result<DeviceKeys, NodeError> {
         let bytes = Zeroizing::new(

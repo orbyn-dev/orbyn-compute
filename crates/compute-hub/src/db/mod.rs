@@ -20,6 +20,7 @@ pub use leases::{
     update_shard_progress,
 };
 pub(crate) use leases::{ReadyCursor, ReadyShardCandidate, load_ready_page};
+pub(crate) use nodes::stage_node_control;
 pub use nodes::{
     get_account_node, list_account_nodes, revoke_node_and_leases, set_node_budget,
     touch_node_session_checked, update_node_heartbeat, update_node_status, upsert_connected_node,

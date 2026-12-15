@@ -37,6 +37,75 @@ pub struct DaemonState {
     pub identity_reload: Option<Arc<Notify>>,
 }
 
+/// Only the local daemon can change this client into a worker. Bind consent to
+/// the reviewed identity and require fresh proof before persisting that change.
+async fn enable_worker(
+    state: &DaemonState,
+    account_id: &str,
+    device_id: &str,
+    budget: compute_contracts::NodeBudget,
+) -> Result<compute_contracts::NodePolicyFile, NodeError> {
+    let id = state.keystore.load()?.ok_or(NodeError::NotSignedIn)?;
+    if id.account_id != account_id || id.device_id != device_id || id.session_token.is_empty() {
+        return Err(NodeError::NotSignedIn);
+    }
+    let policy = state.policy.snapshot().await;
+    if state
+        .cache
+        .disk_pressure(policy.ceiling.min_free_disk_bytes)
+    {
+        return Err(NodeError::InvalidInput(
+            "Free disk space before sharing.".into(),
+        ));
+    }
+    if (!budget.sandbox.is_permitted_by(policy.ceiling.max_sandbox))
+        || (budget.sandbox == compute_contracts::SandboxKind::Container && !state.docker_available)
+    {
+        return Err(NodeError::InvalidInput(
+            "A container runtime is required for this budget.".into(),
+        ));
+    }
+    let client = crate::client::HttpEngineClient::new(&id.engine_url)?;
+    let bytes = client
+        .authed_request(
+            reqwest::Method::GET,
+            "/v1/devices/current",
+            &id.session_token,
+            None,
+        )
+        .await?;
+    let current: crate::approval::wire::CurrentDevice = serde_json::from_slice(&bytes)?;
+    if !current.device.current
+        || !current.device.is_trusted()
+        || current.device.id != device_id
+        || crate::approval::protocol::device_public(&current.device)
+            != Some(id.decode_keys()?.public())
+    {
+        return Err(NodeError::NotSignedIn);
+    }
+    let mut status = state.node_status.write().await;
+    if *status == NodeStatus::Revoked {
+        return Err(NodeError::NotSignedIn);
+    }
+    let worker = state.worker.read().await;
+    let runtime = worker.as_ref().ok_or(NodeError::NotSignedIn)?;
+    if runtime.identity != id || state.keystore.load()?.as_ref() != Some(&id) {
+        return Err(NodeError::NotSignedIn);
+    }
+    let reload = state
+        .identity_reload
+        .as_ref()
+        .ok_or_else(|| NodeError::InvalidInput("Worker reconnect unavailable.".into()))?;
+    let policy = state
+        .policy
+        .enable_worker(id.worker_owner()?, budget)
+        .await?;
+    *status = NodeStatus::Ready;
+    // A role change requires a fresh signed handshake. Heartbeats only carry the budget.
+    reload.notify_one();
+    Ok(policy)
+}
+
 /// Processes a single [`LocalIpcRequest`] against local daemon state.
 pub async fn handle_ipc_request(req: LocalIpcRequest, state: &DaemonState) -> LocalIpcResponse {
     match req {
@@ -77,7 +146,11 @@ pub async fn handle_ipc_request(req: LocalIpcRequest, state: &DaemonState) -> Lo
             };
             let active_budget = clamp_budget_to_host(&policy.active_budget, &caps);
             let auth = load_auth_view(state.keystore.as_ref());
-            let status = *state.node_status.read().await;
+            let status = match *state.node_status.read().await {
+                NodeStatus::Ready if !policy.sharing_enabled => NodeStatus::Paused,
+                NodeStatus::Paused if policy.sharing_enabled => NodeStatus::Ready,
+                status => status,
+            };
             let active_leases = {
                 let worker_guard = state.worker.read().await;
                 match worker_guard.as_ref() {
@@ -120,6 +193,19 @@ pub async fn handle_ipc_request(req: LocalIpcRequest, state: &DaemonState) -> Lo
                 }),
             }
         }
+        LocalIpcRequest::EnableWorker {
+            account_id,
+            device_id,
+            budget,
+        } => match enable_worker(state, &account_id, &device_id, budget).await {
+            Ok(policy) => LocalIpcResponse::PolicyUpdated { policy },
+            Err(_) => LocalIpcResponse::Error {
+                error: ApiError::new(
+                    "worker_unavailable",
+                    "Cannot enable sharing. Check sign-in, the worker connection and runtime, then review limits again.",
+                ),
+            },
+        },
         LocalIpcRequest::SetSharing { enabled } => match state.policy.set_sharing(enabled).await {
             Ok(policy) => {
                 let mut st = state.node_status.write().await;
@@ -703,6 +789,18 @@ mod tests {
             }
             other => panic!("unexpected response: {other:?}"),
         }
+
+        let denied = send_ipc_request(
+            &endpoint,
+            &LocalIpcRequest::EnableWorker {
+                account_id: "other".into(),
+                device_id: "unknown".into(),
+                budget: Default::default(),
+            },
+        )
+        .await
+        .expect("enable");
+        assert!(matches!(denied, LocalIpcResponse::Error { .. }));
 
         let share_err = send_ipc_request(&endpoint, &LocalIpcRequest::SetSharing { enabled: true })
             .await

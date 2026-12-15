@@ -135,7 +135,7 @@ export function OverviewView({ daemon, api, delegated, web, navigate, openJob, c
         {!web && <section className="card">
           <h3>This machine</h3>
           <p>{daemon.role === "client" ? "Client only. You can submit work without sharing this machine." : daemon.sharing_enabled ? "Sharing enabled" : "Sharing off"}</p>
-          <button className="ghost" onClick={() => navigate("machine")}>View local limits</button>
+          <button className="ghost" onClick={() => navigate("machine")}>{daemon.role === "client" ? "Review sharing and limits" : "View local limits"}</button>
         </section>}
       </>}
     </div>

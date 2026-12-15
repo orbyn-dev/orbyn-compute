@@ -166,10 +166,21 @@ export function DeviceApprovalPanel({
               Check again
             </button>
           </div>
-          {!code && (
+          {!code ? (
+            <>
+              <p className="inline-note">
+                Open Orbyn Account in the browser profile you used to sign up. Choose Devices → Approve
+                next to this computer, then select Check again here.
+              </p>
+              <p className="inline-note">
+                If that profile is unavailable, use another trusted device. In Compute, open Settings → Account or run{" "}
+                <code className="mono">orbyn-compute devices approve {status.device_id}</code>.
+              </p>
+            </>
+          ) : (
             <p className="inline-note">
-              On a trusted device, open Settings → Account or run{" "}
-              <code className="mono">orbyn-compute devices approve {status.device_id}</code>.
+              Compare all six digits on both screens. Only if they match, confirm on the trusted device
+              (They match in Orbyn Account), then select Check again and Codes match here.
             </p>
           )}
           {errorLine}

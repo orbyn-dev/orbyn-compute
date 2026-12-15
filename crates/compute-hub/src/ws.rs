@@ -1465,7 +1465,8 @@ async fn handle_client_message(
             lease_id,
             output_digest,
             duration_ms,
-        } => match db::complete_shard(
+            timings,
+        } => match db::complete_shard_measured(
             &state.pool,
             device_id,
             &job_id,
@@ -1473,6 +1474,7 @@ async fn handle_client_message(
             lease_id,
             output_digest,
             duration_ms,
+            timings,
         )
         .await
         {
@@ -1552,7 +1554,8 @@ async fn handle_client_message(
             failure_kind,
             exit_code,
             message: _,
-        } => match db::fail_shard(
+            timings,
+        } => match db::fail_shard_measured(
             &state.pool,
             device_id,
             &job_id,
@@ -1560,6 +1563,7 @@ async fn handle_client_message(
             lease_id,
             failure_kind,
             exit_code,
+            timings,
         )
         .await
         {

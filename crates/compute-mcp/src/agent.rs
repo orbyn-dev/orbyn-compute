@@ -76,6 +76,8 @@ fn deadline(seconds: u64) -> Result<tokio::time::Instant, McpError> {
 fn summary(job: &JobStatusResponse) -> Value {
     let shards:Vec<_>=job.shards.iter().map(|s|json!({"id":s.shard_id,"state":s.state,"attempt":s.attempt,
         "worker":s.assigned_device_id,"duration_ms":s.duration_ms,"cached":s.cache_hit,"source":s.cached_from_job_id,
+        "timings":s.timings,"queue_ms":s.queue_ms,"first_failure_ms":s.first_failure_ms,
+        "delivery":s.delivery,"producer_device_id":s.producer_device_id,
         "output":s.output_digest,"exit_code":s.exit_code})).collect();
     json!({"job_id":job.job_id,"state":job.state,"terminal":is_terminal_job_state(job.state),
         "passed":job.state==JobState::Completed && !shards.is_empty() && job.shards.iter().all(|s|s.state==ShardState::Completed && s.exit_code==Some(0)),

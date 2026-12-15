@@ -13,10 +13,10 @@ pub use jobs::{
 };
 pub use leases::{
     LeaseSweepOutcome, ParentOutputRow, ResourceReservation, activate_waiting_shards,
-    append_log_frame, complete_shard, fail_shard, fetch_completed_parent_rows,
-    grant_lease_for_ready_shard, load_active_shard_reservations, load_parent_outputs,
-    load_ready_candidates, map_parent_output_refs, reattach_leases, renew_leases,
-    sweep_expired_action_cache, sweep_expired_leases, sweep_waiting_deadlines,
+    append_log_frame, complete_shard, complete_shard_measured, fail_shard, fail_shard_measured,
+    fetch_completed_parent_rows, grant_lease_for_ready_shard, load_active_shard_reservations,
+    load_parent_outputs, load_ready_candidates, map_parent_output_refs, reattach_leases,
+    renew_leases, sweep_expired_action_cache, sweep_expired_leases, sweep_waiting_deadlines,
     update_shard_progress,
 };
 pub(crate) use leases::{ReadyCursor, ReadyShardCandidate, load_ready_page};
@@ -429,6 +429,8 @@ pub(crate) async fn recompute_job_state_in_tx(
 
 #[derive(sqlx::FromRow)]
 struct ReusableAction {
+    producer_device_id: String,
+    joined: Option<bool>,
     shard_id: String,
     source_job_id: String,
     source_submitter_device_id: String,
@@ -489,10 +491,12 @@ pub async fn resolve_ready_action_cache_hits_in_tx(
         // Serialize the hit with revocation and policy changes. Skip a busy producer
         // instead of waiting with follower locks held in the opposite order.
         let hits: Vec<ReusableAction> = sqlx::query_as(
-            "SELECT s.shard_id, a.source_job_id, a.source_submitter_device_id,
+            "SELECT s.shard_id, a.source_job_id, a.source_submitter_device_id, a.producer_device_id,
+                    s.ready_since <= result.created_at AS joined,
                     a.source_wrapped_keys_json, a.output_digest_json
              FROM shards s
              JOIN reusable_shard_actions a ON a.job_id = s.job_id AND a.shard_id = s.shard_id
+             JOIN action_cache result ON result.account_id = a.account_id AND result.action_key_hash = s.action_key_hash
              JOIN nodes producer ON producer.device_id = a.producer_device_id
                   AND producer.cache_epoch = a.producer_epoch AND producer.status = 'ready'
              WHERE s.job_id = $1 AND a.account_id = $2
@@ -539,7 +543,9 @@ pub async fn resolve_ready_action_cache_hits_in_tx(
                      cache_hit = TRUE,
                      cached_from_job_id = $4,
                      cached_submitter_device_id = $5,
-                     cached_wrapped_keys_json = $6
+                     cached_wrapped_keys_json = $6,
+                     producer_device_id = $7,
+                     delivery = CASE WHEN $8::boolean THEN 'joined' WHEN NOT $8 THEN 'reused' END
                  WHERE job_id = $1 AND shard_id = $2",
             )
             .bind(job_id)
@@ -548,6 +554,8 @@ pub async fn resolve_ready_action_cache_hits_in_tx(
             .bind(&source_job_id)
             .bind(&source_submitter_device_id)
             .bind(&source_wrapped_keys_json)
+            .bind(hit.producer_device_id)
+            .bind(hit.joined)
             .execute(&mut **tx)
             .await?;
 

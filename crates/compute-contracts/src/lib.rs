@@ -248,6 +248,11 @@ mod tests {
         let shard_obj = shard_view_val.as_object().expect("object");
         for key in [
             "lease_id",
+            "timings",
+            "queue_ms",
+            "delivery",
+            "producer_device_id",
+            "first_failure_ms",
             "assigned_device_id",
             "output_digest",
             "exit_code",
@@ -357,6 +362,7 @@ mod tests {
         }
 
         let completed_val = serde_json::to_value(NodeClientMessage::ShardCompleted {
+            timings: None,
             job_id: "j".into(),
             shard_id: "s".into(),
             lease_id: 1,
@@ -372,6 +378,7 @@ mod tests {
         );
 
         let failed_val = serde_json::to_value(NodeClientMessage::ShardFailed {
+            timings: None,
             job_id: "j".into(),
             shard_id: "s".into(),
             lease_id: 1,
@@ -380,6 +387,16 @@ mod tests {
             message: None,
         })
         .expect("failed");
+        for legacy in [&completed_val, &failed_val] {
+            assert!(legacy.get("timings").is_none());
+            let parsed: NodeClientMessage =
+                serde_json::from_value(legacy.clone()).expect("legacy worker");
+            assert!(matches!(
+                parsed,
+                NodeClientMessage::ShardCompleted { timings: None, .. }
+                    | NodeClientMessage::ShardFailed { timings: None, .. }
+            ));
+        }
         let failed_obj = failed_val.as_object().expect("object");
         for key in ["exit_code", "message"] {
             assert!(

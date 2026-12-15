@@ -721,6 +721,7 @@ async fn lease_grant_stale_409_rejection_and_logs_pagination() {
     send_ws_msg(
         &mut ws1_reconn,
         &NodeClientMessage::ShardCompleted {
+            timings: None,
             job_id: sub.job_id.clone(),
             shard_id: "s1".into(),
             lease_id: l1.lease_id,
@@ -777,6 +778,7 @@ async fn lease_grant_stale_409_rejection_and_logs_pagination() {
     send_ws_msg(
         &mut ws2,
         &NodeClientMessage::ShardCompleted {
+            timings: None,
             job_id: sub.job_id.clone(),
             shard_id: "s1".into(),
             lease_id: l2.lease_id,
@@ -1268,6 +1270,7 @@ async fn health_ready_cancel_at_most_once_and_cas_quota_ttl() {
         .expect("json");
     assert_eq!(status.state, JobState::Failed);
     assert_eq!(status.shards[0].state, ShardState::UnknownOutcome);
+    assert!(status.shards[0].first_failure_ms.is_some());
 
     // Submit another job and cancel it via POST /v1/jobs/{id}/cancel -> Cancelled.
     let (mut ws2, _, _) = connect_and_auth_node(
@@ -1653,6 +1656,12 @@ async fn list_jobs_action_cache_and_load_parent_outputs_enforce_e2e_invariants()
         .expect("json");
     assert_eq!(sub2_resp.state, JobState::Completed);
     assert!(sub2_resp.shards.iter().all(|s| s.cache_hit));
+    assert!(
+        sub2_resp
+            .shards
+            .iter()
+            .all(|s| s.delivery == Some(compute_contracts::ShardDelivery::Reused))
+    );
     assert_eq!(
         sub2_resp.shards[0].cached_from_job_id.as_deref(),
         Some(sub1_resp.job_id.as_str())
@@ -2473,6 +2482,7 @@ async fn unit7_queue_backpressure_429_priority_pause_resume_and_node_lease_cap()
     send_ws_msg(
         &mut ws1,
         &NodeClientMessage::ShardCompleted {
+            timings: None,
             job_id: lease1.job_id.clone(),
             shard_id: lease1.shard_id.clone(),
             lease_id: lease1.lease_id,
@@ -4086,6 +4096,7 @@ async fn v3_object_endpoints_enforce_auth_immutability_and_active_lease() {
     send_ws_msg(
         &mut ws,
         &NodeClientMessage::ShardCompleted {
+            timings: None,
             job_id: sub_body.job_id.clone(),
             shard_id: leased_shard_id,
             lease_id,
@@ -4554,7 +4565,7 @@ async fn shared_action_elects_one_execution_and_recovers_followers_after_restart
             .expect("active lease")
             .is_none()
     );
-    db::complete_shard(
+    db::complete_shard_measured(
         &pool,
         "node",
         &leader.job_id,
@@ -4562,6 +4573,10 @@ async fn shared_action_elects_one_execution_and_recovers_followers_after_restart
         leader.lease_id,
         None,
         3456,
+        Some(compute_contracts::WorkerTimings {
+            execution_ms: Some(3000),
+            ..Default::default()
+        }),
     )
     .await
     .expect("complete leader");
@@ -4589,12 +4604,28 @@ async fn shared_action_elects_one_execution_and_recovers_followers_after_restart
             assert!(!shard.cache_hit);
         } else if id == leader.job_id {
             assert_eq!(shard.duration_ms, Some(3456));
+            assert_eq!(
+                shard.delivery,
+                Some(compute_contracts::ShardDelivery::Executed)
+            );
+            assert_eq!(
+                shard.timings.as_ref().expect("leader timings").execution_ms,
+                Some(3000)
+            );
+            assert!(shard.queue_ms.is_some());
+            assert_eq!(shard.producer_device_id.as_deref(), Some("node"));
             assert_eq!(shard.attempt, 1);
         } else {
             assert_eq!(status.state, JobState::Completed);
             assert_eq!(shard.attempt, 0);
             assert_eq!(shard.duration_ms, None);
             assert!(shard.cache_hit);
+            assert_eq!(
+                shard.delivery,
+                Some(compute_contracts::ShardDelivery::Joined)
+            );
+            assert_eq!(shard.producer_device_id.as_deref(), Some("node"));
+            assert!(shard.timings.is_none() && shard.queue_ms.is_none());
             assert_eq!(
                 shard.cached_from_job_id.as_deref(),
                 Some(leader.job_id.as_str())

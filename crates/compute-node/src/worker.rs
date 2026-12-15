@@ -2622,6 +2622,7 @@ impl WorkerRuntime {
                 let snap = self.policy.snapshot().await;
                 if snap.role == DeviceRole::Client {
                     self.outgoing.push(NodeClientMessage::ShardFailed {
+                        timings: None,
                         job_id: lease.job_id,
                         shard_id: lease.shard_id,
                         lease_id: lease.lease_id,
@@ -2637,6 +2638,7 @@ impl WorkerRuntime {
                     }
                     self.trigger_heartbeat();
                     self.outgoing.push(NodeClientMessage::ShardFailed {
+                        timings: None,
                         job_id: lease.job_id,
                         shard_id: lease.shard_id,
                         lease_id: lease.lease_id,
@@ -2648,6 +2650,7 @@ impl WorkerRuntime {
                 }
                 if !snap.sharing_enabled {
                     self.outgoing.push(NodeClientMessage::ShardFailed {
+                        timings: None,
                         job_id: lease.job_id,
                         shard_id: lease.shard_id,
                         lease_id: lease.lease_id,
@@ -2660,6 +2663,7 @@ impl WorkerRuntime {
                 let (preempted_now, _, _) = self.evaluate_politeness().await;
                 if preempted_now {
                     self.outgoing.push(NodeClientMessage::ShardFailed {
+                        timings: None,
                         job_id: lease.job_id,
                         shard_id: lease.shard_id,
                         lease_id: lease.lease_id,
@@ -2671,6 +2675,7 @@ impl WorkerRuntime {
                 }
                 if self.cache.disk_pressure(snap.ceiling.min_free_disk_bytes) {
                     self.outgoing.push(NodeClientMessage::ShardFailed {
+                        timings: None,
                         job_id: lease.job_id,
                         shard_id: lease.shard_id,
                         lease_id: lease.lease_id,
@@ -2696,6 +2701,7 @@ impl WorkerRuntime {
                     }
                     self.trigger_heartbeat();
                     self.outgoing.push(NodeClientMessage::ShardFailed {
+                        timings: None,
                         job_id: lease.job_id,
                         shard_id: lease.shard_id,
                         lease_id: lease.lease_id,
@@ -2803,8 +2809,10 @@ impl WorkerRuntime {
             });
 
             let started_at = std::time::Instant::now();
+            let mut timings = compute_contracts::WorkerTimings::default();
             let result = runtime
                 .execute_leased_shard(
+                    &mut timings,
                     &lease,
                     &job,
                     &shard,
@@ -2829,6 +2837,7 @@ impl WorkerRuntime {
                             runtime.outgoing.push(hb);
                         }
                         runtime.outgoing.push(NodeClientMessage::ShardCompleted {
+                            timings: Some(timings),
                             job_id: lease.job_id,
                             shard_id: lease.shard_id,
                             lease_id: lease.lease_id,
@@ -2847,6 +2856,7 @@ impl WorkerRuntime {
                             runtime.outgoing.push(hb);
                         }
                         runtime.outgoing.push(NodeClientMessage::ShardFailed {
+                            timings: Some(timings),
                             job_id: lease.job_id,
                             shard_id: lease.shard_id,
                             lease_id: lease.lease_id,
@@ -2862,6 +2872,7 @@ impl WorkerRuntime {
                             runtime.outgoing.push(hb);
                         }
                         runtime.outgoing.push(NodeClientMessage::ShardFailed {
+                            timings: Some(timings),
                             job_id: lease.job_id,
                             shard_id: lease.shard_id,
                             lease_id: lease.lease_id,
@@ -2884,6 +2895,7 @@ impl WorkerRuntime {
                             runtime.outgoing.push(hb);
                         }
                         runtime.outgoing.push(NodeClientMessage::ShardFailed {
+                            timings: Some(timings),
                             job_id: lease.job_id,
                             shard_id: lease.shard_id,
                             lease_id: lease.lease_id,
@@ -2902,6 +2914,7 @@ impl WorkerRuntime {
                             _ => ShardFailureKind::NonZeroExit,
                         };
                         runtime.outgoing.push(NodeClientMessage::ShardFailed {
+                            timings: Some(timings),
                             job_id: lease.job_id,
                             shard_id: lease.shard_id,
                             lease_id: lease.lease_id,
@@ -2929,6 +2942,7 @@ impl WorkerRuntime {
     #[allow(clippy::too_many_arguments)]
     async fn execute_leased_shard(
         &self,
+        timings: &mut compute_contracts::WorkerTimings,
         lease: &LeaseGrant,
         job: &JobSpec,
         shard: &ShardSpec,
@@ -2938,6 +2952,7 @@ impl WorkerRuntime {
         parent_outputs: &[ShardOutputRef],
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<LeaseExecutionOutcome, NodeError> {
+        let setup = Instant::now();
         validate_single_segment(&lease.job_id)?;
         validate_single_segment(&lease.shard_id)?;
 
@@ -3126,6 +3141,7 @@ impl WorkerRuntime {
         let exec_cmd = match stage_res {
             Some(Ok(cmd)) => {
                 let mat_stats = mat_acc.finish();
+                timings.input_fetch_ms = Some(mat_stats.fetch_ms);
                 emit_materialize_sync_stats(
                     &lease.job_id,
                     &lease.shard_id,
@@ -3150,12 +3166,49 @@ impl WorkerRuntime {
             }
         };
 
-        self.outgoing.push(NodeClientMessage::ShardProgress {
-            job_id: lease.job_id.clone(),
-            shard_id: lease.shard_id.clone(),
-            lease_id: lease.lease_id,
-            state: ShardState::Running,
-        });
+        let timeout_secs = shard
+            .constraints
+            .timeout_secs
+            .unwrap_or(DEFAULT_JOB_TIMEOUT_SECS)
+            .min(policy.active_budget.max_job_timeout_secs);
+
+        let effective_cache_policy = exec_cmd
+            .cache_policy
+            .as_ref()
+            .or(shard.constraints.cache_policy.as_ref())
+            .or(job.cache_policy.as_ref());
+        let mut prepared_warm_caches: Option<PreparedWarmCaches> = None;
+        let cache_mounts: Vec<WarmCacheMount> = match effective_cache_policy {
+            Some(cache_pol) if cache_pol.enabled && !cache_pol.mounts.is_empty() => {
+                let prepared = match self
+                    .cache
+                    .warm_cache()
+                    .prepare_mounts(&job.account_id, cache_pol)
+                {
+                    Ok(prepared) => prepared,
+                    Err(err) => {
+                        timings.setup_ms = Some(duration_ms(setup.elapsed()));
+                        for h in pinned_hashes {
+                            let _ = self.cache.unpin(&h);
+                        }
+                        let _ = std::fs::remove_dir_all(&workspace_dir);
+                        return Err(err);
+                    }
+                };
+                let mounts = prepared.mounts.iter().map(WarmCacheMount::from).collect();
+                prepared_warm_caches = Some(prepared);
+                mounts
+            }
+            _ => Vec::new(),
+        };
+
+        if *cancel_rx.borrow() {
+            for h in pinned_hashes {
+                let _ = self.cache.unpin(&h);
+            }
+            let _ = std::fs::remove_dir_all(&workspace_dir);
+            return Ok(LeaseExecutionOutcome::Cancelled);
+        }
 
         // 4. Spawn runner and stream sealed logs.
         let (log_tx, mut log_rx) = mpsc::channel::<crate::runner::LogChunk>(64);
@@ -3186,31 +3239,6 @@ impl WorkerRuntime {
             }
         });
 
-        let timeout_secs = shard
-            .constraints
-            .timeout_secs
-            .unwrap_or(DEFAULT_JOB_TIMEOUT_SECS)
-            .min(policy.active_budget.max_job_timeout_secs);
-
-        let effective_cache_policy = exec_cmd
-            .cache_policy
-            .as_ref()
-            .or(shard.constraints.cache_policy.as_ref())
-            .or(job.cache_policy.as_ref());
-        let mut prepared_warm_caches: Option<PreparedWarmCaches> = None;
-        let cache_mounts: Vec<WarmCacheMount> = match effective_cache_policy {
-            Some(cache_pol) if cache_pol.enabled && !cache_pol.mounts.is_empty() => {
-                let prepared = self
-                    .cache
-                    .warm_cache()
-                    .prepare_mounts(&job.account_id, cache_pol)?;
-                let mounts = prepared.mounts.iter().map(WarmCacheMount::from).collect();
-                prepared_warm_caches = Some(prepared);
-                mounts
-            }
-            _ => Vec::new(),
-        };
-
         let req = RunJobRequest {
             job_id: lease.job_id.clone(),
             shard_id: lease.shard_id.clone(),
@@ -3228,10 +3256,19 @@ impl WorkerRuntime {
             timeout: Duration::from_secs(timeout_secs.max(1)),
         };
 
-        let outcome = self
-            .runner
-            .run_shard(req, log_tx, cancel_rx.clone())
-            .await?;
+        // Running marks the sandbox handoff. A mount failure is still staging.
+        self.outgoing.push(NodeClientMessage::ShardProgress {
+            job_id: lease.job_id.clone(),
+            shard_id: lease.shard_id.clone(),
+            lease_id: lease.lease_id,
+            state: ShardState::Running,
+        });
+
+        timings.setup_ms = Some(duration_ms(setup.elapsed()));
+        let execution = Instant::now();
+        let outcome = self.runner.run_shard(req, log_tx, cancel_rx.clone()).await;
+        timings.execution_ms = Some(duration_ms(execution.elapsed()));
+        let outcome = outcome?;
         let _ = log_task.await;
 
         let final_outcome = match outcome {
@@ -3245,6 +3282,7 @@ impl WorkerRuntime {
                         lease_id: lease.lease_id,
                         state: ShardState::Uploading,
                     });
+                    let publish = Instant::now();
                     let output_digest = self
                         .upload_workspace_outputs(
                             &job.account_id,
@@ -3254,6 +3292,7 @@ impl WorkerRuntime {
                             policy.ceiling.max_storage_bytes,
                         )
                         .await?;
+                    timings.output_publish_ms = Some(duration_ms(publish.elapsed()));
                     LeaseExecutionOutcome::Completed(output_digest)
                 }
             }
@@ -6187,7 +6226,18 @@ mod tests {
                                 .expect("open log");
                             log_frames.push(String::from_utf8(plain).expect("utf8"));
                         }
-                        NodeClientMessage::ShardCompleted { output_digest, .. } => {
+                        NodeClientMessage::ShardCompleted {
+                            output_digest,
+                            timings,
+                            ..
+                        } => {
+                            let phases = timings.expect("worker timings");
+                            assert!(phases.setup_ms.is_some());
+                            assert!(phases.input_fetch_ms.is_some());
+                            assert!(phases.execution_ms.is_some());
+                            assert!(phases.output_publish_ms.is_some());
+                            assert_eq!(phases.cpu_ms, None);
+                            assert_eq!(phases.peak_memory_bytes, None);
                             break output_digest;
                         }
                         _ => {}
@@ -7387,6 +7437,7 @@ mod tests {
             };
             let err = runtime
                 .execute_leased_shard(
+                    &mut Default::default(),
                     &lease,
                     &JobSpec::default(),
                     &ShardSpec::default(),
@@ -8091,6 +8142,7 @@ mod tests {
                     cached_from_job_id: None,
                     cached_submitter_device_id: None,
                     cached_wrapped_keys: Vec::new(),
+                    ..ShardStatusView::default()
                 },
                 ShardStatusView {
                     duration_ms: None,
@@ -8107,6 +8159,7 @@ mod tests {
                     cached_from_job_id: None,
                     cached_submitter_device_id: None,
                     cached_wrapped_keys: Vec::new(),
+                    ..ShardStatusView::default()
                 },
             ],
             created_at: "2026-12-06T00:00:00Z".into(),
@@ -8632,6 +8685,7 @@ mod tests {
         let (_, cancel_rx) = watch::channel(false);
         let v1_outcome = runtime
             .execute_leased_shard(
+                &mut Default::default(),
                 &v1_lease,
                 &v1_req.job,
                 &v1_req.job.shards[0],
@@ -8673,6 +8727,7 @@ mod tests {
         };
         let v2_outcome = runtime
             .execute_leased_shard(
+                &mut Default::default(),
                 &v2_lease,
                 &v2_req.job,
                 &v2_req.job.shards[0],
@@ -9036,6 +9091,7 @@ mod tests {
         let (_, cancel_rx) = watch::channel(false);
         let outcome = runtime
             .execute_leased_shard(
+                &mut Default::default(),
                 &lease,
                 &final_req.job,
                 &final_req.job.shards[0],
@@ -9730,6 +9786,7 @@ mod tests {
         let handle = tokio::spawn(async move {
             rt_clone
                 .execute_leased_shard(
+                    &mut Default::default(),
                     &lease_clone,
                     &req_clone.job,
                     &req_clone.job.shards[0],
@@ -9910,6 +9967,7 @@ mod tests {
         let wrapped_key1 = req1.wrapped_keys[0].clone();
         let outcome1 = runtime
             .execute_leased_shard(
+                &mut Default::default(),
                 &LeaseGrant {
                     lease_id: 1,
                     job_id: req1.job.job_id.clone(),
@@ -11406,8 +11464,43 @@ mod tests {
             expires_at_unix_ms: 60_000,
         };
         let (_cancel_tx, cancel_rx) = watch::channel(false);
+        // Force mount preparation to fail after the inputs have been staged.
+        let warm_root = cache.warm_cache().root_dir().to_path_buf();
+        let saved_root = w_dir.join("saved-warm-root");
+        std::fs::rename(&warm_root, &saved_root).expect("move test root");
+        std::fs::write(&warm_root, b"blocked").expect("block test root");
+        let mut timings = compute_contracts::WorkerTimings::default();
+        let blocked = rt
+            .execute_leased_shard(
+                &mut timings,
+                &lease,
+                &submit_req.job,
+                &submit_req.job.shards[0],
+                &wrapped,
+                &submit_req.sealed_manifest,
+                submit_req.manifest.as_ref(),
+                &[],
+                cancel_rx.clone(),
+            )
+            .await;
+        assert!(
+            matches!(blocked, Err(NodeError::InvalidInput(ref msg)) if msg.contains("warm cache root"))
+        );
+        assert!(timings.execution_ms.is_none());
+        assert!(observed.lock().expect("runner").is_empty());
+        let phases: Vec<_> = std::iter::from_fn(|| rt.outgoing.pop_front())
+            .filter_map(|msg| match msg {
+                NodeClientMessage::ShardProgress { state, .. } => Some(state),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(phases, [ShardState::Staging]);
+        assert!(!w_dir.join("work/job-warm-e2e-s0-1").exists());
+        std::fs::remove_file(&warm_root).expect("unblock test root");
+        std::fs::rename(&saved_root, &warm_root).expect("restore test root");
         let outcome = rt
             .execute_leased_shard(
+                &mut Default::default(),
                 &lease,
                 &submit_req.job,
                 &submit_req.job.shards[0],

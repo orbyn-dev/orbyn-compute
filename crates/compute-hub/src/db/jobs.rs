@@ -58,6 +58,11 @@ struct JobRow {
 
 #[derive(sqlx::FromRow)]
 struct ShardViewRow {
+    worker_timings: Option<sqlx::types::Json<compute_contracts::WorkerTimings>>,
+    queue_ms: Option<i64>,
+    first_failure_ms: Option<i64>,
+    delivery: Option<String>,
+    producer_device_id: Option<String>,
     shard_id: String,
     shard_index: i32,
     state: String,
@@ -87,6 +92,16 @@ fn map_shard_view(row: ShardViewRow) -> Result<ShardStatusView, HubError> {
         .map_err(|e| HubError::Internal(format!("invalid cached_wrapped_keys_json: {e}")))?
         .unwrap_or_default();
     Ok(ShardStatusView {
+        timings: row.worker_timings.map(|v| v.0),
+        queue_ms: row.queue_ms.and_then(|v| v.try_into().ok()),
+        first_failure_ms: row.first_failure_ms.and_then(|v| v.try_into().ok()),
+        delivery: match row.delivery.as_deref() {
+            Some("executed") => Some(compute_contracts::ShardDelivery::Executed),
+            Some("joined") => Some(compute_contracts::ShardDelivery::Joined),
+            Some("reused") => Some(compute_contracts::ShardDelivery::Reused),
+            _ => None,
+        },
+        producer_device_id: row.producer_device_id,
         shard_id: row.shard_id,
         shard_index: u32::try_from(row.shard_index).unwrap_or(0),
         state: parse_shard_state(&row.state)?,
@@ -110,6 +125,13 @@ async fn load_shard_views<'e, E: PgExecutor<'e>>(
 ) -> Result<Vec<ShardStatusView>, HubError> {
     let rows: Vec<ShardViewRow> = sqlx::query_as(
         "SELECT shard_id, shard_index,
+                CASE WHEN NOT subscriber_detached THEN worker_timings END AS worker_timings,
+                CASE WHEN NOT subscriber_detached THEN queue_ms END AS queue_ms,
+                CASE WHEN NOT subscriber_detached THEN delivery END AS delivery,
+                CASE WHEN NOT subscriber_detached THEN producer_device_id END AS producer_device_id,
+                CASE WHEN NOT subscriber_detached THEN
+                    floor(extract(epoch FROM (first_failure_at - (SELECT created_at FROM jobs WHERE id = $1))) * 1000)::bigint
+                END AS first_failure_ms,
                 CASE WHEN subscriber_detached THEN 'cancelled' ELSE state END AS state,
                 attempt, max_attempts,
                 CASE WHEN NOT subscriber_detached THEN lease_id END AS lease_id,

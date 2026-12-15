@@ -30,6 +30,7 @@ export function DeviceApprovalPanel({
   onTrusted?: () => Promise<void> | void;
 }) {
   const [status, setStatus] = useState<DeviceStatusView | null>(null);
+  const [verifiedPeers, setVerifiedPeers] = useState<number | null>(null);
   const [peers, setPeers] = useState<AccountDeviceView[] | null>(null);
   const [approval, setApproval] = useState<ApproverView | null>(null);
   const [busy, setBusy] = useState(false);
@@ -69,7 +70,9 @@ export function DeviceApprovalPanel({
         const list = await bridgeApi.listAccountDevices();
         if (!mountedRef.current || seq !== refreshSeqRef.current) return;
         if (!list.this_device_trusted) throw new Error("Device access changed. Check again.");
+        setVerifiedPeers(list.devices.filter((d) => !d.current && d.verified && d.state === "trusted").length);
         const eligible = list.devices.filter((d) =>
+          next.actions?.signed_pairing === true &&
           !d.current && !d.verified && d.can_approve && (d.state === "pending" || d.state === "trusted"),
         );
         setPeers(eligible);
@@ -154,15 +157,21 @@ export function DeviceApprovalPanel({
     ) : null;
   }
 
+  const allowCode = status.actions?.email_code === true;
+  const allowLink = status.actions?.email_link === true;
+  const pairing = status.actions?.signed_pairing === true;
   if (status.phase !== "trusted") {
     const enrolled = status.state === "trusted";
-    const code = spacedCode(status.sas);
+    const code = pairing ? spacedCode(status.sas) : "";
     const detail =
       status.phase === "confirm"
         ? "Your trusted device confirmed this code."
         : status.phase === "compare"
           ? "Check it matches your trusted device."
-          : enrolled ? "Signed in. Waiting for the other device." : "Approve this computer with an email code or a trusted device.";
+          : enrolled ? "Signed in. Waiting for the other device."
+          : allowCode && pairing ? "Approve this computer with an email code or a trusted device."
+          : allowCode || allowLink || pairing ? "Choose an available approval method."
+          : "No supported approval method. Check your Engine version and try again.";
     return (
       <>
         <div className="bh">
@@ -178,7 +187,7 @@ export function DeviceApprovalPanel({
             ) : (
               <span className="pillx amber">{enrolled ? "Pairing" : "Pending"}</span>
             )}
-            {status.phase === "confirm" && status.sas && (
+            {pairing && status.phase === "confirm" && status.sas && (
               <>
                 <button
                   type="button"
@@ -221,14 +230,14 @@ export function DeviceApprovalPanel({
           </div>
           {!code ? (
             <>
-              {!enrolled && <p className="inline-note">
+              {!enrolled && allowCode && <p className="inline-note">
                 Enter an 8-digit email code here, then check device status.
               </p>}
-              <p className="inline-note">
-                Or use another trusted device (Settings → Account or{" "}
+              {pairing && <p className="inline-note">
+                Use another trusted device (Settings → Account or{" "}
                 <code className="mono">orbyn-compute devices approve {status.device_id}</code>) to
                 confirm a 6-digit pairing code when sharing encrypted account keys.
-              </p>
+              </p>}
             </>
           ) : (
             <p className="inline-note">
@@ -236,9 +245,11 @@ export function DeviceApprovalPanel({
               (They match in Orbyn Account), then select Check again and Codes match here.
             </p>
           )}
-          {status.phase === "no_request" && status.state === "pending" && (
+          {status.phase === "no_request" && status.state === "pending" && (allowCode || allowLink) && (
             <ApprovalEmail
               key={status.device_id}
+              allowCode={allowCode}
+              allowLink={allowLink}
               api={bridgeApi}
               deviceId={status.device_id}
               onApproved={refresh}
@@ -255,10 +266,15 @@ export function DeviceApprovalPanel({
     <>
       <div className="bh">
         <b>Device connections</b>
-        <span>Compare the 6-digit code on both screens</span>
+        {pairing && <span>Compare the 6-digit code on both screens</span>}
       </div>
       <div className="card approval-card" aria-label="Device connections">
-        <p className="inline-note">Signed in. Pair a device to share encrypted data. Pairing alone does not confirm key receipt or grant worker access.</p>
+        <p className="inline-note">{pairing
+          ? "Signed in. Pair a device to share encrypted data. Pairing alone does not confirm key receipt or grant worker access."
+          : "Signed in. This Engine has not offered signed pairing. Check the server version and retry."}</p>
+        {import.meta.env.VITE_COMPUTE_KEY_STATUS === "true" && verifiedPeers !== null && (
+          <p className="inline-note">Verified peers: {verifiedPeers}. Encrypted object access is unconfirmed. Compute checks keys during submission.</p>
+        )}
         {devices.length === 0 ? (
           <div className="pair-code-head">
             <span className="t3">No devices waiting</span>

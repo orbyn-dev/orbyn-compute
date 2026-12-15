@@ -233,6 +233,8 @@ The web principal can only read `GET /v1/queue`, `GET /v1/jobs`, `GET /v1/jobs/{
 
 ### Device approval (SAS)
 
+When Engine supplies `capabilities`, Compute requires a complete version 1 contract. `email_code` must be `approve` to authorize the code flow. `status_only` and `unavailable` leave independently advertised links and signed pairing available. Malformed or future contracts disable these actions without changing enrollment. Pre-versioned servers omit the entire field and retain legacy email and signed pairing routes. A code response alone never establishes enrollment. Native commands recheck before use. The desktop build flag `VITE_COMPUTE_KEY_STATUS` controls peer diagnostics only. Counting verified peers cannot prove possession of a current `compute.objects` key.
+
 Engine reports enrollment through `GET /v1/devices/current`. Compute requires the signed-in device ID and both public keys to match. Unknown states fail closed. Enrollment, signed peer trust, access to `compute.objects` and worker consent are independent.
 
 - **Email approval** — A pending desktop device may request a link to Devices or an eight-digit code from the production, staging or local Engine. After `POST /v1/devices/approval-email/verify`, Compute reads the current device again. A legacy status-only response keeps controls available while Engine reports pending. Once enrolled, refresh the signed device list, preserve any active pairing, and notify the embedded daemon. A denied list refresh preserves the joined request for retry. Returning to Settings or reconnecting also refreshes status. Check again after a lost response before resubmitting.

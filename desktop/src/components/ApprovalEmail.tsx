@@ -6,10 +6,14 @@ type LimitedStatus = Awaited<ReturnType<ComputeBridge["verifyApprovalEmail"]>>;
 export function ApprovalEmail({
   api,
   deviceId,
+  allowCode,
+  allowLink,
   onApproved,
 }: {
   api: ComputeBridge;
   deviceId: string;
+  allowCode: boolean;
+  allowLink: boolean;
   onApproved?: () => Promise<void> | void;
 }) {
   const [sent, setSent] = useState<"link" | "code" | null>(null);
@@ -65,21 +69,21 @@ export function ApprovalEmail({
 
   return (
     <div className="approval-card">
-      <p className="inline-note">
+      {allowLink && <p className="inline-note">
         An email link opens Devices in a trusted browser. The link itself does not approve this computer.
-      </p>
+      </p>}
       <div className="approval-actions">
-        <button type="button" className="ghost" disabled={busy || cooldown} onClick={() => void submit("link")}>Email approval link</button>
-        <button type="button" className="ghost" disabled={busy || cooldown} onClick={() => void submit("code")}>Email an 8-digit code</button>
+        {allowLink && <button type="button" className="ghost" disabled={busy || cooldown} onClick={() => void submit("link")}>Email approval link</button>}
+        {allowCode && <button type="button" className="ghost" disabled={busy || cooldown} onClick={() => void submit("code")}>Email an 8-digit code</button>}
       </div>
       {cooldown && <p className="inline-note">You can request another email in one minute.</p>}
-      {sent === "link" && (
+      {allowLink && sent === "link" && (
         <p role="status" className="inline-note">
           Open the email link in a trusted browser. Choose Approve, then Check again here.
-          Compare all six digits and confirm on both screens only if they match.
+          The link alone does not grant access.
         </p>
       )}
-      {sent === "code" && (
+      {allowCode && sent === "code" && (
         <form className="approval-actions" onSubmit={(event) => {
           event.preventDefault();
           if (/^[0-9]{8}$/.test(code)) void submit("verify");

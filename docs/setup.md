@@ -102,7 +102,16 @@ orbyn-compute devices status
 Run `orbyn-compute devices status` after sign-in. A trusted device can already
 use its permitted account features. If it is pending, open **Settings → Account**
 to request an eight-digit code or a link to Devices. After a timeout, choose
-**Check again** before resending. Older servers may still require peer approval.
+**Check again** before resending. Older servers without capability discovery retain legacy email and pairing options.
+Always check the resulting device status. On a status-only server the
+email code cannot approve a device. Use an offered link or signed pairing instead.
+If no option appears, update Engine to a version with device capabilities and
+choose **Check again**. Existing enrollment remains valid.
+
+For optional desktop diagnostics, build with `VITE_COMPUTE_KEY_STATUS=true`.
+This displays the verified peer count and marks encrypted object access as
+unconfirmed. Omit the setting and rebuild to hide it. This display never reads
+or creates keys, submits work or enables sharing.
 
 To pair two enrolled devices, choose **Connect encrypted data** beside the
 other device in **Settings → Account** or use the CLI below. Pairing verifies
@@ -229,7 +238,7 @@ an agent. See the [MCP guide](../crates/compute-mcp/README.md).
 | Symptom | Check |
 | --- | --- |
 | No verification email | Confirm the address, resend once, then ask the Engine operator to check the [mail worker](deployment.md#identity-and-email). |
-| Authenticated but pending | Enter an 8-digit email approval code in Settings → Account, or compare the six-digit pairing codes from a trusted device. A sign-up or pairing code cannot approve a device. |
+| Authenticated but pending | Choose a supported option in Settings → Account. If none appear, check Engine compatibility and retry. A sign-up code cannot approve a device. |
 | No capable node | Check role, sandbox, OS, architecture, CPU, free disk and Docker under the daemon user. Restart the daemon after starting Docker. |
 | Matching nodes offline | Check the worker process, Hub address, certificate expiry, sharing, battery state and quiet hours. |
 | Queue paused or full | Inspect `orbyn-compute queue status`. Resume only an intentionally paused queue you control. |

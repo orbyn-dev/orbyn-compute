@@ -72,6 +72,19 @@ Automatic mode uses repeat observations and falls back on sparse history.
 The Jobs view and `efficiency` summarize worker elapsed time and reuse.
 Worker elapsed time differs from processor time and from billed cost.
 
+## Cargo target selection pilot
+
+Run `cargo test --locked -p compute-node --test cargo_impact`. The fixture
+builds a temporary four-package workspace offline. For each revision it runs
+the predicted commands and an independent `cargo test --workspace` in separate
+target directories. Changing the scheduler or its caller alone passes. The
+combination fails a caller assertion. When the stricter caller is already on
+the base, changing only the scheduler must still expose the failure.
+
+This regression compares controlled local snapshots. It does not validate all
+dependencies in arbitrary repositories or authorize skipping hosted checks.
+The following input pilot separately tests which files selected targets read.
+
 ## Cargo input pilot
 
 ```sh

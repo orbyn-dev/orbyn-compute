@@ -332,6 +332,10 @@ mod tests {
     fn sample_inventory() -> AffectedWorkspaceInventory {
         AffectedWorkspaceInventory {
             has_root_cargo_toml: true,
+            cargo_dependents: Some(std::collections::BTreeMap::from([
+                ("core".into(), vec![]),
+                ("cli".into(), vec![]),
+            ])),
             cargo_crates: vec![
                 CargoWorkspaceCrate {
                     name: "core".into(),

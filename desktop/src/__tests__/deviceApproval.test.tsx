@@ -48,6 +48,8 @@ describe("DeviceApprovalPanel", () => {
 
     expect(await screen.findByText("Waiting for approval")).toBeInTheDocument();
     expect(screen.getByText("Pending")).toBeInTheDocument();
+    expect(screen.getByText(/Orbyn Account in the browser profile you used to sign up/)).toHaveTextContent("Devices → Approve");
+    expect(screen.getByText(/If that profile is unavailable/)).toHaveTextContent("Settings → Account");
     expect(screen.getByText(/orbyn-compute devices approve dddddddd/)).toBeInTheDocument();
     expect(screen.queryByLabelText("Approval code")).not.toBeInTheDocument();
     expect(api.listAccountDevices).not.toHaveBeenCalled();
@@ -57,6 +59,7 @@ describe("DeviceApprovalPanel", () => {
     );
     await userEvent.click(screen.getByRole("button", { name: /Check again/ }));
     expect(await screen.findByLabelText("Approval code")).toHaveTextContent("053 631");
+    expect(screen.getByText(/Compare all six digits/)).toHaveTextContent("They match");
     expect(screen.getByText("Check it matches your trusted device.")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Codes match" })).not.toBeInTheDocument();
     expect(api.getDeviceApprovalStatus).toHaveBeenCalledTimes(2);

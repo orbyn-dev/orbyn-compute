@@ -162,3 +162,5 @@ Desktop and manually connected Web sessions show the number of loaded jobs, summ
 reused results and shards without timing. The denominator includes summaries still
 waiting for detail. The shard table shows execution time, Reused or a dash.
 The existing wrapping queue layout, theme tokens and mobile data labels apply.
+
+The [Compute journey](https://github.com/orbyn-dev/orbyn-designs/blob/main/briefs/compute-journey.md) also covers Fleet, queue, failure, evidence and cancellation. Keep sensitive job evidence on desktop. A scoped dashboard shows only grant-visible summaries. Cancellation detaches the local submission and shared work can continue for other subscribers.

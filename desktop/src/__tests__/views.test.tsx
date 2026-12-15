@@ -2499,7 +2499,7 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
       expect(await screen.findByText("linux-rtx")).toBeInTheDocument();
       expect(screen.queryByRole("button", { name: /Shell linux-rtx/i })).not.toBeInTheDocument();
 
-      // Jobs hides + Run Job, hydrates ONLY selected job_web_1 (never job_web_2), and Cancel Job works.
+      // Jobs hides + Run Job, hydrates ONLY selected job_web_1 (never job_web_2), and cannot cancel a remote submission.
       mockFetch.mockClear();
       await userEvent.click(screen.getByRole("button", { name: /Jobs & Logs/i }));
       expect((await screen.findAllByText("job_web_1")).length).toBeGreaterThanOrEqual(1);
@@ -2514,12 +2514,9 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
       );
       expect(screen.queryByRole("button", { name: /Run Job/i })).not.toBeInTheDocument();
       expect(screen.getByText(/Decrypts locally in Desktop or CLI/i)).toBeInTheDocument();
-      await userEvent.click(screen.getByRole("button", { name: "Cancel Job" }));
-      await waitFor(() =>
-        expect(mockFetch).toHaveBeenCalledWith(
-          "https://compute.orbyn.dev/v1/jobs/job_web_1/cancel",
-          expect.objectContaining({ method: "POST" }),
-        ),
+      expect(screen.queryByRole("button", { name: "Cancel Job" })).toBeNull();
+      expect(mockFetch).not.toHaveBeenCalledWith(
+        "https://compute.orbyn.dev/v1/jobs/job_web_1/cancel", expect.anything(),
       );
 
       // Disconnect clears ephemeral in-memory session.

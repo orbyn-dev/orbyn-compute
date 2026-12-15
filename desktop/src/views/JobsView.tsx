@@ -1,3 +1,4 @@
+import { JobEvidence } from "../components/JobEvidence";
 import { AccountLogin } from "../components/AccountLogin";
 import { ExecutionSummary, executionLabel } from "../components/ExecutionSummary";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -218,6 +219,7 @@ export function JobsView({
       if (queueResult.status === "fulfilled") {
         setQueueStatus(queueResult.value);
       } else {
+        setQueueStatus(null);
         errors.push(
           queueResult.reason instanceof Error
             ? queueResult.reason.message
@@ -238,6 +240,8 @@ export function JobsView({
   }, [refresh]);
 
   const selectedJob = jobs.find((j) => j.job_id === selectedId) ?? null;
+  const canCancel = !webMode && loggedIn && !!daemon?.auth.device_id &&
+    selectedJob?.submitter_device_id === daemon.auth.device_id && !isTerminalJob(selectedJob.state);
   const selectedHasShards = (selectedJob?.shards.length ?? 0) > 0;
 
   useEffect(() => {
@@ -434,6 +438,7 @@ export function JobsView({
   };
 
   const handleCancel = async (jobId: string) => {
+    if (!canCancel || cancelling || selectedJob?.job_id !== jobId) return;
     refreshSeqRef.current += 1;
     setCancelling(true);
     setError(null);
@@ -809,7 +814,7 @@ export function JobsView({
                           >
                             {statusLabel(selectedJob.state)}
                           </span>
-                          {!isTerminalJob(selectedJob.state) && (
+                          {canCancel && (
                             <button
                               type="button"
                               className="danger"
@@ -834,6 +839,7 @@ export function JobsView({
                       )}
                     </div>
 
+                    {!webMode && <JobEvidence job={selectedJob} queue={queueStatus} own={canCancel} />}
                     {(() => {
                       const activeSnapshot =
                         sourceSnapshot !== undefined ? sourceSnapshot : (previewData?.snapshot ?? null);
@@ -1166,7 +1172,7 @@ export function JobsView({
 
                         <div className="blk">
                           <div className="bh">
-                            <b>Decrypted Output Logs</b>
+                            <b id="job-logs" tabIndex={-1}>Decrypted Output Logs</b>
                             <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
                               <button
                                 type="button"

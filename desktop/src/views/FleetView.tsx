@@ -39,7 +39,7 @@ export function FleetView({
     runtimeMode ?? (bridgeApi === bridge ? getRuntimeMode() : "desktop");
   const webMode = effectiveMode === "web";
   const [nodes, setNodes] = useState<RegisteredNode[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [actionBusyId, setActionBusyId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -175,18 +175,19 @@ export function FleetView({
     }
   };
 
-  const readyCount = nodes.filter((n) => n.status === "ready").length;
-  const totalCpu = nodes.reduce((acc, n) => acc + n.budget.max_cpu_cores, 0);
-  const freeCpu = nodes.reduce((acc, n) => acc + n.budget.free_cpu_cores, 0);
-  const totalRam = nodes.reduce((acc, n) => acc + n.budget.max_memory_bytes, 0);
-  const freeRam = nodes.reduce((acc, n) => acc + n.budget.free_memory_bytes, 0);
+  const workers = nodes.filter(n => n.status === "ready" && (n.role === "node" || n.role === "both"));
+  const readyCount = workers.length;
+  const totalCpu = workers.reduce((acc, n) => acc + n.budget.max_cpu_cores, 0);
+  const freeCpu = workers.reduce((acc, n) => acc + n.budget.free_cpu_cores, 0);
+  const totalRam = workers.reduce((acc, n) => acc + n.budget.max_memory_bytes, 0);
+  const freeRam = workers.reduce((acc, n) => acc + n.budget.free_memory_bytes, 0);
 
   return (
     <>
       <div className="ph">
         <h1>Fleet</h1>
         <div className="acts">
-          {loggedIn && (
+          {loggedIn && !error && !loading && (
             <span className="pillx on" aria-label="Live fleet updates">
               <span className="dot on" aria-hidden="true" />
               Live
@@ -241,30 +242,33 @@ export function FleetView({
             </div>
           )}
 
-          <div className="grid4">
-            <div className="stat">
-              <small>Registered Nodes</small>
-              <b>{nodes.length}</b>
+          {!error && !loading && <>
+            <div className="grid4">
+              <div className="stat">
+                <small>Registered Nodes</small>
+                <b>{nodes.length}</b>
+              </div>
+              <div className="stat">
+                <small>Ready workers</small>
+                <b>{readyCount}</b>
+              </div>
+              <div className="stat">
+                <small>Free / Max CPU</small>
+                <b>
+                  {freeCpu} / {totalCpu} cores
+                </b>
+              </div>
+              <div className="stat">
+                <small>Free / Max RAM</small>
+                <b>
+                  {formatBytes(freeRam)} / {formatBytes(totalRam)}
+                </b>
+              </div>
             </div>
-            <div className="stat">
-              <small>Ready</small>
-              <b>{readyCount}</b>
-            </div>
-            <div className="stat">
-              <small>Free / Max CPU</small>
-              <b>
-                {freeCpu} / {totalCpu} cores
-              </b>
-            </div>
-            <div className="stat">
-              <small>Free / Max RAM</small>
-              <b>
-                {formatBytes(freeRam)} / {formatBytes(totalRam)}
-              </b>
-            </div>
-          </div>
+            <p className="inline-note">Capacity totals include ready workers only. Each shard must fit on one compatible worker.</p>
+          </>}
 
-          {nodes.length === 0 && !error ? (
+          {loading && !nodes.length ? <p role="status">Loading fleet…</p> : nodes.length === 0 && !error ? (
             <div className="empty">
               <h3>No nodes registered</h3>
               <p className="mono">orbyn-compute node start</p>
@@ -327,7 +331,7 @@ export function FleetView({
                                 {displayName}
                               </div>
                               <div className="mono t3 truncate">
-                                {node.capabilities.os}/{node.capabilities.arch}
+                                {node.capabilities.os}/{node.capabilities.arch} · {statusLabel(node.role)}
                               </div>
                             </td>
                             <td data-label="Status">

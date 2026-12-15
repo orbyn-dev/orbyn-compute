@@ -2292,6 +2292,7 @@ mod tests {
                 cached_from_job_id: None,
                 cached_submitter_device_id: None,
                 cached_wrapped_keys: Vec::new(),
+                ..ShardStatusView::default()
             }],
             created_at: "2026-12-06T00:00:00Z".into(),
             completed_at: Some("2026-12-06T00:01:00Z".into()),
@@ -2766,6 +2767,7 @@ mod tests {
                     cached_from_job_id: None,
                     cached_submitter_device_id: None,
                     cached_wrapped_keys: Vec::new(),
+                    ..ShardStatusView::default()
                 })
                 .collect(),
             ..JobStatusResponse::default()

@@ -209,6 +209,43 @@ async fn dashboard_grant_scopes_rows_and_exposes_only_progress() {
         job.job_id
     );
     assert_eq!(read(&app, "/v1/queue").await["paused"], false);
+    let lease = db::grant_lease_for_ready_shard(&pool, &job.job_id, "s1", "node-one", 30)
+        .await
+        .expect("grant")
+        .expect("ready");
+    for phase in [ShardState::Staging, ShardState::Running] {
+        db::update_shard_progress(&pool, "node-one", &job.job_id, "s1", lease.lease_id, phase)
+            .await
+            .expect("advance");
+    }
+    let phases = compute_contracts::WorkerTimings {
+        setup_ms: Some(1),
+        execution_ms: Some(2),
+        ..Default::default()
+    };
+    db::fail_shard_measured(
+        &pool,
+        "node-one",
+        &job.job_id,
+        "s1",
+        lease.lease_id,
+        compute_contracts::ShardFailureKind::NonZeroExit,
+        Some(1),
+        Some(phases.clone()),
+    )
+    .await
+    .expect("fail");
+    let status = db::get_job_status(&pool, "acct", &job.job_id)
+        .await
+        .expect("native status");
+    let failed = &status.shards[0];
+    assert_eq!(failed.timings.as_ref(), Some(&phases));
+    assert!(failed.first_failure_ms.is_some() && failed.queue_ms.is_some());
+    assert_eq!(failed.producer_device_id.as_deref(), Some("node-one"));
+    assert_eq!(
+        failed.delivery,
+        Some(compute_contracts::ShardDelivery::Executed)
+    );
     let detail = read(&app, &path).await;
     assert_eq!(detail["job_id"], job.job_id);
     assert_eq!(detail.as_object().expect("detail").len(), 7);
@@ -216,7 +253,16 @@ async fn dashboard_grant_scopes_rows_and_exposes_only_progress() {
     let shard = &detail["shards"][0];
     assert_eq!(shard["shard_index"], 0);
     assert_eq!(shard.as_object().expect("progress").len(), 7);
-    assert!(shard.get("cached_wrapped_keys").is_none());
+    for private in [
+        "cached_wrapped_keys",
+        "queue_ms",
+        "timings",
+        "producer_device_id",
+        "first_failure_ms",
+        "delivery",
+    ] {
+        assert!(shard.get(private).is_none(), "leaked {private}");
+    }
     assert_eq!(
         request(&app, "GET", &path, &grant('B')).await.status(),
         StatusCode::NOT_FOUND

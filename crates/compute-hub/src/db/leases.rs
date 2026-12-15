@@ -647,6 +647,30 @@ pub async fn complete_shard(
     output_digest: Option<CasDigest>,
     duration_ms: u64,
 ) -> Result<(), HubError> {
+    complete_shard_measured(
+        pool,
+        device_id,
+        job_id,
+        shard_id,
+        lease_id,
+        output_digest,
+        duration_ms,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn complete_shard_measured(
+    pool: &PgPool,
+    device_id: &str,
+    job_id: &str,
+    shard_id: &str,
+    lease_id: u64,
+    output_digest: Option<CasDigest>,
+    duration_ms: u64,
+    timings: Option<compute_contracts::WorkerTimings>,
+) -> Result<(), HubError> {
     let mut tx = pool.begin().await?;
     let current =
         lock_and_verify_active_lease(&mut tx, device_id, job_id, shard_id, lease_id).await?;
@@ -675,6 +699,8 @@ pub async fn complete_shard(
              lease_id = NULL,
              output_digest_json = $3,
              duration_ms = $4,
+             delivery = 'executed', producer_device_id = assigned_device_id,
+             worker_timings = $5,
              exit_code = 0
          FROM jobs j
          WHERE s.job_id = $1 AND s.shard_id = $2 AND j.id = s.job_id
@@ -685,6 +711,7 @@ pub async fn complete_shard(
     .bind(shard_id)
     .bind(&digest_json)
     .bind(dur_i64)
+    .bind(timings.map(sqlx::types::Json))
     .fetch_one(&mut *tx)
     .await?;
 
@@ -768,6 +795,30 @@ pub async fn fail_shard(
     failure_kind: ShardFailureKind,
     exit_code: Option<i32>,
 ) -> Result<Vec<ActiveCancelTarget>, HubError> {
+    fail_shard_measured(
+        pool,
+        device_id,
+        job_id,
+        shard_id,
+        lease_id,
+        failure_kind,
+        exit_code,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn fail_shard_measured(
+    pool: &PgPool,
+    device_id: &str,
+    job_id: &str,
+    shard_id: &str,
+    lease_id: u64,
+    failure_kind: ShardFailureKind,
+    exit_code: Option<i32>,
+    timings: Option<compute_contracts::WorkerTimings>,
+) -> Result<Vec<ActiveCancelTarget>, HubError> {
     let mut tx = pool.begin().await?;
     let current =
         lock_and_verify_active_lease(&mut tx, device_id, job_id, shard_id, lease_id).await?;
@@ -846,7 +897,10 @@ pub async fn fail_shard(
              lease_id = NULL,
              assigned_device_id = CASE WHEN $3 = 'queued' THEN NULL ELSE assigned_device_id END,
              attempt = CASE WHEN $5 THEN GREATEST(0, attempt - 1) ELSE attempt END,
-             exit_code = $4
+             exit_code = $4,
+             worker_timings = CASE WHEN $3 <> 'queued' THEN $6::jsonb END,
+             delivery = CASE WHEN $3 <> 'queued' AND $7 THEN 'executed' END,
+             producer_device_id = CASE WHEN $3 <> 'queued' AND $7 THEN assigned_device_id END
          WHERE job_id = $1 AND shard_id = $2",
     )
     .bind(job_id)
@@ -854,6 +908,8 @@ pub async fn fail_shard(
     .bind(shard_state_str(next_state))
     .bind(recorded_exit)
     .bind(decrement_attempt)
+    .bind(timings.map(sqlx::types::Json))
+    .bind(started_execution)
     .execute(&mut *tx)
     .await?;
 

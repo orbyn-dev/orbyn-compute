@@ -185,6 +185,9 @@ pub enum NodeClientMessage {
         sealed_frame_b64: String,
     },
     ShardCompleted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        timings: Option<WorkerTimings>,
         job_id: String,
         shard_id: String,
         #[ts(type = "number")]
@@ -196,6 +199,9 @@ pub enum NodeClientMessage {
         duration_ms: u64,
     },
     ShardFailed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        timings: Option<WorkerTimings>,
         job_id: String,
         shard_id: String,
         #[ts(type = "number")]
@@ -369,11 +375,60 @@ pub struct SubmitJobResponse {
     pub shards: Vec<ShardStatusView>,
 }
 
+/// Monotonic phase measurements from the worker. Never substitute host utilization.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct WorkerTimings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub setup_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub input_fetch_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub execution_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub output_publish_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub cpu_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub peak_memory_bytes: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ShardDelivery {
+    Executed,
+    Joined,
+    Reused,
+}
+
 /// Per-shard status returned inside [`SubmitJobResponse`] and [`JobStatusResponse`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(default)]
 #[ts(export)]
 pub struct ShardStatusView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub timings: Option<WorkerTimings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub queue_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub first_failure_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub delivery: Option<ShardDelivery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub producer_device_id: Option<String>,
     // Worker elapsed time. Absent on cache hits and legacy Hubs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]

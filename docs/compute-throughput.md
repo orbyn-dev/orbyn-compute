@@ -137,3 +137,37 @@ deployment changes are outside the pilot.
 - [Nx distribution](https://nx.dev/docs/features/ci-features/distribute-task-execution) illustrates coordinating tasks across workers.
 - [GitHub concurrency](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency) covers superseded runs.
 - [GitHub merge queues](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue) require checks on the merge candidate.
+
+## Reading shard measurements
+
+Apply Hub migration `0012_shard_evidence.sql` before upgrading the Hub. Upgrade
+workers separately. Earlier clients can ignore the added job status fields.
+Existing records are not backfilled. A missing value means unknown, including on
+older workers. Zero is a measured interval shorter than one millisecond.
+
+- `queue_ms` runs from dependency readiness to the latest lease, including
+  waiting for capacity. Scheduling a retry starts a fresh queue interval.
+- `timings.setup_ms` runs from worker validation to invoking the sandbox.
+  `input_fetch_ms` sums instrumented fetch intervals within setup. Parallel
+  fetches can overlap. Do not add this sum to the setup time.
+- `execution_ms` measures the sandbox call, including runtime startup.
+  `output_publish_ms` includes packaging, encryption and upload. The existing
+  `duration_ms` covers the entire successful attempt. All four phase values
+  come from a worker monotonic clock and are diagnostic only. Sandbox runners
+  without per-job accounting omit `cpu_ms` and `peak_memory_bytes`. Never
+  estimate either from a configured limit or machine utilization.
+- `first_failure_ms` measures job creation to the first terminal failure,
+  timeout or unknown outcome on this shard, using the database clock. The
+  minimum across shards is the first terminal failure for this job. It excludes
+  local edits before submission and time until a client displays the result.
+- `delivery` is `executed` for a worker run. On an eligible action hit the
+  Hub reports `joined` if the subscriber was ready by the producer completion
+  transaction's start, or `reused` for a later subscriber. This distinguishes
+  overlapping work from a warm hit, including across a Hub restart. It does
+  not prove the scheduler attempted another lease. `producer_device_id`
+  identifies the worker. `cached_from_job_id` identifies the source request.
+  Reuse requires the existing matching action, valid producer and recipient
+  checks. A subscriber receives no duplicate worker time.
+
+The restricted dashboard continues to expose only its grant-visible summary.
+These measurements do not change execution budgets or cache eligibility.

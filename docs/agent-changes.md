@@ -86,10 +86,13 @@ required shard states and exit codes by check ID. Encrypted output bytes
 are not compared. A matching outcome does not prove identical artifacts.
 
 Inspect `audit.independent`, `audit.matched`, `missing_checks` and
-`first_failed_check` (in policy order). Source line and baseline information
+`first_failed_check` (in policy order). Other source and baseline information
 are unavailable in the status response. A reported matching action includes
-a source job when available. The Hub does not distinguish a join from a
-completed hit here. Missing evidence or a timeout cannot pass.
+a source job when available. The optional `delivery` field distinguishes
+`executed`, `joined` and `reused`. The Hub infers a join from overlapping
+work. On older Hubs, a cache hit alone cannot establish whether the work
+overlapped. See [shard measurements](compute-throughput.md). Missing
+required outcomes or a timeout cannot pass.
 
 A divergent terminal outcome blocks the verdict and writes a permanent
 `verification-<origin digest>.blocked` marker alongside local client keys.
@@ -100,7 +103,7 @@ prevents an audited verdict. This containment applies only to this client
 and data directory. Other clients and the Hub retain their own state.
 On a discrepancy stop reuse across the pilot by setting `deterministic`
 to false on every client, submit full checks again and investigate before
-any expansion. Existing pre-v3 subscriptions must be resubmitted.
+any expansion. Existing pre-v4 subscriptions must be resubmitted.
 
 Checkpoint and expiry through CLI or MCP attempt to cancel obsolete
 subscriptions. Check `unconfirmed_cancellations` and retain job IDs for
@@ -140,3 +143,29 @@ policy selection, cancellation and review.
 - [Gerrit patch sets](https://gerrit-review.googlesource.com/Documentation/concept-patch-sets.html) retain review context across revisions.
 - [Git commit-tree](https://git-scm.com/docs/git-commit-tree) and [merge-tree](https://git-scm.com/docs/git-merge-tree) supply local composition primitives.
 - [SLSA build requirements](https://slsa.dev/spec/v1.2/build-requirements) inform evidence binding. The pilot claims no compliance level.
+
+### Investigating a failed check
+
+Use `verify --compare-base` or MCP `compare_base: true` when every remote
+check is deterministic and it is safe to run the pinned base on the same
+workers. Supply the same option on resume. The v4 policy digest requires
+resubmitting older subscriptions. Only matching, independently audited
+failures qualify. The verifier uploads the pinned base through the same
+safe Git snapshot path and runs every remote check uncached under the
+original policy and remaining deadline. This can cost a third execution.
+A base failure never clears the candidate failure.
+
+`first_failed_check` is in policy order. `failure_location` is a best-effort
+Rust compiler diagnostic from bounded, locally decrypted logs for that
+shard. Only an existing relative Rust path, line, column and error code
+are returned. Missing or unsupported diagnostics stay null. In
+`base_comparison`, `same_check_failed` means the same check exited nonzero.
+`same_rust_diagnostic` compares the reported code and source coordinates
+when both exist. Even a match cannot establish an identical root cause.
+
+Diagnostics require a complete bounded page, attempt one and a single
+lease with consecutive frames starting at sequence one. A retry, gap or
+ambiguous lease leaves the location unknown. If a verification request
+returns `cancellation_unconfirmed: true`, retain the accompanying `job_id`
+and check it before retrying. For the optional base run these fields are
+inside `base_comparison`.

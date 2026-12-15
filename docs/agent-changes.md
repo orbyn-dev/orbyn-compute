@@ -88,8 +88,11 @@ are not compared. A matching outcome does not prove identical artifacts.
 Inspect `audit.independent`, `audit.matched`, `missing_checks` and
 `first_failed_check` (in policy order). Other source and baseline information
 are unavailable in the status response. A reported matching action includes
-a source job when available. The Hub does not distinguish a join from a
-completed hit here. Missing evidence or a timeout cannot pass.
+a source job when available. The optional `delivery` field distinguishes
+`executed`, `joined` and `reused`. The Hub infers a join from overlapping
+work. On older Hubs, a cache hit alone cannot establish whether the work
+overlapped. See [shard measurements](compute-throughput.md). Missing
+required outcomes or a timeout cannot pass.
 
 A divergent terminal outcome blocks the verdict and writes a permanent
 `verification-<origin digest>.blocked` marker alongside local client keys.

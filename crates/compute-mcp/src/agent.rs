@@ -75,7 +75,7 @@ fn deadline(seconds: u64) -> Result<tokio::time::Instant, McpError> {
 }
 fn summary(job: &JobStatusResponse) -> Value {
     let shards:Vec<_>=job.shards.iter().map(|s|json!({"id":s.shard_id,"state":s.state,"attempt":s.attempt,
-        "worker":s.assigned_device_id,"duration_ms":s.duration_ms,"cached":s.cache_hit,"source":s.cached_from_job_id,
+        "worker":s.assigned_device_id,"duration_ms":s.duration_ms,"cached":s.cache_hit,"source":s.cached_from_job_id,"reuse":if s.cache_hit {"matching_action"} else {"no_hit_reported"},
         "output":s.output_digest,"exit_code":s.exit_code})).collect();
     json!({"job_id":job.job_id,"state":job.state,"terminal":is_terminal_job_state(job.state),
         "passed":job.state==JobState::Completed && !shards.is_empty() && job.shards.iter().all(|s|s.state==ShardState::Completed && s.exit_code==Some(0)),
@@ -92,7 +92,6 @@ async fn wait(
         if let Some(v) = verify
             && let Err(e) = validate(v).await
         {
-            backend.cancel_job(id).await?;
             return Err(e);
         }
         let Ok(result) = tokio::time::timeout_at(end, backend.get_job(id)).await else {
@@ -102,13 +101,15 @@ async fn wait(
         if job.job_id != id {
             return Err(invalid("mismatched Hub job ID"));
         }
-        if is_terminal_job_state(job.state) {
-            return Ok(summary(&job));
-        }
         if tokio::time::Instant::now() >= end {
             let mut response = summary(&job);
+            response["passed"] = json!(false);
+            response["terminal"] = json!(false);
             response["timed_out"] = json!(true);
             return Ok(response);
+        }
+        if is_terminal_job_state(job.state) {
+            return Ok(summary(&job));
         }
         tokio::time::sleep_until(end.min(tokio::time::Instant::now() + Duration::from_millis(500)))
             .await;
@@ -198,6 +199,111 @@ fn authenticate(
         .to_string())
 }
 
+fn quarantine_marker(keys: &JobKeyStore, origin: &str) -> Result<PathBuf, McpError> {
+    let root = keys
+        .audit_dir
+        .as_ref()
+        .ok_or_else(|| invalid("deterministic verification requires persistent client storage"))?;
+    std::fs::create_dir_all(root).map_err(|_| invalid("cannot open verification storage"))?;
+    let probe = root.join(format!("verification-{}.probe", uuid::Uuid::new_v4()));
+    quarantine(&probe)?;
+    std::fs::remove_file(probe).map_err(|_| invalid("cannot clear verification storage probe"))?;
+    Ok(root.join(format!("verification-{origin}.blocked")))
+}
+
+fn blocked(marker: &std::path::Path) -> Result<bool, McpError> {
+    match std::fs::symlink_metadata(marker) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(invalid("cannot read verification quarantine")),
+    }
+}
+
+fn quarantine(marker: &std::path::Path) -> Result<(), McpError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x80000000); // FILE_FLAG_WRITE_THROUGH
+    }
+    match options.open(marker) {
+        Ok(file) => {
+            file.sync_all()
+                .map_err(|_| invalid("cannot sync verification quarantine"))?;
+            #[cfg(unix)]
+            std::fs::File::open(
+                marker
+                    .parent()
+                    .ok_or_else(|| invalid("missing storage directory"))?,
+            )
+            .and_then(|d| d.sync_all())
+            .map_err(|_| invalid("cannot sync verification directory"))?;
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(_) => Err(invalid("cannot persist verification quarantine")),
+    }
+}
+
+fn row<'a>(report: &'a Value, entry: &Value) -> Option<&'a Value> {
+    report["shards"]
+        .as_array()?
+        .iter()
+        .find(|s| s["id"] == entry["id"])
+}
+
+fn complete(report: &Value, names: &[Value]) -> bool {
+    report["terminal"] == true
+        && report["shards"]
+            .as_array()
+            .is_some_and(|rows| rows.len() == names.len())
+        && names
+            .iter()
+            .all(|n| row(report, n).is_some_and(|s| s["exit_code"].is_i64()))
+}
+
+fn uncached(report: &Value) -> bool {
+    report["shards"].as_array().is_some_and(|rows| {
+        rows.iter()
+            .all(|s| s["cached"] == false && s["source"].is_null())
+    })
+}
+
+async fn track(
+    keys: &JobKeyStore,
+    v: &Verification,
+    id: &str,
+    digest: &str,
+    origin: &str,
+    persistent: bool,
+) -> Result<String, McpError> {
+    let mut saved = changes::Subscription {
+        authentication: String::new(),
+        job_id: id.into(),
+        request_digest: digest.into(),
+        origin_digest: origin.into(),
+    };
+    let key = keys
+        .get(id)
+        .await
+        .ok_or_else(|| invalid("missing verification key"))?;
+    saved.authentication = authenticate(&key, &v.candidate, &saved)?;
+    if persistent {
+        let root = keys
+            .audit_dir
+            .as_ref()
+            .ok_or_else(|| invalid("persistent job key storage required"))?;
+        let stored = compute_node::client::FileJobKeyStore::new(root)
+            .load_key(id)?
+            .ok_or_else(|| invalid("job key persistence failed"))?;
+        if authenticate(&stored, &v.candidate, &saved)? != saved.authentication {
+            return Err(invalid("persisted job key mismatch"));
+        }
+    }
+    Ok(changes::subscribe(&v.dir, &v.candidate, &saved)?)
+}
+
 async fn verify(
     backend: &dyn McpHubBackend,
     keys: &JobKeyStore,
@@ -268,8 +374,33 @@ async fn verify(
     let mut passed = checks.iter().all(|c| c["passed"] == true);
     let mut remote = Value::Null;
     let mut subscription = None;
+    let mut audit = Value::Null;
+    let deterministic = !shards.is_empty() && shards.iter().all(|s| s["use_action_cache"] == true);
+    let bound_origin = if shards.is_empty() {
+        None
+    } else {
+        Some(origin(backend)?)
+    };
+    let marker = if deterministic {
+        Some(quarantine_marker(
+            keys,
+            bound_origin
+                .as_deref()
+                .ok_or_else(|| invalid("missing verification origin"))?,
+        )?)
+    } else {
+        None
+    };
+    let quarantined = marker.as_deref().map(blocked).transpose()?.unwrap_or(false);
+    if quarantined || !deterministic {
+        for shard in &mut shards {
+            shard["use_action_cache"] = json!(false);
+        }
+    }
     let request_digest = blake3::hash(&serde_json::to_vec(&(
-        "compute-verify-v1",
+        "compute-verify-v3",
+        quarantined,
+        &bound_origin,
         candidate,
         &v.policy,
         v.timeout_secs,
@@ -286,6 +417,9 @@ async fn verify(
         }
         validate(&v).await?;
         let origin_digest = origin(backend)?;
+        if bound_origin.as_ref() != Some(&origin_digest) {
+            return Err(invalid("verification origin changed"));
+        }
         let job_id = if let Some(key) = &v.resume {
             let saved = changes::resume(&v.dir, &v.candidate, key)?;
             if saved.request_digest != request_digest || saved.origin_digest != origin_digest {
@@ -306,22 +440,20 @@ async fn verify(
                 json!({"sync_root":snapshot.path(),"shards":shards,
                 "no_warm_cache":true,"use_action_cache":false,"failure_policy":"continue_on_error"}),
             ).await?;
-            let mut saved = changes::Subscription {
-                authentication: String::new(),
-                job_id: task.job_id.clone(),
-                request_digest: request_digest.clone(),
-                origin_digest,
-            };
-            let Some(key) = keys.get(&task.job_id).await else {
-                backend.cancel_job(&task.job_id).await?;
-                return Err(invalid("missing verification key"));
-            };
-            saved.authentication = authenticate(&key, &v.candidate, &saved)?;
-            match changes::subscribe(&v.dir, &v.candidate, &saved) {
+            match track(
+                keys,
+                &v,
+                &task.job_id,
+                &request_digest,
+                &origin_digest,
+                v.detach || deterministic,
+            )
+            .await
+            {
                 Ok(key) => subscription = Some(key),
                 Err(e) => {
                     backend.cancel_job(&task.job_id).await?;
-                    return Err(e.into());
+                    return Err(e);
                 }
             }
             task.job_id
@@ -331,15 +463,102 @@ async fn verify(
                 json!({"candidate":candidate,"subscription":subscription,"job_id":job_id,"request_digest":request_digest,"pending":true,"passed":false,"advisory":true}),
             );
         }
-        remote = wait(backend, &job_id, end, Some(&v)).await?;
-        passed = remote["passed"] == true
-            && remote["shards"].as_array().is_some_and(|rows| {
-                rows.len() == names.len()
-                    && names
-                        .iter()
-                        .all(|entry| rows.iter().any(|r| r["id"] == entry["id"]))
-            });
+        remote = match wait(backend, &job_id, end, Some(&v)).await {
+            Ok(report) => report,
+            Err(e) => {
+                backend.cancel_job(&job_id).await?;
+                return Err(e);
+            }
+        };
+        passed = remote["passed"] == true && complete(&remote, &names);
+        if !deterministic || quarantined {
+            passed &= uncached(&remote);
+        } else if remote["terminal"] == true && tokio::time::Instant::now() < end {
+            validate(&v).await?;
+            if origin(backend)? != origin_digest {
+                return Err(invalid("verification origin changed"));
+            }
+            for shard in &mut shards {
+                shard["use_action_cache"] = json!(false);
+            }
+            let (fresh, _) = handle_compute_fanout(backend, keys, tasks,
+                json!({"sync_root":snapshot.path(),"shards":shards,
+                "no_warm_cache":true,"use_action_cache":false,"failure_policy":"continue_on_error"}),
+            ).await?;
+            if fresh.job_id == job_id {
+                return Err(invalid("audit requires a distinct job"));
+            }
+            let audit_digest = format!("audit-{request_digest}");
+            let audit_subscription =
+                match track(keys, &v, &fresh.job_id, &audit_digest, &origin_digest, true).await {
+                    Ok(key) => key,
+                    Err(e) => {
+                        backend.cancel_job(&fresh.job_id).await?;
+                        return Err(e);
+                    }
+                };
+            let independent = match wait(backend, &fresh.job_id, end, Some(&v)).await {
+                Ok(report) => report,
+                Err(e) => {
+                    backend.cancel_job(&fresh.job_id).await?;
+                    return Err(e);
+                }
+            };
+            if independent["terminal"] != true {
+                backend.cancel_job(&fresh.job_id).await?;
+            }
+            let comparable = complete(&remote, &names)
+                && complete(&independent, &names)
+                && uncached(&independent);
+            let same = comparable
+                && remote["state"] == independent["state"]
+                && names.iter().all(|entry| {
+                    match (row(&remote, entry), row(&independent, entry)) {
+                        (Some(a), Some(b)) => {
+                            a["state"] == b["state"] && a["exit_code"] == b["exit_code"]
+                        }
+                        _ => false,
+                    }
+                });
+            if independent["terminal"] == true && !same {
+                quarantine(
+                    marker
+                        .as_deref()
+                        .ok_or_else(|| invalid("missing quarantine storage"))?,
+                )?;
+            }
+            passed &= same && independent["passed"] == true;
+            audit = json!({"subscription":audit_subscription,"independent":independent,"matched":same,"comparable":comparable});
+        } else {
+            passed = false;
+        }
+        if origin(backend)? != origin_digest {
+            return Err(invalid("verification origin changed"));
+        }
     }
+    let now_blocked = marker.as_deref().map(blocked).transpose()?.unwrap_or(false);
+    if now_blocked != quarantined {
+        passed = false;
+    }
+    let missing: Vec<_> = names
+        .iter()
+        .filter(|n| {
+            row(&remote, n).is_none_or(|r| r["exit_code"].is_null())
+                || (deterministic
+                    && !quarantined
+                    && row(&audit["independent"], n).is_none_or(|r| r["exit_code"].is_null()))
+        })
+        .map(|n| &n["check"])
+        .collect();
+    let first_failure = names
+        .iter()
+        .find(|n| {
+            [&remote, &audit["independent"]].iter().any(|report| {
+                row(report, n)
+                    .is_some_and(|r| r["exit_code"].as_i64().is_some_and(|code| code != 0))
+            })
+        })
+        .map(|n| &n["check"]);
     let current = validate(&v).await?;
     if current.tree != candidate.tree
         || current.base != candidate.base
@@ -347,14 +566,18 @@ async fn verify(
     {
         return Err(invalid("candidate changed during verification"));
     }
+    let timed_out = tokio::time::Instant::now() >= end;
+    passed &= !timed_out;
     let digest = blake3::hash(&serde_json::to_vec(&(
         &request_digest,
         &checks,
         &remote,
+        &audit,
+        now_blocked,
         passed,
     ))?);
     Ok(
-        json!({"candidate":candidate,"subscription":subscription,"request_digest":request_digest,"evidence_digest":digest.to_hex().as_str(),"local":checks,"policy":names,"remote":remote,"passed":passed,"advisory":true}),
+        json!({"candidate":candidate,"subscription":subscription,"request_digest":request_digest,"evidence_digest":digest.to_hex().as_str(),"local":checks,"policy":names,"remote":remote,"audit":audit,"quarantined":now_blocked,"timed_out":timed_out,"missing_checks":missing,"first_failed_check":first_failure,"passed":passed,"advisory":true}),
     )
 }
 

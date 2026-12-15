@@ -2602,7 +2602,8 @@ mod agent_tools {
     #[tokio::test]
     async fn checkpoint_cancels_only_authenticated_subscriptions_for_the_superseded_tip() {
         let backend = Arc::new(FakeBackend::new());
-        let server = McpServer::new(backend.clone());
+        let store = Workspace::new();
+        let server = McpServer::new(backend.clone()).with_disk_key_store(&store.0);
         let dir = Workspace::new();
         let (id, revision) = pinned_revision(&server, &dir).await;
         let other = pinned(&server, &dir).await;
@@ -2666,6 +2667,59 @@ mod agent_tools {
     }
 
     #[tokio::test]
+    async fn mixed_policy_never_reuses_or_repeats_and_expired_verification_cannot_pass() {
+        let backend = Arc::new(FakeBackend::new());
+        let store = Workspace::new();
+        let server = McpServer::new(backend.clone()).with_disk_key_store(&store.0);
+        let dir = Workspace::new();
+        let candidate = pinned(&server, &dir).await;
+        let mut args = plan(&dir, &candidate);
+        args["policy"]["unit"]["deterministic"] = json!(true);
+        args["timeout_secs"] = json!(1);
+        let result = call(&server, "compute_verify", args.clone())
+            .await
+            .expect("timed out");
+        assert_eq!(result["passed"], false);
+        assert_eq!(result["timed_out"], true);
+        {
+            let mut state = backend.state.lock().expect("state");
+            assert_eq!(state.submitted_count, 1);
+            assert!(
+                state.submitted_reqs.values().all(|req| req
+                    .job
+                    .shards
+                    .iter()
+                    .all(|s| !s.use_action_cache))
+            );
+            let job = state.jobs.values_mut().next().expect("job");
+            job.state = JobState::Completed;
+            for shard in &mut job.shards {
+                shard.state = ShardState::Completed;
+                shard.exit_code = Some(0);
+            }
+            job.shards[0].cache_hit = true;
+        }
+        args["resume"] = result["subscription"].clone();
+        let rejected = call(&server, "compute_verify", args.clone())
+            .await
+            .expect("unexpected cache");
+        assert_eq!(rejected["passed"], false);
+        assert!(rejected["audit"].is_null());
+        let bad = store.0.join("file");
+        fs::write(&bad, "occupied").expect("file");
+        let denied = McpServer::new(backend.clone()).with_disk_key_store(&bad);
+        args["policy"]["lint"]["deterministic"] = json!(true);
+        args.as_object_mut().expect("args").remove("resume");
+        assert!(
+            call(&denied, "compute_verify", args)
+                .await
+                .expect_err("storage")
+                .contains("storage")
+        );
+        assert_eq!(backend.state.lock().expect("state").submitted_count, 1);
+    }
+
+    #[tokio::test]
     async fn detached_verification_recovers_after_restart_and_binds_policy_origin_and_result() {
         let backend = Arc::new(FakeBackend::new());
         let store = Workspace::new();
@@ -2675,6 +2729,14 @@ mod agent_tools {
         let mut args = plan(&dir, &candidate);
         args["detach"] = json!(true);
         args["policy"]["unit"]["deterministic"] = json!(true);
+        args["policy"]["lint"]["deterministic"] = json!(true);
+        let transient = McpServer::new(backend.clone());
+        assert!(
+            call(&transient, "compute_verify", args.clone())
+                .await
+                .expect_err("no persistent storage")
+                .contains("storage")
+        );
         let pending = call(&server, "compute_verify", args.clone())
             .await
             .expect("detach");
@@ -2689,8 +2751,10 @@ mod agent_tools {
             let shards = &state.submitted_reqs[id].job.shards;
             assert!(shards[0].use_action_cache);
             assert!(!shards[0].action_key_hash.is_empty());
-            assert!(!shards[1].use_action_cache);
+            assert!(shards[1].use_action_cache);
             let job = state.jobs.get_mut(id).expect("submitted job");
+            job.shards[0].cache_hit = true;
+            job.shards[0].cached_from_job_id = Some("prior".into());
             job.state = JobState::Completed;
             for shard in &mut job.shards {
                 shard.state = ShardState::Completed;
@@ -2723,13 +2787,19 @@ mod agent_tools {
         let mut other = FakeBackend::new();
         other.state = backend.state.clone();
         other.identity.hub_url = "https://other.invalid".into();
-        let wrong_hub = McpServer::new(Arc::new(other));
+        let wrong_hub = McpServer::new(Arc::new(other)).with_disk_key_store(&store.0);
         assert!(
             call(&wrong_hub, "compute_verify", args.clone())
                 .await
                 .expect_err("changed origin")
                 .contains("origin")
         );
+        backend
+            .state
+            .lock()
+            .expect("state")
+            .bisect_outcomes
+            .insert("check-0".to_owned(), (JobState::Completed, Some(0)));
         let success = call(&fresh, "compute_verify", args.clone())
             .await
             .expect("resume");
@@ -2762,13 +2832,37 @@ mod agent_tools {
             .expect("job")
             .shards[1]
             .exit_code = Some(1);
-        let failed = call(&fresh, "compute_verify", args)
+        let failed = call(&fresh, "compute_verify", args.clone())
             .await
             .expect("changed evidence");
         assert_eq!(failed["passed"], false);
         assert_eq!(failed["request_digest"], success["request_digest"]);
         assert_ne!(failed["evidence_digest"], success["evidence_digest"]);
-        assert_eq!(backend.state.lock().expect("state").submitted_count, 1);
+        assert_eq!(success["remote"]["shards"][0]["source"], "prior");
+        assert_eq!(success["audit"]["matched"], true);
+        assert_eq!(failed["audit"]["matched"], false);
+        assert_eq!(failed["audit"]["independent"]["passed"], true);
+        assert_eq!(failed["quarantined"], true);
+        assert_eq!(failed["first_failed_check"], "lint");
+        let restarted = McpServer::new(backend.clone()).with_disk_key_store(&store.0);
+        assert!(
+            call(&restarted, "compute_verify", args.clone())
+                .await
+                .is_err()
+        );
+        args.as_object_mut().expect("args").remove("resume");
+        let recovery = call(&restarted, "compute_verify", args)
+            .await
+            .expect("uncached recovery");
+        assert_eq!(recovery["passed"], true);
+        assert_eq!(recovery["quarantined"], true);
+        let state = backend.state.lock().expect("state");
+        assert_eq!(state.submitted_count, 4);
+        for (job, req) in &state.submitted_reqs {
+            if job != id {
+                assert!(req.job.shards.iter().all(|s| !s.use_action_cache));
+            }
+        }
     }
 
     #[tokio::test]

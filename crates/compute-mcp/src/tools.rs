@@ -63,6 +63,7 @@ pub const DEFAULT_POLL_INTERVAL_MS: u64 = 2_000;
 pub struct JobKeyStore {
     keys: Arc<RwLock<HashMap<String, JobKey>>>,
     disk: Option<FileJobKeyStore>,
+    pub(crate) audit_dir: Option<std::path::PathBuf>,
 }
 
 impl fmt::Debug for JobKeyStore {
@@ -77,6 +78,7 @@ impl JobKeyStore {
         Self {
             keys: Arc::new(RwLock::new(HashMap::new())),
             disk: Some(FileJobKeyStore::new(dir.as_ref())),
+            audit_dir: Some(dir.as_ref().to_owned()),
         }
     }
 

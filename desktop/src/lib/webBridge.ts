@@ -448,6 +448,8 @@ export function createWebBridge(deps: WebBridgeDeps): ComputeBridge {
     // The web session holds only a Hub token and no device keys, so it can't verify approval
     // chains or sign approvals; Settings hides device approval in web mode.
     listAccountDevices: async () => desktopRequired("listing devices verified by local device keys"),
+    requestApprovalEmail: async () => desktopRequired("requesting a device approval email"),
+    verifyApprovalEmail: async () => desktopRequired("verifying a device approval email"),
     getDeviceApprovalStatus: async () =>
       desktopRequired("checking device approval with local device keys"),
     acceptDeviceApproval: async () => desktopRequired("approving a device with local device keys"),

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ComputeBridge } from "../lib/bridge";
 import type { AccountDeviceView, ApproverView, DeviceStatusView } from "../lib/types";
+import { ApprovalEmail } from "./ApprovalEmail";
 import { Icon } from "./Icon";
 
 /** How often an approval this device started is checked while the new device joins. */
@@ -182,6 +183,9 @@ export function DeviceApprovalPanel({
               Compare all six digits on both screens. Only if they match, confirm on the trusted device
               (They match in Orbyn Account), then select Check again and Codes match here.
             </p>
+          )}
+          {status.phase === "no_request" && status.state === "pending" && (
+            <ApprovalEmail key={status.device_id} api={bridgeApi} deviceId={status.device_id} />
           )}
           {errorLine}
         </div>

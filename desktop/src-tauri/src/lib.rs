@@ -1265,6 +1265,26 @@ async fn list_account_devices() -> Result<AccountDevicesView, String> {
 }
 
 #[tauri::command]
+async fn request_approval_email(
+    device_id: String,
+    method: approval::ops::email::MethodChoice,
+) -> Result<(), String> {
+    approval::ops::email::request(&default_config_dir(), &device_id, method)
+        .await
+        .map_err(|_| "Could not send the email.".to_owned())
+}
+
+#[tauri::command]
+async fn verify_approval_email(
+    device_id: String,
+    code: String,
+) -> Result<approval::ops::email::LimitedStatus, String> {
+    approval::ops::email::verify(&default_config_dir(), &device_id, &code)
+        .await
+        .map_err(|_| "Could not verify the code.".to_owned())
+}
+
+#[tauri::command]
 async fn get_device_approval_status() -> Result<DeviceStatusView, String> {
     approval::device_approval_status(&default_config_dir())
         .await
@@ -1825,6 +1845,8 @@ pub fn run() {
             sign_out_account,
             create_pairing_code,
             list_account_devices,
+            request_approval_email,
+            verify_approval_email,
             get_device_approval_status,
             accept_device_approval,
             reject_device_approval,

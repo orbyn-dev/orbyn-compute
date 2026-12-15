@@ -64,6 +64,8 @@ export interface ComputeBridge {
   signOutAccount: (forgetKeys?: boolean) => Promise<string | null>;
   createPairingCode: (suggestedName?: string, accountEmail?: string) => Promise<CreatePairingCodeResponse>;
   listAccountDevices: () => Promise<AccountDevicesView>;
+  requestApprovalEmail: (deviceId: string, method: "link" | "code") => Promise<void>;
+  verifyApprovalEmail: (deviceId: string, code: string) => Promise<{ email: string; trusted_devices: number }>;
   getDeviceApprovalStatus: () => Promise<DeviceStatusView>;
   acceptDeviceApproval: () => Promise<DeviceStatusView>;
   rejectDeviceApproval: () => Promise<void>;
@@ -784,6 +786,8 @@ export function previewBridge(): ComputeBridge {
       this_device_trusted: true,
       devices: structuredClone(demoDevices),
     }),
+    requestApprovalEmail: async () => { throw new Error("Desktop required"); },
+    verifyApprovalEmail: async () => { throw new Error("Desktop required"); },
     getDeviceApprovalStatus: async () => ({
       device_id: "dev_demo_mac",
       device_name: "mac-studio",
@@ -1403,6 +1407,14 @@ export const bridge: ComputeBridge = {
     isTauriRuntime()
       ? invoke<AccountDevicesView>("list_account_devices")
       : activeNonTauriBridge().listAccountDevices(),
+  requestApprovalEmail: (deviceId, method) =>
+    isTauriRuntime()
+      ? invoke<void>("request_approval_email", { deviceId, method })
+      : activeNonTauriBridge().requestApprovalEmail(deviceId, method),
+  verifyApprovalEmail: (deviceId, code) =>
+    isTauriRuntime()
+      ? invoke<{ email: string; trusted_devices: number }>("verify_approval_email", { deviceId, code })
+      : activeNonTauriBridge().verifyApprovalEmail(deviceId, code),
   getDeviceApprovalStatus: () =>
     isTauriRuntime()
       ? invoke<DeviceStatusView>("get_device_approval_status")

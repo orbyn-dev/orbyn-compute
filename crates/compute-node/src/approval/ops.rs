@@ -25,6 +25,8 @@ use crate::client_ops::run_blocking_io;
 use crate::error::NodeError;
 use crate::platform::current_os;
 
+pub mod email;
+
 const JOIN_FILE: &str = "approval-join.json";
 
 fn now_secs() -> i64 {

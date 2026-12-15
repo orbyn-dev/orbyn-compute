@@ -233,6 +233,8 @@ The web principal can only read `GET /v1/queue`, `GET /v1/jobs`, `GET /v1/jobs/{
 
 ### Device approval (SAS)
 
+Before a trusted device starts approval, desktop Settings → Account can request a link or an eight-digit status code. Native commands use the pending Engine session, check its identity before returning and accept only the production, staging or local Engine. The link points to Devices in Account. The status code returns only the email address and trusted device count, held in the current panel. Neither email option grants trust, changes the local trust store or unlocks encrypted data. The six-digit approval below remains required.
+
 Every device after the first signs in `pending` (`orbyn-core/src/accounts/login.rs`) and becomes `trusted` only when a trusted device approves it with `orbyn-engine`'s two-way SAS (`/v1/devices/approvals/*`). `compute-node::approval` implements the device side byte for byte, ported from `orbyn-auth-client` and `orbyn-client/src/{pairing,trust}.rs`, with no engine crate dependency:
 
 - **Steps:** the approver commits to a nonce, the new device sends its nonce, the approver checks the server shows the keys it started with and reveals, both show `SAS = 6 digits of SHA-256(orbyn/approval-sas/v1[/described] ‖ pairing ‖ r_A ‖ r_D)`, the approver signs `orbyn/device-approval/v3` over the pairing, the new device's name/platform/app and the hash of a format-3 endorsement (`orbyn/approval-endorsement/v3`), and the new device checks all of it before it sends the code. Compute vouches for no protection setting (sequence 0).

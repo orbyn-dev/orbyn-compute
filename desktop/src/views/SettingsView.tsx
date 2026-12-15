@@ -646,7 +646,7 @@ export function SettingsView({
               </div>
 
               {auth?.logged_in && !webMode && canWriteLocal && (
-                <DeviceApprovalPanel bridgeApi={bridgeApi} onTrusted={onRefreshDaemon} />
+                <DeviceApprovalPanel key={JSON.stringify([auth.account_id, auth.device_id, auth.engine_url])} bridgeApi={bridgeApi} onTrusted={onRefreshDaemon} />
               )}
               {auth?.logged_in && webMode && (
                 <p className="inline-note">Approve new devices in the desktop app or CLI.</p>

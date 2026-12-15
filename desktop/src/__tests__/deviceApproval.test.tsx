@@ -65,6 +65,46 @@ describe("DeviceApprovalPanel", () => {
     expect(api.getDeviceApprovalStatus).toHaveBeenCalledTimes(2);
   });
 
+  it("sends a help link with a cooldown and keeps the device pending", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const api = makeMockBridge();
+    vi.mocked(api.getDeviceApprovalStatus).mockResolvedValue(pendingStatus());
+    render(<DeviceApprovalPanel bridgeApi={api} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Email approval link" }));
+    expect(api.requestApprovalEmail).toHaveBeenCalledWith(pendingDevice.id, "link");
+    expect(await screen.findByRole("status")).toHaveTextContent("confirm on both screens");
+    expect(screen.getByText("Email status code")).toBeDisabled();
+    await act(async () => vi.advanceTimersByTimeAsync(60_000));
+    expect(screen.getByText("Email status code")).toBeEnabled();
+    expect(api.acceptDeviceApproval).not.toHaveBeenCalled();
+  });
+
+  it("accepts only eight email digits and never treats status as device approval", async () => {
+    const api = makeMockBridge();
+    vi.mocked(api.getDeviceApprovalStatus).mockResolvedValue(pendingStatus());
+    vi.mocked(api.verifyApprovalEmail).mockRejectedValueOnce(new Error("private error detail"));
+    const trusted = vi.fn();
+    render(<DeviceApprovalPanel bridgeApi={api} onTrusted={trusted} />);
+    await userEvent.click(await screen.findByText("Email status code"));
+    expect(api.requestApprovalEmail).toHaveBeenCalledWith(pendingDevice.id, "code");
+    const input = await screen.findByLabelText("Eight-digit email code");
+    await userEvent.type(input, "001234");
+    const check = screen.getByText("Check account status");
+    expect(check).toBeDisabled();
+    await userEvent.type(input, "56");
+    await userEvent.click(check);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn’t verify");
+    expect(screen.queryByText(/private error detail/)).not.toBeInTheDocument();
+    expect(input).toHaveValue("");
+    await userEvent.type(input, "00123456");
+    await userEvent.click(check);
+    expect(api.verifyApprovalEmail).toHaveBeenCalledWith(pendingDevice.id, "00123456");
+    expect(await screen.findByRole("status")).toHaveTextContent("Trusted devices: 2");
+    expect(screen.getByText("Pending")).toBeInTheDocument();
+    expect(api.acceptDeviceApproval).not.toHaveBeenCalled();
+    expect(trusted).not.toHaveBeenCalled();
+  });
+
   it("finishes on the new device once the trusted device confirmed", async () => {
     const api = makeMockBridge();
     const onTrusted = vi.fn(async () => undefined);
@@ -205,6 +245,24 @@ describe("SettingsView device approval", () => {
     const api = makeMockBridge();
     render(<SettingsView {...props} daemon={makeDaemonStatus()} bridgeApi={api} />);
     expect(await screen.findByText("Pending Devices")).toBeInTheDocument();
+  });
+
+  it("discards late email verification after the signed-in account changes", async () => {
+    const api = makeMockBridge();
+    vi.mocked(api.getDeviceApprovalStatus).mockResolvedValue(pendingStatus());
+    let resolve!: (status: {email: string; trusted_devices: number}) => void;
+    vi.mocked(api.verifyApprovalEmail).mockImplementation(() => new Promise((done) => { resolve = done; }));
+    const daemon = makeDaemonStatus();
+    const view = render(<SettingsView {...props} daemon={daemon} bridgeApi={api} />);
+    await userEvent.click(await screen.findByText("Email status code"));
+    await userEvent.type(await screen.findByLabelText("Eight-digit email code"), "12345678");
+    await userEvent.click(screen.getByText("Check account status"));
+    view.rerender(<SettingsView {...props} daemon={{ ...daemon, auth: { ...daemon.auth, account_id: "other" } }} bridgeApi={api} />);
+    await act(async () => resolve({email: "old@example.com", trusted_devices: 3}));
+    expect(screen.queryByText(/old@example.com/)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Eight-digit email code")).not.toBeInTheDocument();
+    view.rerender(<SettingsView {...props} daemon={{ ...daemon, auth: { ...daemon.auth, logged_in: false } }} bridgeApi={api} />);
+    expect(screen.queryByText("Email status code")).not.toBeInTheDocument();
   });
 
   it("hides approval in the web dashboard, which can't sign", async () => {

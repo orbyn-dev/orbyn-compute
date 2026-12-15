@@ -1452,6 +1452,22 @@ where
     Ok(jobs)
 }
 
+/// Overview needs only recent state transitions. Keep the same local
+/// key boundary as Jobs while fetching a single page of account summaries.
+#[tauri::command]
+async fn list_tracked_summaries() -> Result<Vec<compute_contracts::JobSummaryView>, String> {
+    let cfg = default_config_dir();
+    let hub = load_hub_client(&cfg)?;
+    let policy = load_local_policy(&cfg, &default_data_dir());
+    let ids = scan_saved_job_ids(Path::new(&policy.data_dir));
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut page = hub.list_jobs(Some(50)).await.map_err(|e| e.to_string())?;
+    page.jobs.retain(|job| ids.contains(&job.job_id));
+    Ok(page.jobs)
+}
+
 #[tauri::command]
 async fn list_tracked_jobs() -> Result<Vec<JobStatusResponse>, String> {
     let cfg = default_config_dir();
@@ -1864,6 +1880,7 @@ pub fn run() {
             remote_control_node,
             remote_update_budget,
             list_tracked_jobs,
+            list_tracked_summaries,
             get_job_status,
             get_job_logs,
             cancel_job,

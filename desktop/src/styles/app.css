@@ -2464,3 +2464,19 @@ select.field.priority-select {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+.overview .card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--sp-12);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.overview .kv { width: 100%; }
+.overview .mono { white-space: normal; overflow-wrap: anywhere; }
+.overview .overview-failure { border-inline-start: 3px solid var(--red); }
+@media (max-width: 720px) {
+  .overview .grid2 { grid-template-columns: minmax(0, 1fr); }
+  .overview .kv { flex-wrap: wrap; }
+}

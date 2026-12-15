@@ -43,6 +43,12 @@ Source: `desktop/src-tauri/src/lib.rs`, `desktop/src/App.tsx`, `desktop/src/styl
 
 ## 3. Views & Component Inventory
 
+### Overview and scoped dashboard
+
+The [Compute journey](https://github.com/orbyn-dev/orbyn-designs/blob/main/briefs/compute-journey.md) maps to `OverviewView` and `DashboardView`. Overview opens first. Queue counts and recent work refresh independently of navigation. An em dash means unavailable telemetry. Select a failure or running job to open that job in Jobs. A connected client can use existing workers while sharing remains off.
+
+The read-only dashboard offers Overview, Fleet, Jobs and Leave dashboard. Fleet groups role and status counts. Jobs exposes shard progress. Desktop holds the machine settings, evidence and control surfaces. Expiry or denied access returns to Connect and clears protected content.
+
 ### `FleetView` (`desktop/src/views/FleetView.tsx`)
 
 - **Top KPI row (`.grid4`):** 4 summary `.stat` cards (`Registered Nodes`, `Ready`, `Free / Max CPU`, `Free / Max RAM`).

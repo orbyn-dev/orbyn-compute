@@ -1,9 +1,12 @@
 import { webcrypto, createHash } from "node:crypto";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { App } from "../App";
 import { bridge } from "../lib/bridge";
 import { acceptDashboardCallback, dashboard, leaveDashboard, resetWebHubSessionForTests } from "../lib/webBridge";
 import { finishLogin, loginUrl } from "../lib/webLogin";
+import { OverviewView } from "../views/OverviewView";
+import { makeDaemonStatus } from "./fixtures";
 import { DashboardView } from "../views/DashboardView";
 
 const origin = "https://compute-staging.orbyn.dev";
@@ -116,6 +119,39 @@ describe("Compute web sign-in", () => {
     expect(await screen.findByText(/153 ms/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Cancel Job|Pause Queue|Run Job/ })).toBeNull();
     leaveDashboard();
+    expect((await bridge.getDaemonStatus()).auth.logged_in).toBe(false);
+  });
+
+  it("limits the overview to dashboard reads and removes protected data on denial", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json(grant)).mockResolvedValueOnce(Response.json(queue))
+      .mockResolvedValueOnce(Response.json(queue))
+      .mockResolvedValueOnce(Response.json({ jobs: [{ job_id: "job_private", kind: "single", state: "running" }] }));
+    await acceptDashboardCallback(await callback(), sessionStorage, vi.fn());
+    render(<App bridgeApi={bridge} runtimeMode="web" />);
+    await screen.findByText("job_private");
+    expect(screen.queryByRole("button", { name: /Settings|Run Job|This Machine|Quick jump/ })).toBeNull();
+    expect(screen.getByText("Leave dashboard")).toBeInTheDocument();
+    expect(screen.getByText("Free slots").parentElement).toHaveTextContent("2");
+    vi.mocked(fetch).mockResolvedValueOnce(new Response("", { status: 403 }));
+    await act(async () => { await expect(dashboard.queue()).rejects.toThrow(); });
+    expect(screen.queryByText("job_private")).toBeNull();
+    expect(await screen.findByText(/Dashboard access ended/)).toBeInTheDocument();
+  });
+
+  it("handles synchronous expiry before either dashboard read can start", async () => {
+    render(<OverviewView daemon={makeDaemonStatus()} api={bridge} delegated web
+      navigate={vi.fn()} openJob={vi.fn()} connect={vi.fn()} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Some activity is unavailable");
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("clears a denied dashboard even if reading the 403 body fails", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json(grant)).mockResolvedValueOnce(Response.json(queue));
+    await acceptDashboardCallback(await callback(), sessionStorage, vi.fn());
+    const denied = new Response("", { status: 403 });
+    vi.spyOn(denied, "text").mockRejectedValue(new Error("body lost"));
+    vi.mocked(fetch).mockResolvedValueOnce(denied);
+    await expect(dashboard.queue()).rejects.toThrow();
     expect((await bridge.getDaemonStatus()).auth.logged_in).toBe(false);
   });
 

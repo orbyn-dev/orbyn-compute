@@ -107,6 +107,7 @@ function isTerminalJob(state: JobStatusResponse["state"]): boolean {
 export function JobsView({
   daemon,
   bridgeApi = bridge,
+  initialJob = null,
   openRunModalSignal = 0,
   runtimeMode,
   onConnectHub,
@@ -115,6 +116,7 @@ export function JobsView({
 }: {
   daemon: DaemonStatusView | null;
   bridgeApi?: ComputeBridge;
+  initialJob?: string | null;
   openRunModalSignal?: number;
   runtimeMode?: RuntimeMode;
   onConnectHub?: () => void;
@@ -128,7 +130,7 @@ export function JobsView({
   const [queueStatus, setQueueStatus] = useState<QueueStatusResponse | null>(null);
   const [queueBusy, setQueueBusy] = useState(false);
   const [priorityBusy, setPriorityBusy] = useState(false);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(initialJob);
   const [lookupId, setLookupId] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -729,6 +731,7 @@ export function JobsView({
                     <button
                       key={job.job_id}
                       type="button"
+                      aria-pressed={selectedId === job.job_id}
                       className={`job-item ${selectedId === job.job_id ? "on" : ""}`}
                       onClick={() => setSelectedId(job.job_id)}
                     >

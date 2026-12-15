@@ -20,13 +20,14 @@ import {
 } from "./lib/theme";
 import type { DaemonStatusView, RuntimeMode } from "./lib/types";
 import { onWebSignOut } from "./lib/webBridge";
+import { OverviewView } from "./views/OverviewView";
 import { DashboardView } from "./views/DashboardView";
 import { FleetView } from "./views/FleetView";
 import { JobsView } from "./views/JobsView";
 import { MachineView } from "./views/MachineView";
 import { SettingsView, type SettingsSection } from "./views/SettingsView";
 
-export type NavTab = "fleet" | "machine" | "jobs" | "settings";
+export type NavTab = "overview" | "fleet" | "machine" | "jobs" | "settings";
 
 export const SIDEBAR_WIDTH_KEY = "orbyn-compute-sidebar-width";
 export const SIDEBAR_DEFAULT_WIDTH = 224;
@@ -42,6 +43,7 @@ function readIsNarrowViewport(): boolean {
 }
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: IconName }> = [
+  { id: "overview", label: "Overview", icon: "activity" },
   { id: "fleet", label: "Fleet", icon: "cpu" },
   { id: "machine", label: "This Machine", icon: "laptop" },
   { id: "jobs", label: "Jobs & Logs", icon: "term" },
@@ -105,12 +107,15 @@ export function App({
   const effectiveMode: RuntimeMode =
     runtimeMode ?? (bridgeApi === bridge ? getRuntimeMode() : "desktop");
   const webMode = effectiveMode === "web";
-  const [tab, setTab] = useState<NavTab>(() => (webMode ? "fleet" : "machine"));
+  const [tab, setTab] = useState<NavTab>("overview");
+  const [requestedJob, setRequestedJob] = useState<string | null>(null);
+  const [dashboardEnded, setDashboardEnded] = useState(false);
   const [settingsNavRequest, setSettingsNavRequest] = useState<{
     section: SettingsSection;
     nonce: number;
   }>({ section: "account", nonce: 0 });
   const [daemon, setDaemon] = useState<DaemonStatusView | null>(null);
+  const delegated = webMode && daemon?.webScope === "compute:read";
   const [daemonError, setDaemonError] = useState<string | null>(null);
   const [themeChoice, setThemeChoice] = useState<ThemeChoice>(() => readStoredChoice());
   const [darkTheme, setDarkThemeState] = useState<DarkTheme>(() => readDarkTheme());
@@ -152,13 +157,18 @@ export function App({
   useLayoutEffect(() => {
     const sheet = sheetRef.current;
     if (!sheet) return;
+    const heading = sheet.querySelector("h1");
+    if (heading) {
+      heading.tabIndex = -1;
+      heading.focus({ preventScroll: true });
+    }
     resetScrollTop(sheet);
     for (const scroller of sheet.querySelectorAll(
       ":scope > .pad, :scope > .split > .l, :scope > .split > .r",
     )) {
       resetScrollTop(scroller);
     }
-  }, [tab]);
+  }, [tab, daemon?.auth.account_id, daemon?.auth.device_id, daemon?.auth.hub_url]);
 
   useEffect(() => {
     const timers = toastTimersRef.current;
@@ -342,7 +352,7 @@ export function App({
         (e.metaKey || e.ctrlKey) &&
         !e.shiftKey &&
         !e.altKey &&
-        e.key.toLowerCase() === "k"
+        !delegated && e.key.toLowerCase() === "k"
       ) {
         e.preventDefault();
         if (narrowViewport) {
@@ -366,7 +376,7 @@ export function App({
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [closeMobileDrawer, narrowViewport, paletteOpen, sidebarHidden, toggleSidebar]);
+  }, [closeMobileDrawer, delegated, narrowViewport, paletteOpen, sidebarHidden, toggleSidebar]);
 
   const handleThemeChange = (choice: ThemeChoice) => {
     chooseTheme(choice);
@@ -436,12 +446,24 @@ export function App({
   const canControlNode = Boolean(
     daemon && daemon.running && daemon.role !== "client" && daemon.status !== "revoked",
   );
-  const delegated = webMode && daemon?.webScope === "compute:read";
   const loggedIn = Boolean(daemon?.auth.logged_in) && !delegated;
 
   useEffect(() => {
-    if (webMode) return onWebSignOut(() => void refreshDaemon(true));
-  }, [webMode, refreshDaemon]);
+    if (webMode) return onWebSignOut(() => {
+      if (delegated) {
+        setDaemon(null);
+        setTab("overview");
+        setRequestedJob(null);
+        setDashboardEnded(true);
+      }
+      void refreshDaemon(true);
+    });
+  }, [webMode, delegated, refreshDaemon]);
+  useEffect(() => {
+    if (tab !== "jobs") setRequestedJob(null);
+    if (daemon?.auth.logged_in) setDashboardEnded(false);
+    if (delegated) setPaletteOpen(false);
+  }, [tab, daemon?.auth.logged_in, delegated]);
 
   const handleNotificationsChange = useCallback((enabled: boolean) => {
     writeNotificationsEnabled(enabled);
@@ -635,7 +657,7 @@ export function App({
       )}
 
       <aside className="side" aria-label="Primary navigation">
-        <button
+        {!delegated && <button
           type="button"
           className="search"
           aria-label="Quick jump"
@@ -644,7 +666,7 @@ export function App({
           <Icon name="search" size={13} />
           <span>Quick jump</span>
           <kbd>⌘K</kbd>
-        </button>
+        </button>}
 
         <nav className="side-nav">
           <div className="grp">Compute</div>
@@ -662,7 +684,7 @@ export function App({
                 }}
               >
                 <Icon name={item.icon} />
-                <span className="lbl">{item.label}</span>
+                <span className="lbl">{delegated && item.id === "jobs" ? "Jobs" : item.label}</span>
                 {item.id === "machine" && daemon && (
                   <span className="nav-right">
                     {activeLeaseCount > 0 && <span className="n">{activeLeaseCount}</span>}
@@ -675,7 +697,9 @@ export function App({
               </button>
             );
           })}
-          <button
+          {delegated ? <button className="nav bottom" onClick={() => void bridgeApi.signOutAccount(false)}>
+            <Icon name="user" />Leave dashboard
+          </button> : <button
             type="button"
             className={`nav bottom ${tab === SETTINGS_ITEM.id ? "on" : ""}`}
             aria-current={tab === SETTINGS_ITEM.id ? "page" : undefined}
@@ -686,7 +710,7 @@ export function App({
           >
             <Icon name={SETTINGS_ITEM.icon} />
             <span className="lbl">{SETTINGS_ITEM.label}</span>
-          </button>
+          </button>}
         </nav>
       </aside>
 
@@ -747,7 +771,14 @@ export function App({
         {webMode && loginFailed && !daemon?.auth.logged_in && (
           <p className="ask error" role="alert">Sign-in was cancelled or expired. Start again from Compute.</p>
         )}
-        {delegated && (tab === "fleet" || tab === "jobs") && <DashboardView tab={tab} key={tab} />}
+        {dashboardEnded && !daemon?.auth.logged_in && <p className="ask" role="status">Dashboard access ended. Sign in again to continue.</p>}
+        {(tab === "overview" || (delegated && tab === "settings")) && <OverviewView
+          key={JSON.stringify([daemon?.auth.account_id, daemon?.auth.device_id, daemon?.auth.hub_url, Boolean(delegated)])}
+          daemon={daemon} api={bridgeApi} web={webMode} delegated={delegated}
+          connect={openAccountSettings} navigate={setTab}
+          openJob={(id) => { setRequestedJob(id); setTab("jobs"); }}
+        />}
+        {delegated && (tab === "fleet" || tab === "jobs") && <DashboardView tab={tab} key={tab} initialJob={requestedJob} />}
         {!delegated && tab === "fleet" && (
           <FleetView
             daemon={daemon}
@@ -763,12 +794,14 @@ export function App({
           <JobsView
             daemon={daemon}
             bridgeApi={bridgeApi}
+            key={requestedJob}
+            initialJob={requestedJob}
             openRunModalSignal={runJobSignal}
             runtimeMode={effectiveMode}
             onConnectHub={openAccountSettings}
           />
         )}
-        {tab === "settings" && (
+        {!delegated && tab === "settings" && (
           <SettingsView
             daemon={daemon}
             themeChoice={themeChoice}
@@ -807,7 +840,7 @@ export function App({
         </div>
       )}
 
-      <CommandPalette
+      {!delegated && <CommandPalette
         open={paletteOpen}
         onClose={handleClosePalette}
         bridgeApi={bridgeApi}
@@ -818,13 +851,16 @@ export function App({
         sidebarHidden={sidebarHidden}
         themeChoice={themeChoice}
         onThemeChange={handleThemeChange}
-        onNavigateTab={setTab}
+        onNavigateTab={(target, jobId) => {
+          setRequestedJob(jobId ?? null);
+          setTab(target);
+        }}
         onNavigateSettingsSection={handleNavigateSettingsSection}
         onToggleSidebar={toggleSidebar}
         onRefreshDaemon={handleRefreshDaemon}
         onRunEncryptedJob={handleRunEncryptedJob}
         onControlLocalNode={handleControlLocalNode}
-      />
+      />}
     </div>
   );
 }

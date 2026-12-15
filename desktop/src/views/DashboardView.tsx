@@ -8,11 +8,19 @@ function Shards({ id }: { id: string }) {
   const [failed, setFailed] = useState(false);
   useEffect(() => {
     let live = true;
-    void dashboard.job(id).then(
-      (result) => { if (live) setShards(result.shards); },
-      () => { if (live) setFailed(true); },
-    );
-    return () => { live = false; };
+    let timer: ReturnType<typeof setTimeout>;
+    async function poll() {
+      try {
+        const result = await dashboard.job(id);
+        if (live) { setShards(result.shards); setFailed(false); }
+      } catch {
+        if (live) setFailed(true);
+      } finally {
+        if (live) timer = setTimeout(() => void poll(), 5000);
+      }
+    }
+    void poll();
+    return () => { live = false; clearTimeout(timer); };
   }, [id]);
   if (failed) return <p role="alert">Could not load job details.</p>;
   if (!shards) return <p role="status">Loading shards…</p>;
@@ -30,11 +38,11 @@ function Shards({ id }: { id: string }) {
 }
 
 // A delegated response has no device identifiers, budgets, key material or encrypted manifests.
-export function DashboardView({ tab }: { tab: "fleet" | "jobs" }) {
+export function DashboardView({ tab, initialJob = null }: { tab: "fleet" | "jobs"; initialJob?: string | null }) {
   const [nodes, setNodes] = useState<FleetSummary[]>([]);
   const [jobs, setJobs] = useState<JobSummary[]>([]);
   const [queue, setQueue] = useState<QueueStatusResponse | null>(null);
-  const [selected, setSelected] = useState<string | null>(null);
+  const [selected, setSelected] = useState<string | null>(initialJob);
   const [failed, setFailed] = useState(false);
   const [refresh, setRefresh] = useState(0);
   useEffect(() => {
@@ -59,6 +67,11 @@ export function DashboardView({ tab }: { tab: "fleet" | "jobs" }) {
     void load();
     return () => { live = false; clearTimeout(timer); };
   }, [tab, refresh]);
+  const counts = new Map<string, FleetSummary & { count: number }>();
+  for (const node of nodes) {
+    const key = node.role + "/" + node.status;
+    counts.set(key, { role: node.role, status: node.status, count: (counts.get(key)?.count ?? 0) + 1 });
+  }
   return (
     <>
       <div className="ph">
@@ -69,6 +82,7 @@ export function DashboardView({ tab }: { tab: "fleet" | "jobs" }) {
         </div>
       </div>
       <div className="pad">
+        <p className="t3">Open Compute desktop for machine details, logs and verification evidence.</p>
         {failed && <p role="alert">Unable to refresh the dashboard. Retrying…</p>}
         {!queue && !failed && <p role="status">Loading dashboard…</p>}
         {queue && <>
@@ -82,8 +96,8 @@ export function DashboardView({ tab }: { tab: "fleet" | "jobs" }) {
             <div className="card">
               <h3>Registered nodes</h3>
               {!nodes.length && <p>No registered nodes.</p>}
-              {nodes.map((node, index) => (
-                <div className="kv" key={index}><span>{statusLabel(node.role)}</span><b>{statusLabel(node.status)}</b></div>
+              {Array.from(counts, ([key, node]) => (
+                <div className="kv" key={key}><span>{statusLabel(node.role)}</span><b>{statusLabel(node.status)}</b><span>{node.count}</span></div>
               ))}
             </div>
           ) : (

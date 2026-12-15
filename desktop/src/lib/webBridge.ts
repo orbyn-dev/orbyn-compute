@@ -277,8 +277,8 @@ async function hubFetchRaw(
       referrerPolicy: "no-referrer",
       signal: controller.signal,
     });
+    if ((resp.status === 401 || resp.status === 403) && activeSession === session && activeSession?.expiresAt) clearWebSession();
     const text = await resp.text();
-    if (resp.status === 401 && activeSession === session && activeSession?.expiresAt) clearWebSession();
     if (!resp.ok) {
       throw new Error(extractErrorMessage(text, resp.status));
     }

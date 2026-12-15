@@ -1,3 +1,4 @@
+import { AccountLogin } from "../components/AccountLogin";
 import { ExecutionSummary, executionLabel } from "../components/ExecutionSummary";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../components/Icon";
@@ -654,6 +655,7 @@ export function JobsView({
       {!loggedIn ? (
         <div className="empty">
           <h3>{webMode ? "Connect to manage jobs" : "Sign in to view jobs"}</h3>
+          {webMode && <AccountLogin />}
           {onConnectHub && (
             <button type="button" className="btn" onClick={onConnectHub}>
               {webMode ? "Connect" : "Sign In"}

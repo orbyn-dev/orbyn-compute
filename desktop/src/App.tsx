@@ -19,6 +19,8 @@ import {
   type ThemeChoice,
 } from "./lib/theme";
 import type { DaemonStatusView, RuntimeMode } from "./lib/types";
+import { onWebSignOut } from "./lib/webBridge";
+import { DashboardView } from "./views/DashboardView";
 import { FleetView } from "./views/FleetView";
 import { JobsView } from "./views/JobsView";
 import { MachineView } from "./views/MachineView";
@@ -94,7 +96,9 @@ function resetScrollTop(el: Element | null): void {
 export function App({
   bridgeApi = bridge,
   runtimeMode,
+  loginFailed = false,
 }: {
+  loginFailed?: boolean;
   bridgeApi?: ComputeBridge;
   runtimeMode?: RuntimeMode;
 }) {
@@ -432,7 +436,12 @@ export function App({
   const canControlNode = Boolean(
     daemon && daemon.running && daemon.role !== "client" && daemon.status !== "revoked",
   );
-  const loggedIn = Boolean(daemon?.auth.logged_in);
+  const delegated = webMode && daemon?.webScope === "compute:read";
+  const loggedIn = Boolean(daemon?.auth.logged_in) && !delegated;
+
+  useEffect(() => {
+    if (webMode) return onWebSignOut(() => void refreshDaemon(true));
+  }, [webMode, refreshDaemon]);
 
   const handleNotificationsChange = useCallback((enabled: boolean) => {
     writeNotificationsEnabled(enabled);
@@ -735,7 +744,11 @@ export function App({
           </div>
         )}
 
-        {tab === "fleet" && (
+        {webMode && loginFailed && !daemon?.auth.logged_in && (
+          <p className="ask error" role="alert">Sign-in was cancelled or expired. Start again from Compute.</p>
+        )}
+        {delegated && (tab === "fleet" || tab === "jobs") && <DashboardView tab={tab} key={tab} />}
+        {!delegated && tab === "fleet" && (
           <FleetView
             daemon={daemon}
             bridgeApi={bridgeApi}
@@ -746,7 +759,7 @@ export function App({
         {!webMode && tab === "machine" && (
           <MachineView daemon={daemon} onDaemonChange={applyDaemonChange} bridgeApi={bridgeApi} />
         )}
-        {tab === "jobs" && (
+        {!delegated && tab === "jobs" && (
           <JobsView
             daemon={daemon}
             bridgeApi={bridgeApi}

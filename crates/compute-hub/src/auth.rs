@@ -1,5 +1,5 @@
 //! Session verification against `orbyn-engine` (`POST /internal/v1/sessions/check`)
-//! and mock verifiers for integration tests.
+//! and isolated Compute dashboard grants. No web grant represents a trusted device.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -54,6 +54,14 @@ pub enum VerifyError {
 /// Abstracts session verification so production uses HTTP against `orbyn-engine`
 /// and tests can inject deterministic or outage-simulating verifiers.
 pub trait SessionVerifier: Send + Sync + 'static {
+    /// Return only the account id. Implementations without grant support deny by default.
+    fn check_compute_web<'a>(
+        &'a self,
+        _bearer: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<String, VerifyError>> + Send + 'a>> {
+        Box::pin(async { Err(VerifyError::Unauthorized) })
+    }
+
     fn check_session<'a>(
         &'a self,
         bearer: &'a str,
@@ -113,42 +121,83 @@ impl HttpSessionVerifier {
             internal_token: internal_token.map(Arc::new),
         })
     }
+
+    async fn introspect<T: serde::de::DeserializeOwned>(
+        &self,
+        endpoint: &str,
+        bearer: &str,
+    ) -> Result<T, VerifyError> {
+        let mut req = self
+            .client
+            .post(endpoint)
+            .json(&CheckSessionReq { token: bearer });
+        if let Some(token) = &self.internal_token {
+            req = req.header(INTERNAL_TOKEN_HEADER, token.as_str());
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| VerifyError::TransientUnavailable(e.to_string()))?;
+
+        let status = resp.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            return Err(VerifyError::Unauthorized);
+        }
+        if !status.is_success() {
+            return Err(VerifyError::TransientUnavailable(format!(
+                "engine returned status {status}"
+            )));
+        }
+
+        resp.json()
+            .await
+            .map_err(|e| VerifyError::TransientUnavailable(format!("invalid JSON: {e}")))
+    }
+}
+
+#[derive(Deserialize)]
+struct WebCheck {
+    account_id: String,
+    scope: String,
+    expires_in: u64,
+}
+
+// An ordinary random Engine bearer has 43 base64url characters and can start with ocw_.
+pub(crate) fn is_web_grant(token: &str) -> bool {
+    token.len() == 47 && token.starts_with("ocw_")
 }
 
 impl SessionVerifier for HttpSessionVerifier {
+    fn check_compute_web<'a>(
+        &'a self,
+        bearer: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<String, VerifyError>> + Send + 'a>> {
+        Box::pin(async move {
+            if !is_web_grant(bearer) || self.internal_token.as_deref().is_none_or(|s| s.is_empty())
+            {
+                return Err(VerifyError::Unauthorized);
+            }
+            let endpoint = format!("{}-compute-web", self.endpoint);
+            let grant: WebCheck = self.introspect(&endpoint, bearer).await?;
+            if grant.scope != "compute:read"
+                || grant.expires_in == 0
+                || grant.account_id.trim().is_empty()
+            {
+                return Err(VerifyError::Unauthorized);
+            }
+            Ok(grant.account_id)
+        })
+    }
+
     fn check_session<'a>(
         &'a self,
         bearer: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<VerifiedSession, VerifyError>> + Send + 'a>> {
         Box::pin(async move {
-            let mut req = self
-                .client
-                .post(&self.endpoint)
-                .json(&CheckSessionReq { token: bearer });
-            if let Some(token) = &self.internal_token {
-                req = req.header(INTERNAL_TOKEN_HEADER, token.as_str());
-            }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| VerifyError::TransientUnavailable(e.to_string()))?;
-
-            let status = resp.status();
-            if status == reqwest::StatusCode::UNAUTHORIZED
-                || status == reqwest::StatusCode::FORBIDDEN
-            {
+            if is_web_grant(bearer) {
                 return Err(VerifyError::Unauthorized);
             }
-            if !status.is_success() {
-                return Err(VerifyError::TransientUnavailable(format!(
-                    "engine returned status {status}"
-                )));
-            }
-
-            let body: CheckSessionResp = resp
-                .json()
-                .await
-                .map_err(|e| VerifyError::TransientUnavailable(format!("invalid JSON: {e}")))?;
+            let body: CheckSessionResp = self.introspect(&self.endpoint, bearer).await?;
 
             let signing_key = decode_key32(&body.signing_key)
                 .map_err(|()| VerifyError::TransientUnavailable("invalid signing_key".into()))?;
@@ -230,6 +279,45 @@ impl SessionVerifier for MockSessionVerifier {
     }
 }
 
+/// Read access is account-bound and grants no device identity or key material.
+/// Only the four dashboard GET handlers use this extractor.
+pub(crate) struct DashboardReader {
+    pub account_id: String,
+    pub delegated: bool,
+}
+
+impl FromRequestParts<HubState> for DashboardReader {
+    type Rejection = HubError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &HubState) -> Result<Self, HubError> {
+        let token = extract_bearer(&parts.headers).ok_or(HubError::Unauthorized)?;
+        if is_web_grant(token) {
+            if parts.method != axum::http::Method::GET {
+                return Err(HubError::Unauthorized);
+            }
+            let account_id =
+                state
+                    .verifier
+                    .check_compute_web(token)
+                    .await
+                    .map_err(|err| match err {
+                        VerifyError::Unauthorized => HubError::Unauthorized,
+                        VerifyError::TransientUnavailable(_) => HubError::EngineUnavailable,
+                    })?;
+            Ok(Self {
+                account_id,
+                delegated: true,
+            })
+        } else {
+            let AuthUser(session) = AuthUser::from_request_parts(parts, state).await?;
+            Ok(Self {
+                account_id: session.account_id,
+                delegated: false,
+            })
+        }
+    }
+}
+
 /// Axum extractor enforcing a valid `Authorization: Bearer` token for a `Trusted` device.
 pub(crate) struct AuthUser(pub(crate) VerifiedSession);
 
@@ -252,6 +340,9 @@ impl FromRequestParts<HubState> for AuthUser {
 
     async fn from_request_parts(parts: &mut Parts, state: &HubState) -> Result<Self, HubError> {
         let token = extract_bearer(&parts.headers).ok_or(HubError::Unauthorized)?;
+        if is_web_grant(token) {
+            return Err(HubError::Unauthorized);
+        }
         let session = state
             .verifier
             .check_session(token)
@@ -328,18 +419,8 @@ impl FromRequestParts<HubState> for CasAuth {
     type Rejection = HubError;
 
     async fn from_request_parts(parts: &mut Parts, state: &HubState) -> Result<Self, HubError> {
-        if let Some(token) = extract_bearer(&parts.headers) {
-            let session = state
-                .verifier
-                .check_session(token)
-                .await
-                .map_err(|err| match err {
-                    VerifyError::Unauthorized => HubError::Unauthorized,
-                    VerifyError::TransientUnavailable(_) => HubError::EngineUnavailable,
-                })?;
-            if session.device_state != DeviceState::Trusted {
-                return Err(HubError::DeviceNotTrusted);
-            }
+        if extract_bearer(&parts.headers).is_some() {
+            let AuthUser(session) = AuthUser::from_request_parts(parts, state).await?;
             return Ok(Self {
                 account_id: session.account_id,
                 device_id: session.device_id,
@@ -414,6 +495,12 @@ mod tests {
     use axum::routing::post;
     use compute_crypto::DeviceKeys;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn native_session_prefix_collision_does_not_select_web_introspection() {
+        assert!(!is_web_grant(&format!("ocw_{}", "a".repeat(39))));
+        assert!(is_web_grant(&format!("ocw_{}", "a".repeat(43))));
+    }
 
     #[tokio::test]
     async fn http_verifier_maps_200_401_and_5xx_correctly() {

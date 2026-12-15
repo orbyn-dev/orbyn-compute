@@ -16,7 +16,7 @@ use axum::{Json, Router};
 use chrono::Utc;
 use compute_contracts::{
     ApiError, CasMissingRequest, CasMissingResponse, ComputeAokHead, CreatePairingCodeRequest,
-    CreatePairingCodeResponse, DeviceRole, JobListResponse, JobStatusResponse, LogsPageResponse,
+    CreatePairingCodeResponse, DeviceRole, JobStatusResponse, LogsPageResponse,
     MANIFEST_VERSION_V3, NodeControlAction, NodeListResponse, NodeServerMessage, NodeStatus,
     ObjectMissingRequest, ObjectMissingResponse, QueueStatusResponse, RedeemPairingCodeRequest,
     RedeemPairingCodeResponse, RegisterScopedWorkerRequest, RemoteBudgetUpdateRequest,
@@ -33,7 +33,7 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
 use crate::HubState;
-use crate::auth::{AuthUser, CasAuth};
+use crate::auth::{AuthUser, CasAuth, DashboardReader};
 use crate::cas::MAX_OBJECT_BODY_BYTES;
 use crate::db;
 use crate::error::{HubError, api_error};
@@ -489,22 +489,53 @@ struct ListJobsQuery {
     limit: Option<usize>,
 }
 
+fn dashboard_json(value: impl serde::Serialize) -> Response {
+    ([(header::CACHE_CONTROL, "private, no-store")], Json(value)).into_response()
+}
+
 async fn list_jobs(
     State(state): State<HubState>,
-    AuthUser(session): AuthUser,
+    reader: DashboardReader,
     Query(query): Query<ListJobsQuery>,
-) -> Result<Json<JobListResponse>, HubError> {
-    let list = db::list_jobs(&state.pool, &session.account_id, query.limit).await?;
-    Ok(Json(list))
+) -> Result<Response, HubError> {
+    let list = db::list_jobs(&state.pool, &reader.account_id, query.limit).await?;
+    Ok(dashboard_json(list))
 }
 
 async fn get_job(
     State(state): State<HubState>,
-    AuthUser(session): AuthUser,
+    reader: DashboardReader,
     Path(job_id): Path<String>,
-) -> Result<Json<JobStatusResponse>, HubError> {
-    let job = db::get_job_status(&state.pool, &session.account_id, &job_id).await?;
-    Ok(Json(job))
+) -> Result<Response, HubError> {
+    let job = db::get_job_status(&state.pool, &reader.account_id, &job_id).await?;
+    if !reader.delegated {
+        return Ok(dashboard_json(job));
+    }
+    // Allowlist progress fields. Native job details contain encrypted material and key envelopes.
+    let shards: Vec<_> = job
+        .shards
+        .iter()
+        .map(|shard| {
+            serde_json::json!({
+                "shard_index": shard.shard_index,
+                "state": shard.state,
+                "attempt": shard.attempt,
+                "max_attempts": shard.max_attempts,
+                "duration_ms": shard.duration_ms,
+                "exit_code": shard.exit_code,
+                "cache_hit": shard.cache_hit,
+            })
+        })
+        .collect();
+    Ok(dashboard_json(serde_json::json!({
+        "job_id": job.job_id,
+        "state": job.state,
+        "kind": job.kind,
+        "priority": job.priority,
+        "created_at": job.created_at,
+        "completed_at": job.completed_at,
+        "shards": shards,
+    })))
 }
 
 async fn cancel_job(
@@ -532,17 +563,17 @@ async fn set_job_priority(
 
 async fn get_queue_status(
     State(state): State<HubState>,
-    AuthUser(session): AuthUser,
-) -> Result<Json<QueueStatusResponse>, HubError> {
+    reader: DashboardReader,
+) -> Result<Response, HubError> {
     let live_ids = state.live_nodes.connected_device_ids();
     let status = db::get_queue_status(
         &state.pool,
-        &session.account_id,
+        &reader.account_id,
         state.config.max_queued_jobs,
         &live_ids,
     )
     .await?;
-    Ok(Json(status))
+    Ok(dashboard_json(status))
 }
 
 async fn pause_queue(
@@ -603,10 +634,21 @@ async fn get_job_logs(
 
 async fn list_nodes(
     State(state): State<HubState>,
-    AuthUser(session): AuthUser,
-) -> Result<Json<NodeListResponse>, HubError> {
-    let nodes = db::list_account_nodes(&state.pool, &session.account_id).await?;
-    Ok(Json(NodeListResponse { nodes }))
+    reader: DashboardReader,
+) -> Result<Response, HubError> {
+    let nodes = db::list_account_nodes(&state.pool, &reader.account_id).await?;
+    if !reader.delegated {
+        return Ok(dashboard_json(NodeListResponse { nodes }));
+    }
+    let nodes: Vec<_> = nodes
+        .iter()
+        .map(|node| {
+            serde_json::json!({
+                "role": node.role, "status": node.status,
+            })
+        })
+        .collect();
+    Ok(dashboard_json(serde_json::json!({ "nodes": nodes })))
 }
 
 async fn control_node(

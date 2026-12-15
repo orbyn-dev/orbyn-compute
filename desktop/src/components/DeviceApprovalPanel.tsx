@@ -36,20 +36,35 @@ export function DeviceApprovalPanel({
   const [note, setNote] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const pollingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const refreshSeqRef = useRef(0);
 
-  const refresh = useCallback(async () => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      refreshSeqRef.current += 1;
+    };
+  }, []);
+
+  const refresh = useCallback(async (throwOnError = false) => {
+    const seq = ++refreshSeqRef.current;
     setError(null);
     try {
       const next = await bridgeApi.getDeviceApprovalStatus();
+      if (!mountedRef.current || seq !== refreshSeqRef.current) return;
       setStatus(next);
       if (next.phase === "trusted") {
         const list = await bridgeApi.listAccountDevices();
+        if (!mountedRef.current || seq !== refreshSeqRef.current) return;
         setPending(list.devices.filter((d) => d.state === "pending" && d.can_approve));
       } else {
         setPending(null);
       }
     } catch (err) {
+      if (!mountedRef.current || seq !== refreshSeqRef.current) return;
       setError(message(err));
+      if (throwOnError) throw err;
     }
   }, [bridgeApi]);
 
@@ -108,7 +123,7 @@ export function DeviceApprovalPanel({
         ? "Your trusted device confirmed this code."
         : status.phase === "compare"
           ? "Check it matches your trusted device."
-          : "Approve it from a trusted device.";
+          : "Approve this computer with an email code or a trusted device.";
     return (
       <>
         <div className="bh">
@@ -161,7 +176,7 @@ export function DeviceApprovalPanel({
               type="button"
               className="ghost"
               disabled={busy}
-              onClick={() => void run(refresh)}
+              onClick={() => void run(() => refresh())}
             >
               <Icon name="refresh" small />
               Check again
@@ -170,12 +185,12 @@ export function DeviceApprovalPanel({
           {!code ? (
             <>
               <p className="inline-note">
-                Open Orbyn Account in the browser profile you used to sign up. Choose Devices → Approve
-                next to this computer, then select Check again here.
+                Approve this computer right away using the 8-digit email code below.
               </p>
               <p className="inline-note">
-                If that profile is unavailable, use another trusted device. In Compute, open Settings → Account or run{" "}
-                <code className="mono">orbyn-compute devices approve {status.device_id}</code>.
+                Or use another trusted device (Settings → Account or{" "}
+                <code className="mono">orbyn-compute devices approve {status.device_id}</code>) to
+                confirm a 6-digit pairing code when sharing encrypted account keys.
               </p>
             </>
           ) : (
@@ -185,7 +200,16 @@ export function DeviceApprovalPanel({
             </p>
           )}
           {status.phase === "no_request" && status.state === "pending" && (
-            <ApprovalEmail key={status.device_id} api={bridgeApi} deviceId={status.device_id} />
+            <ApprovalEmail
+              key={status.device_id}
+              api={bridgeApi}
+              deviceId={status.device_id}
+              onApproved={async () => {
+                await onTrusted?.();
+                if (!mountedRef.current) return;
+                await refresh(true);
+              }}
+            />
           )}
           {errorLine}
         </div>
@@ -208,7 +232,7 @@ export function DeviceApprovalPanel({
               type="button"
               className="ghost"
               disabled={busy}
-              onClick={() => void run(refresh)}
+              onClick={() => void run(() => refresh())}
             >
               <Icon name="refresh" small />
               Check again

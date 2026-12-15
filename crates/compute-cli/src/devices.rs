@@ -89,7 +89,7 @@ pub fn format_status_human(status: &DeviceStatusView) -> String {
     match status.phase {
         DevicePhase::Trusted => format!("this device ({}) is trusted", status.device_id),
         DevicePhase::NoRequest => format!(
-            "this device is waiting for approval\non a trusted device run `orbyn-compute devices approve {}` or open Settings → Account",
+            "this device is waiting for approval\napprove with an 8-digit email code in Settings → Account, or on a trusted device run `orbyn-compute devices approve {}`",
             status.device_id
         ),
         DevicePhase::Waiting => "waiting for the trusted device to show its code".into(),
@@ -266,10 +266,10 @@ mod tests {
 
     #[test]
     fn status_text_shows_the_code_only_when_both_sides_have_it() {
-        assert!(
-            format_status_human(&status(DevicePhase::NoRequest, None))
-                .contains("devices approve dev-1")
-        );
+        let no_req = format_status_human(&status(DevicePhase::NoRequest, None));
+        assert!(no_req.contains("devices approve dev-1"));
+        assert!(no_req.contains("8-digit email code"));
+        assert!(no_req.contains("Settings → Account"));
         assert!(!format_status_human(&status(DevicePhase::Waiting, None)).contains("code:"));
         assert!(
             format_status_human(&status(DevicePhase::Compare, Some("012345"))).contains("012 345")

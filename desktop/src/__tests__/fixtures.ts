@@ -284,7 +284,11 @@ export function makeMockBridge(
       ],
     })),
     requestApprovalEmail: vi.fn(async () => undefined),
-    verifyApprovalEmail: vi.fn(async () => ({ email: "test@example.com", trusted_devices: 2 })),
+    verifyApprovalEmail: vi.fn(async () => ({
+      email: "test@example.com",
+      trusted_devices: 2,
+      state: "trusted",
+    })),
     getDeviceApprovalStatus: vi.fn(async () => ({
       device_id: "dev_local_01",
       device_name: "mac-studio",

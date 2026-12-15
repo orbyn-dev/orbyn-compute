@@ -1276,12 +1276,15 @@ async fn request_approval_email(
 
 #[tauri::command]
 async fn verify_approval_email(
+    app: AppHandle,
     device_id: String,
     code: String,
 ) -> Result<approval::ops::email::LimitedStatus, String> {
-    approval::ops::email::verify(&default_config_dir(), &device_id, &code)
+    let status = approval::ops::email::verify(&default_config_dir(), &device_id, &code)
         .await
-        .map_err(|_| "Could not verify the code.".to_owned())
+        .map_err(|_| "Could not verify the code.".to_owned())?;
+    notify_embedded_daemon_identity_changed(&app).await;
+    Ok(status)
 }
 
 #[tauri::command]

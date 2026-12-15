@@ -33,6 +33,7 @@ const GIB: u64 = 1024 * 1024 * 1024;
 
 #[derive(Default)]
 struct FakeHubState {
+    fail_wait_and_cancel_at: Option<usize>,
     nodes: Vec<RegisteredNode>,
     jobs: HashMap<String, JobStatusResponse>,
     job_summaries: Vec<JobSummaryView>,
@@ -344,6 +345,9 @@ impl McpHubBackend for FakeBackend {
     ) -> BoxFuture<'a, Result<JobStatusResponse, McpError>> {
         Box::pin(async move {
             let guard = self.state.lock().expect("lock");
+            if guard.fail_wait_and_cancel_at == Some(guard.submitted_count) {
+                return Err(McpError::Internal("offline".into()));
+            }
             guard
                 .jobs
                 .get(job_id)
@@ -355,6 +359,9 @@ impl McpHubBackend for FakeBackend {
     fn cancel_job<'a>(&'a self, job_id: &'a str) -> BoxFuture<'a, Result<(), McpError>> {
         Box::pin(async move {
             let mut guard = self.state.lock().expect("lock");
+            if guard.fail_wait_and_cancel_at == Some(guard.submitted_count) {
+                return Err(McpError::Internal("offline".into()));
+            }
             let job = guard
                 .jobs
                 .get_mut(job_id)
@@ -2664,6 +2671,85 @@ mod agent_tools {
             backend.state.lock().expect("state").jobs[job].state,
             JobState::Cancelled
         );
+    }
+
+    #[tokio::test]
+    async fn matching_base_exit_never_proves_a_matching_diagnostic_or_pass() {
+        let backend = Arc::new(FakeBackend::new());
+        let store = Workspace::new();
+        let server = McpServer::new(backend.clone()).with_disk_key_store(&store.0);
+        let dir = Workspace::new();
+        let candidate = pinned(&server, &dir).await;
+        let mut args = plan(&dir, &candidate);
+        args["policy"]["unit"]["deterministic"] = json!(true);
+        args["policy"]["lint"]["deterministic"] = json!(true);
+        args["compare_base"] = json!(true);
+        backend
+            .state
+            .lock()
+            .expect("state")
+            .bisect_outcomes
+            .insert("check-0".into(), (JobState::Failed, Some(1)));
+        let result = call(&server, "compute_verify", args)
+            .await
+            .expect("base comparison");
+        assert_eq!(result["passed"], false);
+        assert_eq!(
+            result["base_comparison"]["same_check_failed"], true,
+            "{result}"
+        );
+        assert!(result["base_comparison"]["same_rust_diagnostic"].is_null());
+        let state = backend.state.lock().expect("state");
+        assert_eq!(state.submitted_count, 3);
+        let base = result["base_comparison"]["report"]["job_id"]
+            .as_str()
+            .expect("base");
+        assert!(
+            state.submitted_reqs[base]
+                .job
+                .shards
+                .iter()
+                .all(|s| !s.use_action_cache)
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_cancellation_retains_the_exact_job_for_each_verification_stage() {
+        for stage in 1..=3 {
+            let backend = Arc::new(FakeBackend::new());
+            let store = Workspace::new();
+            let server = McpServer::new(backend.clone()).with_disk_key_store(&store.0);
+            let dir = Workspace::new();
+            let candidate = pinned(&server, &dir).await;
+            let mut args = plan(&dir, &candidate);
+            args["policy"]["unit"]["deterministic"] = json!(true);
+            args["policy"]["lint"]["deterministic"] = json!(true);
+            args["compare_base"] = json!(true);
+            {
+                let mut state = backend.state.lock().expect("state");
+                state.fail_wait_and_cancel_at = Some(stage);
+                state
+                    .bisect_outcomes
+                    .insert("check-0".into(), (JobState::Failed, Some(1)));
+            }
+            let result = call(&server, "compute_verify", args)
+                .await
+                .expect("unconfirmed cancellation");
+            assert_eq!(result["passed"], false);
+            let detail = if stage == 3 {
+                &result["base_comparison"]
+            } else {
+                &result
+            };
+            assert_eq!(detail["cancellation_unconfirmed"], true, "{result}");
+            let state = backend.state.lock().expect("state");
+            assert_eq!(state.submitted_count, stage);
+            assert!(
+                state
+                    .submitted_reqs
+                    .contains_key(detail["job_id"].as_str().expect("job id"))
+            );
+        }
     }
 
     #[tokio::test]

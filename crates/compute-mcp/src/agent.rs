@@ -1,4 +1,5 @@
 //! CLI and MCP share a single candidate verification and cost reporting path.
+mod diagnostics;
 use crate::{
     JobKeyStore, McpError, McpHubBackend, TaskRegistry,
     protocol::ToolDefinition,
@@ -20,7 +21,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
     let job = json!({"type":"object","required":["job_id"],"properties":{"job_id":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1,"maximum":3600}}});
     [
         ("compute_change","Open, checkpoint, compose, inspect, expire or export a local change. Export creates a local review branch.",json!({"type":"object","required":["dir","request"],"properties":{"dir":{"type":"string"},"request":{"type":"object","required":["op"],"properties":{"op":{"enum":["open","checkpoint","compose","inspect","export","expire"]}}}}})),
-        ("compute_verify","Verify pinned revisions. Policy maps check names to command, digest-pinned image, os and arch. The built-in thread_budget reads workers and threads with a limit of eight.",json!({"type":"object","required":["dir","candidate"],"properties":{"dir":{"type":"string"},"candidate":{"type":"string"},"detach":{"type":"boolean"},"resume":{"type":"string"},"policy":{"type":"object"},"timeout_secs":{"type":"integer","minimum":1,"maximum":3600}}})),
+        ("compute_verify","Verify pinned revisions. Policy maps check names to command, digest-pinned image, os and arch. The built-in thread_budget reads workers and threads with a limit of eight.",json!({"type":"object","required":["dir","candidate"],"properties":{"dir":{"type":"string"},"candidate":{"type":"string"},"compare_base":{"type":"boolean"},"detach":{"type":"boolean"},"resume":{"type":"string"},"policy":{"type":"object"},"timeout_secs":{"type":"integer","minimum":1,"maximum":3600}}})),
         ("compute_wait","Wait up to the deadline for a submitted job. A timeout does not cancel shared work.",job.clone()),
         ("compute_explain","Report per-shard execution, reuse, cost and outcome.",job),
         ("compute_estimate","Estimate latency and worker time for available fleet capacity.",estimate.clone()),
@@ -49,6 +50,8 @@ struct Verification {
     candidate: String,
     #[serde(default)]
     detach: bool,
+    #[serde(default)]
+    compare_base: bool,
     #[serde(default)]
     resume: Option<String>,
     #[serde(default)]
@@ -304,6 +307,12 @@ async fn track(
     Ok(changes::subscribe(&v.dir, &v.candidate, &saved)?)
 }
 
+async fn cancel_unconfirmed(backend: &dyn McpHubBackend, id: &str) -> Option<Value> {
+    backend.cancel_job(id).await.err().map(
+        |_| json!({"job_id":id,"cancellation_unconfirmed":true,"passed":false,"advisory":true}),
+    )
+}
+
 async fn verify(
     backend: &dyn McpHubBackend,
     keys: &JobKeyStore,
@@ -398,7 +407,8 @@ async fn verify(
         }
     }
     let request_digest = blake3::hash(&serde_json::to_vec(&(
-        "compute-verify-v3",
+        "compute-verify-v4",
+        v.compare_base,
         quarantined,
         &bound_origin,
         candidate,
@@ -452,7 +462,9 @@ async fn verify(
             {
                 Ok(key) => subscription = Some(key),
                 Err(e) => {
-                    backend.cancel_job(&task.job_id).await?;
+                    if let Some(failure) = cancel_unconfirmed(backend, &task.job_id).await {
+                        return Ok(failure);
+                    }
                     return Err(e);
                 }
             }
@@ -466,7 +478,9 @@ async fn verify(
         remote = match wait(backend, &job_id, end, Some(&v)).await {
             Ok(report) => report,
             Err(e) => {
-                backend.cancel_job(&job_id).await?;
+                if let Some(failure) = cancel_unconfirmed(backend, &job_id).await {
+                    return Ok(failure);
+                }
                 return Err(e);
             }
         };
@@ -493,19 +507,25 @@ async fn verify(
                 match track(keys, &v, &fresh.job_id, &audit_digest, &origin_digest, true).await {
                     Ok(key) => key,
                     Err(e) => {
-                        backend.cancel_job(&fresh.job_id).await?;
+                        if let Some(failure) = cancel_unconfirmed(backend, &fresh.job_id).await {
+                            return Ok(failure);
+                        }
                         return Err(e);
                     }
                 };
             let independent = match wait(backend, &fresh.job_id, end, Some(&v)).await {
                 Ok(report) => report,
                 Err(e) => {
-                    backend.cancel_job(&fresh.job_id).await?;
+                    if let Some(failure) = cancel_unconfirmed(backend, &fresh.job_id).await {
+                        return Ok(failure);
+                    }
                     return Err(e);
                 }
             };
-            if independent["terminal"] != true {
-                backend.cancel_job(&fresh.job_id).await?;
+            if independent["terminal"] != true
+                && let Some(failure) = cancel_unconfirmed(backend, &fresh.job_id).await
+            {
+                return Ok(failure);
             }
             let comparable = complete(&remote, &names)
                 && complete(&independent, &names)
@@ -559,6 +579,44 @@ async fn verify(
             })
         })
         .map(|n| &n["check"]);
+    let mut failure_location = None;
+    let mut comparison = Value::Null;
+    if let Some(entry) = names.iter().find(|n| Some(&n["check"]) == first_failure) {
+        let report = if audit["independent"]["terminal"] == true {
+            &audit["independent"]
+        } else {
+            &remote
+        };
+        if row(report, entry).is_some_and(|r| r["exit_code"].as_i64().is_some_and(|c| c != 0)) {
+            failure_location =
+                diagnostics::location(backend, keys, snapshot.path(), report, entry, end).await;
+            if v.compare_base
+                && deterministic
+                && !now_blocked
+                && audit["matched"] == true
+                && tokio::time::Instant::now() < end
+            {
+                let scope = diagnostics::Comparison {
+                    backend,
+                    keys,
+                    tasks,
+                    v: &v,
+                    end,
+                    digest: &request_digest,
+                    origin: bound_origin
+                        .as_deref()
+                        .ok_or_else(|| invalid("missing origin"))?,
+                    names: &names,
+                    shards: &shards,
+                    previous: [&remote, &audit["independent"]],
+                };
+                comparison = scope
+                    .run(entry, failure_location.as_ref())
+                    .await
+                    .unwrap_or_else(|_| json!({"unavailable":true}));
+            }
+        }
+    }
     let current = validate(&v).await?;
     if current.tree != candidate.tree
         || current.base != candidate.base
@@ -573,11 +631,13 @@ async fn verify(
         &checks,
         &remote,
         &audit,
+        &failure_location,
+        &comparison,
         now_blocked,
         passed,
     ))?);
     Ok(
-        json!({"candidate":candidate,"subscription":subscription,"request_digest":request_digest,"evidence_digest":digest.to_hex().as_str(),"local":checks,"policy":names,"remote":remote,"audit":audit,"quarantined":now_blocked,"timed_out":timed_out,"missing_checks":missing,"first_failed_check":first_failure,"passed":passed,"advisory":true}),
+        json!({"candidate":candidate,"subscription":subscription,"request_digest":request_digest,"evidence_digest":digest.to_hex().as_str(),"local":checks,"policy":names,"remote":remote,"audit":audit,"quarantined":now_blocked,"timed_out":timed_out,"missing_checks":missing,"failure_location":failure_location,"base_comparison":comparison,"first_failed_check":first_failure,"passed":passed,"advisory":true}),
     )
 }
 

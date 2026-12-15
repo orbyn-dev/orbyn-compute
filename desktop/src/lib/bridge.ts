@@ -48,6 +48,7 @@ export interface ComputeBridge {
   showWindow: (background?: string) => Promise<void>;
   openLink: (url: string) => Promise<void>;
   getDaemonStatus: () => Promise<DaemonStatusView>;
+  enableWorker?: (accountId: string, deviceId: string, budget: NodeBudget) => Promise<NodePolicyFile>;
   setSharing: (enabled: boolean) => Promise<NodePolicyFile>;
   setNodeName: (name: string) => Promise<NodePolicyFile>;
   updateBudget: (budget: NodeBudget) => Promise<NodePolicyFile>;
@@ -1332,6 +1333,10 @@ export const bridge: ComputeBridge = {
     isTauriRuntime()
       ? invoke<DaemonStatusView>("get_daemon_status")
       : activeNonTauriBridge().getDaemonStatus(),
+  enableWorker: async (accountId, deviceId, budget) => {
+    if (!isTauriRuntime()) throw new Error("Worker consent requires the desktop app.");
+    return invoke<NodePolicyFile>("enable_worker", { accountId, deviceId, budget });
+  },
   setSharing: (enabled) =>
     isTauriRuntime()
       ? invoke<NodePolicyFile>("set_sharing", { enabled })

@@ -2109,6 +2109,11 @@ impl WorkerRuntime {
                     }
                 }
                 Err(err) => {
+                    if let tokio_tungstenite::tungstenite::Error::Http(response) = &err
+                        && matches!(response.status().as_u16(), 401 | 403)
+                    {
+                        self.revoke_desktop_consent().await?;
+                    }
                     tracing::warn!(error = %err, attempt, "failed to connect to Compute Hub WS");
                 }
             }
@@ -2217,6 +2222,9 @@ impl WorkerRuntime {
                         self.reconcile_reattached_leases(&reattached_leases);
                     }
                     NodeServerMessage::Error { error } => {
+                        if matches!(error.code.as_str(), "unauthorized" | "device_not_trusted") {
+                            self.revoke_desktop_consent().await?;
+                        }
                         return Err(NodeError::Server {
                             status: 401,
                             code: error.code,
@@ -2457,6 +2465,12 @@ impl WorkerRuntime {
         send_ws_json(stream, &msg).await
     }
 
+    async fn revoke_desktop_consent(&self) -> Result<(), NodeError> {
+        self.cancel_all_leases();
+        self.close_all_shells();
+        self.policy.reconcile_owner("").await
+    }
+
     async fn handle_server_message(&self, msg: NodeServerMessage) -> Result<(), NodeError> {
         match msg {
             NodeServerMessage::Ping { ts_unix_ms } => {
@@ -2464,7 +2478,7 @@ impl WorkerRuntime {
             }
             NodeServerMessage::BudgetUpdate { budget } => {
                 // Strictly clamped against local hard ceiling & DeviceRole.
-                let _ = self.policy.apply_budget_update(&budget).await;
+                let _ = self.policy.tighten_budget(budget).await;
                 self.trigger_heartbeat();
             }
             NodeServerMessage::WakeLanPeer {
@@ -2548,17 +2562,26 @@ impl WorkerRuntime {
                 NodeControlAction::Pause => {
                     self.cancel_all_leases();
                     self.shells.close_all();
-                    let _ = self.policy.set_sharing(false).await;
+                    let _ = self
+                        .policy
+                        .remote_sharing(&self.identity.worker_owner()?, false)
+                        .await;
                     self.trigger_heartbeat();
                 }
                 NodeControlAction::Drain => {
-                    let _ = self.policy.set_sharing(false).await;
+                    let _ = self
+                        .policy
+                        .remote_sharing(&self.identity.worker_owner()?, false)
+                        .await;
                     self.trigger_heartbeat();
                 }
                 NodeControlAction::Resume => {
                     let snap = self.policy.snapshot().await;
                     if snap.role.can_share() {
-                        let _ = self.policy.set_sharing(true).await;
+                        let _ = self
+                            .policy
+                            .remote_sharing(&self.identity.worker_owner()?, true)
+                            .await;
                     }
                     self.trigger_heartbeat();
                 }
@@ -2694,6 +2717,12 @@ impl WorkerRuntime {
                     manifest,
                     parent_outputs,
                 );
+            }
+            NodeServerMessage::Error { error }
+                if matches!(error.code.as_str(), "unauthorized" | "device_not_trusted") =>
+            {
+                self.revoke_desktop_consent().await?;
+                return Err(NodeError::NotSignedIn);
             }
             NodeServerMessage::Challenge { .. }
             | NodeServerMessage::Authenticated { .. }

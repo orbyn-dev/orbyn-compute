@@ -799,6 +799,32 @@ async fn get_daemon_status(app: AppHandle) -> Result<DaemonStatusView, String> {
 }
 
 #[tauri::command]
+async fn enable_worker(
+    app: AppHandle,
+    account_id: String,
+    device_id: String,
+    budget: NodeBudget,
+) -> Result<NodePolicyFile, String> {
+    let request = LocalIpcRequest::EnableWorker {
+        account_id,
+        device_id,
+        budget,
+    };
+    match send_ipc_request(&default_ipc_endpoint(), &request)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        LocalIpcResponse::PolicyUpdated { policy } => {
+            refresh_tray_status(&app).await;
+            let _ = app.emit(POLICY_EVENT, &policy);
+            Ok(policy)
+        }
+        LocalIpcResponse::Error { error } => Err(error.message),
+        _ => Err("Worker consent was not acknowledged.".into()),
+    }
+}
+
+#[tauri::command]
 async fn set_sharing(app: AppHandle, enabled: bool) -> Result<NodePolicyFile, String> {
     let res = send_set_sharing(&default_ipc_endpoint(), enabled).await;
     refresh_tray_status(&app).await;
@@ -1847,6 +1873,7 @@ pub fn run() {
             show_window,
             open_link,
             get_daemon_status,
+            enable_worker,
             set_sharing,
             set_node_name,
             update_budget,

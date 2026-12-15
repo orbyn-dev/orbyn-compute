@@ -357,6 +357,9 @@ async fn spawn_active_worker(
     opts: &NodeDaemonOptions,
     validated_advertise: Option<&str>,
 ) -> Result<ActiveWorker, NodeError> {
+    policy
+        .reconcile_owner(&auth.identity.worker_owner()?)
+        .await?;
     let scratch_dir = new_workspace_scratch_dir();
     let (worker_shutdown_tx, worker_shutdown_rx) = watch::channel(false);
 
@@ -502,6 +505,7 @@ async fn start_daemon_inner(
             .await?,
         ),
         None => {
+            mgr.reconcile_owner("").await?;
             tracing::info!("daemon starting in local-only mode (not signed in)");
             None
         }
@@ -617,6 +621,9 @@ async fn start_daemon_inner(
                             }
                         }
                         Ok(None) => {
+                            if let Err(err) = mgr.reconcile_owner("").await {
+                                tracing::warn!(error = %err, "failed to clear desktop sharing on sign-out");
+                            }
                             tracing::info!("daemon switched to local-only mode (signed out)");
                         }
                         Err(err) => {
@@ -723,6 +730,159 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn opt_in_reconnects_with_worker_proof_and_trust_loss_erases_consent() {
+        use compute_contracts::{
+            ApiError, DeviceRole, NodeBudget, NodeClientMessage, NodeConnectChallenge,
+            NodeConnectProof, NodeServerMessage,
+        };
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
+        async fn handshake(
+            listener: &TcpListener,
+            nonce: u8,
+            key: &[u8; 32],
+        ) -> (WebSocketStream<TcpStream>, NodeConnectProof) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let (socket, _) = listener.accept().await.expect("accept client");
+                let mut ws = tokio_tungstenite::accept_async(socket)
+                    .await
+                    .expect("upgrade connection");
+                let challenge = NodeServerMessage::Challenge {
+                    challenge: NodeConnectChallenge {
+                        nonce_b64: B64.encode([nonce; 32]),
+                        issued_at_unix: 100,
+                        expires_at_unix: 200,
+                    },
+                };
+                ws.send(Message::Text(
+                    serde_json::to_string(&challenge)
+                        .expect("encode challenge")
+                        .into(),
+                ))
+                .await
+                .expect("send challenge");
+                let frame = ws
+                    .next()
+                    .await
+                    .expect("authentication frame")
+                    .expect("read proof");
+                let NodeClientMessage::Authenticate { proof } =
+                    serde_json::from_str(frame.to_text().expect("text frame"))
+                        .expect("decode authentication")
+                else {
+                    panic!("expected signed handshake")
+                };
+                assert_eq!(proof.nonce_b64, B64.encode([nonce; 32]));
+                let sig: [u8; 64] = B64
+                    .decode(&proof.signature_b64)
+                    .expect("decode signature")
+                    .try_into()
+                    .expect("signature length");
+                compute_crypto::verify_connect_proof(
+                    key,
+                    &proof.account_id,
+                    &proof.device_id,
+                    &[nonce; 32],
+                    proof.signed_at_unix,
+                    &sig,
+                )
+                .expect("verify device signature");
+                (ws, proof)
+            })
+            .await
+            .expect("worker should reconnect")
+        }
+        let dir = std::env::temp_dir().join(format!("orbyn-reconnect-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let endpoint = test_ipc_endpoint(&dir);
+        let mut opts = NodeDaemonOptions::for_dirs(dir.clone(), dir.join("data"), &endpoint);
+        opts.docker_available = Some(true);
+        let mut policy = crate::policy::default_policy(dir.join("data").to_string_lossy());
+        policy.ceiling.min_free_disk_bytes = 0;
+        crate::policy::save_policy(&dir.join("node-policy.toml"), &policy)
+            .expect("save test policy");
+        let keys = DeviceKeys::generate().expect("generate device keys");
+        let hub = TcpListener::bind("127.0.0.1:0").await.expect("bind Hub");
+        let engine = TcpListener::bind("127.0.0.1:0").await.expect("bind Engine");
+        let identity = StoredDeviceIdentity {
+            account_id: Uuid::new_v4().to_string(),
+            device_id: Uuid::new_v4().to_string(),
+            device_name: "test-device".into(),
+            email: "dev@example.com".into(),
+            engine_url: format!("http://{}", engine.local_addr().expect("Engine address")),
+            hub_url: format!("http://{}", hub.local_addr().expect("Hub address")),
+            session_token: "test-session".into(),
+            device_keys_b64: B64.encode(keys.to_bytes().as_slice()),
+        };
+        FileKeyStore::new(dir.join("identity.json"))
+            .save(&identity)
+            .expect("store identity");
+        let current = serde_json::json!({"device":{"id":identity.device_id,"name":"test-device","platform":"linux","current":true,"state":"trusted","signing_key":B64.encode(keys.public().signing),"agreement_key":B64.encode(keys.public().agreement)}});
+        let app = axum::Router::new().route(
+            "/v1/devices/current",
+            axum::routing::get(move || async move { axum::Json(current) }),
+        );
+        let server =
+            tokio::spawn(async move { axum::serve(engine, app).await.expect("serve Engine") });
+        let handle = start_or_attach_node_daemon(opts)
+            .await
+            .expect("start daemon");
+        let (mut client, proof) = handshake(&hub, 1, &keys.public().signing).await;
+        assert_eq!(proof.role, DeviceRole::Client);
+        let auth = NodeServerMessage::Authenticated {
+            device_id: identity.device_id.clone(),
+            status: NodeStatus::Paused,
+            reattached_leases: vec![],
+        };
+        client
+            .send(Message::Text(
+                serde_json::to_string(&auth)
+                    .expect("encode authentication")
+                    .into(),
+            ))
+            .await
+            .expect("authenticate client");
+        let reply = send_ipc_request(
+            &endpoint,
+            &LocalIpcRequest::EnableWorker {
+                account_id: identity.account_id.clone(),
+                device_id: identity.device_id.clone(),
+                budget: NodeBudget {
+                    sharing_enabled: true,
+                    ..Default::default()
+                },
+            },
+        )
+        .await
+        .expect("enable worker");
+        assert!(
+            matches!(reply, LocalIpcResponse::PolicyUpdated { .. }),
+            "{reply:?}"
+        );
+        let (mut worker, proof) = handshake(&hub, 2, &keys.public().signing).await;
+        assert_eq!(proof.role, DeviceRole::Both);
+        assert!(proof.active_budget.sharing_enabled);
+        let rejection = NodeServerMessage::Error {
+            error: ApiError::new("device_not_trusted", "Trust was removed"),
+        };
+        worker
+            .send(Message::Text(
+                serde_json::to_string(&rejection)
+                    .expect("encode rejection")
+                    .into(),
+            ))
+            .await
+            .expect("reject untrusted device");
+        let (_ws, proof) = handshake(&hub, 3, &keys.public().signing).await;
+        assert_eq!(proof.role, DeviceRole::Client);
+        assert!(!proof.active_budget.sharing_enabled);
+        handle.shutdown().await;
+        server.abort();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

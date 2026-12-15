@@ -20,6 +20,14 @@ pub struct NodePolicyFile {
     pub ceiling: NodeCeiling,
     pub active_budget: NodeBudget,
     pub sharing_enabled: bool,
+    // Identity that explicitly enabled sharing from the desktop. CLI policies stay unbound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub desktop_owner: Option<String>,
+    // Only the worker that accepted a remote pause may accept a remote resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub remote_pause_owner: Option<String>,
     pub data_dir: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -39,6 +47,8 @@ impl Default for NodePolicyFile {
             ceiling: NodeCeiling::default(),
             active_budget: NodeBudget::default(),
             sharing_enabled: false,
+            desktop_owner: None,
+            remote_pause_owner: None,
             data_dir: String::new(),
             node_name: None,
             quiet_hours: QuietHoursPolicy::default(),
@@ -131,6 +141,11 @@ pub struct DaemonStatusView {
 #[ts(export)]
 pub enum LocalIpcRequest {
     GetDaemonStatus,
+    EnableWorker {
+        account_id: String,
+        device_id: String,
+        budget: NodeBudget,
+    },
     SetSharing {
         enabled: bool,
     },
@@ -171,6 +186,7 @@ impl fmt::Debug for LocalIpcRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::GetDaemonStatus => f.write_str("GetDaemonStatus"),
+            Self::EnableWorker { .. } => f.write_str("EnableWorker"),
             Self::SetSharing { enabled } => f
                 .debug_struct("SetSharing")
                 .field("enabled", enabled)

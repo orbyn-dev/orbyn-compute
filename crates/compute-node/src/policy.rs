@@ -213,6 +213,72 @@ impl PolicyManager {
         self.state.read().await.clone()
     }
 
+    pub(crate) async fn enable_worker(
+        &self,
+        owner: String,
+        budget: NodeBudget,
+    ) -> Result<NodePolicyFile, NodeError> {
+        let mut guard = self.state.write().await;
+        if guard.role != DeviceRole::Client || !budget.sharing_enabled {
+            return Err(NodeError::InvalidInput(
+                "Review the current client policy before sharing.".into(),
+            ));
+        }
+        let mut next = guard.clone();
+        next.role = DeviceRole::Both;
+        next.active_budget = clamp_budget(next.role, &guard.ceiling, &budget)?;
+        next.sharing_enabled = true;
+        next.desktop_owner = Some(owner);
+        next.remote_pause_owner = None;
+        *guard = save_policy(&self.path, &next)?;
+        Ok(guard.clone())
+    }
+
+    pub(crate) async fn reconcile_owner(&self, owner: &str) -> Result<(), NodeError> {
+        let mut guard = self.state.write().await;
+        let mut next = guard.clone();
+        if next
+            .desktop_owner
+            .as_deref()
+            .is_some_and(|stored| stored != owner)
+        {
+            next.role = DeviceRole::Client;
+            next.sharing_enabled = false;
+            next.desktop_owner = None;
+            next.remote_pause_owner = None;
+        }
+        if next
+            .remote_pause_owner
+            .as_deref()
+            .is_some_and(|stored| stored != owner)
+        {
+            next.remote_pause_owner = None;
+        }
+        if next != *guard {
+            *guard = save_policy(&self.path, &next)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn remote_sharing(&self, owner: &str, enabled: bool) -> Result<(), NodeError> {
+        let mut guard = self.state.write().await;
+        if !guard.role.can_share()
+            || guard
+                .desktop_owner
+                .as_deref()
+                .is_some_and(|stored| stored != owner)
+            || (enabled && guard.remote_pause_owner.as_deref() != Some(owner))
+            || (!enabled && !guard.sharing_enabled)
+        {
+            return Ok(());
+        }
+        let mut next = guard.clone();
+        next.remote_pause_owner = (!enabled).then(|| owner.to_owned());
+        next.sharing_enabled = enabled;
+        *guard = save_policy(&self.path, &next)?;
+        Ok(())
+    }
+
     /// Toggles `sharing_enabled`, refusing to enable sharing on `DeviceRole::Client`.
     pub async fn set_sharing(&self, enabled: bool) -> Result<NodePolicyFile, NodeError> {
         let mut guard = self.state.write().await;
@@ -220,6 +286,7 @@ impl PolicyManager {
         requested.sharing_enabled = enabled;
         let clamped = clamp_budget(guard.role, &guard.ceiling, &requested)?;
         let mut next = guard.clone();
+        next.remote_pause_owner = None;
         next.sharing_enabled = clamped.sharing_enabled;
         next.active_budget = clamped;
         let saved = save_policy(&self.path, &next)?;
@@ -227,20 +294,53 @@ impl PolicyManager {
         Ok(saved)
     }
 
-    /// Applies a remote or IPC live budget update, strictly clamped below local `ceiling`.
-    /// Remote callers can never enable sharing on `Client`, raise ceilings, or widen sandbox.
+    /// Budget edits never change consent, including stale updates arriving after a stop.
     pub async fn apply_budget_update(
         &self,
         requested: &NodeBudget,
     ) -> Result<NodePolicyFile, NodeError> {
+        self.change_budget(requested.clone(), false).await
+    }
+
+    pub(crate) async fn tighten_budget(
+        &self,
+        requested: NodeBudget,
+    ) -> Result<NodePolicyFile, NodeError> {
+        self.change_budget(requested, true).await
+    }
+
+    async fn change_budget(
+        &self,
+        mut budget: NodeBudget,
+        remote: bool,
+    ) -> Result<NodePolicyFile, NodeError> {
         let mut guard = self.state.write().await;
-        let clamped = clamp_budget(guard.role, &guard.ceiling, requested)?;
+        budget.sharing_enabled = guard.sharing_enabled;
+        if remote {
+            let current = &guard.active_budget;
+            budget.max_cpu_cores = budget.max_cpu_cores.min(current.max_cpu_cores);
+            budget.max_cpu_percent = budget.max_cpu_percent.min(current.max_cpu_percent);
+            budget.max_memory_bytes = budget.max_memory_bytes.min(current.max_memory_bytes);
+            budget.max_storage_bytes = budget.max_storage_bytes.min(current.max_storage_bytes);
+            budget.max_job_scratch_bytes = budget
+                .max_job_scratch_bytes
+                .min(current.max_job_scratch_bytes);
+            budget.max_job_timeout_secs = budget
+                .max_job_timeout_secs
+                .min(current.max_job_timeout_secs);
+            budget.max_concurrent_leases = budget
+                .max_concurrent_leases
+                .min(current.max_concurrent_leases);
+            budget.max_vram_bytes = budget.max_vram_bytes.min(current.max_vram_bytes);
+            budget.gpu_enabled &= current.gpu_enabled;
+            budget.allow_bridge_network &= current.allow_bridge_network;
+            budget.sandbox = budget.sandbox.min(current.sandbox);
+            budget.politeness_mode = budget.politeness_mode.max(current.politeness_mode);
+        }
         let mut next = guard.clone();
-        next.sharing_enabled = clamped.sharing_enabled;
-        next.active_budget = clamped;
-        let saved = save_policy(&self.path, &next)?;
-        *guard = saved.clone();
-        Ok(saved)
+        next.active_budget = clamp_budget(guard.role, &guard.ceiling, &budget)?;
+        *guard = save_policy(&self.path, &next)?;
+        Ok(guard.clone())
     }
 
     /// Persists a validated human-friendly `node_name` atomically into `node-policy.toml`.
@@ -296,6 +396,10 @@ impl PolicyManager {
         let mut guard = self.state.write().await;
         let mut next = guard.clone();
         next.role = role;
+        next.remote_pause_owner = None;
+        if role != guard.role {
+            next.desktop_owner = None;
+        }
         next.ceiling = ceiling;
         if let Some(dir) = data_dir {
             next.data_dir = dir;
@@ -322,6 +426,87 @@ mod tests {
         std::env::temp_dir()
             .join(format!("orbyn-policy-test-{}", Uuid::new_v4()))
             .join("node-policy.toml")
+    }
+
+    #[tokio::test]
+    async fn desktop_consent_preserves_limits_and_stays_off_after_local_stop() {
+        let path = temp_policy_path();
+        let mgr = PolicyManager::load_or_init(path.clone(), "saved-data").expect("manager");
+        mgr.set_node_name("local").await.expect("name");
+        let old = mgr.snapshot().await;
+        let mut request = old.active_budget.clone();
+        assert!(
+            mgr.enable_worker("a".into(), request.clone())
+                .await
+                .is_err()
+        );
+        request.sharing_enabled = true;
+        request.max_cpu_cores = 1;
+        let opted = mgr
+            .enable_worker("a".into(), request.clone())
+            .await
+            .expect("consent");
+        assert_eq!(opted.role, DeviceRole::Both);
+        assert!(opted.sharing_enabled);
+        assert_eq!(opted.ceiling, old.ceiling);
+        assert_eq!(opted.node_name, old.node_name);
+        assert_eq!(opted.data_dir, old.data_dir);
+        assert!(
+            mgr.enable_worker("a".into(), request.clone())
+                .await
+                .is_err()
+        );
+        mgr.remote_sharing("a", false).await.expect("remote pause");
+        let mgr = PolicyManager::load_or_init(path.clone(), "unused").expect("restart");
+        mgr.remote_sharing("b", true).await.expect("other account");
+        assert!(!mgr.snapshot().await.sharing_enabled);
+        mgr.remote_sharing("a", true).await.expect("remote resume");
+        assert!(mgr.snapshot().await.sharing_enabled);
+        mgr.remote_sharing("a", false).await.expect("pause");
+        mgr.set_sharing(false).await.expect("local stop");
+        let mgr = PolicyManager::load_or_init(path.clone(), "unused").expect("restart");
+        mgr.remote_sharing("a", true).await.expect("stale resume");
+        request.max_cpu_cores = 64;
+        request.allow_bridge_network = true;
+        let stopped = mgr
+            .tighten_budget(request.clone())
+            .await
+            .expect("stale budget");
+        assert!(!stopped.sharing_enabled);
+        assert_eq!(stopped.active_budget.max_cpu_cores, 1);
+        assert!(!stopped.active_budget.allow_bridge_network);
+        assert!(
+            !mgr.apply_budget_update(&request)
+                .await
+                .expect("local edit")
+                .sharing_enabled
+        );
+        mgr.set_sharing(true).await.expect("local resume");
+        mgr.reconcile_owner("b").await.expect("switch account");
+        let changed = load_policy(&path).expect("read");
+        assert!(!changed.sharing_enabled);
+        assert_eq!(changed.role, DeviceRole::Client);
+        assert_eq!(changed.ceiling, old.ceiling);
+        assert_eq!(changed.desktop_owner, None);
+        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    #[tokio::test]
+    async fn unbound_worker_keeps_policy_but_does_not_transfer_remote_resume() {
+        let path = temp_policy_path();
+        let mgr = PolicyManager::load_or_init(path.clone(), "data").expect("init");
+        mgr.update_local_ceiling(DeviceRole::Node, NodeCeiling::default(), Some(true), None)
+            .await
+            .expect("cli");
+        mgr.reconcile_owner("a").await.expect("init");
+        assert!(mgr.snapshot().await.sharing_enabled);
+        mgr.remote_sharing("a", false).await.expect("pause");
+        mgr.reconcile_owner("b").await.expect("switch");
+        mgr.remote_sharing("a", true).await.expect("old resume");
+        let next = mgr.snapshot().await;
+        assert!(!next.sharing_enabled);
+        assert_eq!(next.role, DeviceRole::Node);
+        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
     }
 
     #[tokio::test]

@@ -5001,3 +5001,101 @@ mod dashboard;
 
 #[path = "hub_postgres/provenance.rs"]
 mod provenance;
+
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn remote_resume_waits_for_worker_confirmation() {
+    let _guard = db_guard().lock().await;
+    let (url, pool) = setup_clean_db().await;
+    let hub = start_hub_with_config(
+        test_config(url, temp_cas_dir("remote-resume")),
+        pool.clone(),
+    )
+    .await;
+    let _client = register_device(&hub.verifier, "tok-client", "acct-1", "client");
+    let keys = register_device(&hub.verifier, "tok-n1", "acct-1", "n1");
+    let (mut ws, status, _) = connect_and_auth_node(
+        &hub,
+        "tok-n1",
+        "acct-1",
+        "n1",
+        &keys,
+        DeviceRole::Both,
+        ready_budget(false),
+        vec![],
+    )
+    .await;
+    assert_eq!(status, NodeStatus::Paused);
+    // No heartbeat between Pause and Resume: the worker may coalesce them.
+    for (action, expected) in [
+        (NodeControlAction::Resume, NodeStatus::Paused),
+        (NodeControlAction::Pause, NodeStatus::Draining),
+        (NodeControlAction::Resume, NodeStatus::Paused),
+        (NodeControlAction::Drain, NodeStatus::Draining),
+        (NodeControlAction::Resume, NodeStatus::Paused),
+    ] {
+        let response = reqwest::Client::new()
+            .post(format!("{}/v1/nodes/n1/control", hub.base_url))
+            .bearer_auth("tok-client")
+            .json(&RemoteNodeControlRequest { action })
+            .send()
+            .await
+            .expect("send control");
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert!(matches!(
+            next_ws_msg(&mut ws).await,
+            NodeServerMessage::Control {
+                action: received
+            } if received == action
+        ));
+        assert_eq!(
+            db::get_account_node(&pool, "acct-1", "n1")
+                .await
+                .expect("read node")
+                .expect("registered node")
+                .status,
+            expected
+        );
+    }
+    // A coalesced acknowledgement can report sharing immediately. The Hub
+    // must also respect a later local stop and subsequent re-enable.
+    for (enabled, expected) in [
+        (true, NodeStatus::Ready),
+        (false, NodeStatus::Paused),
+        (true, NodeStatus::Ready),
+    ] {
+        send_ws_msg(
+            &mut ws,
+            &NodeClientMessage::Heartbeat {
+                capabilities: ready_caps(),
+                active_budget: ready_budget(enabled),
+                active_leases: vec![],
+                device_name: None,
+            },
+        )
+        .await;
+        // The Hub processes frames in order. A matching pong fences the database write.
+        let marker = vec![u8::from(enabled)];
+        ws.send(Message::Ping(marker.clone().into()))
+            .await
+            .expect("send ping");
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while let Some(frame) = ws.next().await {
+                if matches!(frame.expect("read frame"),Message::Pong(p) if p.as_ref()==marker.as_slice()) {
+                    return;
+                }
+            }
+            panic!("connection closed before pong");
+        })
+        .await
+        .expect("receive matching pong");
+        assert_eq!(
+            db::get_account_node(&pool, "acct-1", "n1")
+                .await
+                .expect("read node")
+                .expect("registered node")
+                .status,
+            expected
+        );
+    }
+}

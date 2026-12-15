@@ -127,27 +127,10 @@ pub async fn update_node_heartbeat(
     if !role.can_share() {
         budget.sharing_enabled = false;
     }
-    let current_raw: Option<String> =
-        sqlx::query_scalar("SELECT status FROM nodes WHERE device_id = $1")
-            .bind(device_id)
-            .fetch_optional(pool)
-            .await?;
-    let current = current_raw
-        .as_deref()
-        .map(parse_node_status)
-        .transpose()?
-        .unwrap_or(NodeStatus::Offline);
-
-    let next_status = match current {
-        NodeStatus::Revoked => NodeStatus::Revoked,
-        NodeStatus::Draining if budget.sharing_enabled => NodeStatus::Draining,
-        _ => {
-            if role.can_share() && budget.sharing_enabled && !capabilities.disk_pressure {
-                NodeStatus::Ready
-            } else {
-                NodeStatus::Paused
-            }
-        }
+    let reported_status = if budget.sharing_enabled && !capabilities.disk_pressure {
+        NodeStatus::Ready
+    } else {
+        NodeStatus::Paused
     };
 
     let caps_json =
@@ -156,27 +139,58 @@ pub async fn update_node_heartbeat(
         serde_json::to_value(&budget).map_err(|e| HubError::Internal(e.to_string()))?;
     let validated_name = sanitize_device_name(device_name);
 
-    sqlx::query(
+    // Evaluate the guard under the row lock so a concurrent control cannot
+    // be overwritten by a heartbeat based on a stale status.
+    let status: Option<String> = sqlx::query_scalar(
         "UPDATE nodes
-         SET status = $2,
+         SET status = CASE
+                WHEN status = 'revoked' OR (status = 'draining' AND $7) THEN status
+                ELSE $2 END,
              platform = $3,
              capabilities_json = $4,
              active_budget_json = $5,
              name = COALESCE($6, name),
              last_heartbeat_at = now(),
              updated_at = now()
-         WHERE device_id = $1",
+         WHERE device_id = $1 RETURNING status",
     )
     .bind(device_id)
-    .bind(node_status_str(next_status))
+    .bind(node_status_str(reported_status))
     .bind(&capabilities.os)
     .bind(caps_json)
     .bind(budget_json)
     .bind(validated_name)
-    .execute(pool)
+    .bind(budget.sharing_enabled)
+    .fetch_optional(pool)
     .await?;
 
-    Ok(next_status)
+    parse_node_status(status.as_deref().unwrap_or("offline"))
+}
+
+/// Serialize controls with heartbeat writes. The caller commits only after
+/// successfully queuing the message, so a disconnected worker stays unchanged.
+pub(crate) async fn stage_node_control(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account_id: &str,
+    device_id: &str,
+    action: compute_contracts::NodeControlAction,
+) -> Result<(), HubError> {
+    let result = sqlx::query(
+        "UPDATE nodes SET status = CASE
+            WHEN NOT $3 THEN 'draining'
+            WHEN status = 'draining' THEN 'paused'
+            ELSE status END, updated_at = now()
+         WHERE device_id = $1 AND account_id = $2 AND status <> 'revoked'",
+    )
+    .bind(device_id)
+    .bind(account_id)
+    .bind(action == compute_contracts::NodeControlAction::Resume)
+    .execute(&mut **tx)
+    .await?;
+    if result.rows_affected() == 0 {
+        return Err(HubError::NodeOffline);
+    }
+    Ok(())
 }
 
 pub async fn update_node_status(

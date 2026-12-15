@@ -295,8 +295,8 @@ pub struct PairArgs {
     /// Optional device name override shown in Fleet.
     #[arg(long)]
     pub device_name: Option<String>,
-    /// Node role if initializing a missing `node-policy.toml`.
-    #[arg(long, value_enum, default_value_t = CliRole::Both)]
+    /// Role for a new policy only. Choose node or both to enable sharing explicitly.
+    #[arg(long, value_enum, default_value_t = CliRole::Client)]
     pub role: CliRole,
 }
 

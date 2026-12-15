@@ -251,7 +251,9 @@ Engine reports enrollment through `GET /v1/devices/current`. Compute requires th
 [Install from source](setup.md#install-from-source) with `cargo install --locked --path crates/compute-cli`.
 The installer scripts require hosted archives and checksums. Public release
 availability is unverified. A new policy starts as a client. Pairing without
-an existing policy defaults to `both`, so pass `--role client` on submitters.
+an existing policy defaults to `client` with sharing off. Hub commands include
+`--role client` for older CLIs. Only an explicit `--role node` or `--role both`
+enables sharing during first pairing. Pairing never updates an existing policy.
 
 **CLI commands (`--json` supported on all read/control commands):**
 - `orbyn-compute signup` / `verify-email` / `login` / `pair --code <XXXX-XXXX> --hub <URL>` / `devices [list | status | approve <id> | deny <id>]` / `logout [--forget]`

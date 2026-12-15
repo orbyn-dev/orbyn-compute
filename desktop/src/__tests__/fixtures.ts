@@ -265,7 +265,7 @@ export function makeMockBridge(
     createPairingCode: vi.fn(async (_suggestedName?: string) => ({
       code: "ABCD-2345",
       expires_at_unix_ms: Date.now() + 60_000,
-      cli_command: "orbyn-compute pair --code ABCD-2345 --hub https://compute.orbyn.dev",
+      cli_command: "orbyn-compute pair --code ABCD-2345 --hub https://compute.orbyn.dev --role client",
     })),
     listAccountDevices: vi.fn(async () => ({
       this_device_trusted: true,

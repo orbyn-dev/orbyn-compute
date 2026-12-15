@@ -762,18 +762,18 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     expect(await screen.findByLabelText("Pairing code")).toHaveTextContent("ABCD-2345");
     expect(screen.getByLabelText("Pairing code countdown")).toHaveTextContent(/Expires in \d+s/);
     expect(screen.getByLabelText("Pairing CLI command")).toHaveTextContent(
-      "orbyn-compute pair --code ABCD-2345 --hub https://compute.orbyn.dev",
+      "orbyn-compute pair --code ABCD-2345 --hub https://compute.orbyn.dev --role client",
     );
     await userEvent.click(screen.getByRole("button", { name: /Copy CLI Command/i }));
     expect(writeText).toHaveBeenCalledWith(
-      "orbyn-compute pair --code ABCD-2345 --hub https://compute.orbyn.dev",
+      "orbyn-compute pair --code ABCD-2345 --hub https://compute.orbyn.dev --role client",
     );
 
     // Expired pairing code transitions badge cleanly to "Expired".
     vi.mocked(bridgeOnline.createPairingCode).mockResolvedValueOnce({
       code: "EXPD-1234",
       expires_at_unix_ms: Date.now() - 1000,
-      cli_command: "orbyn-compute pair --code EXPD-1234 --hub https://compute.orbyn.dev",
+      cli_command: "orbyn-compute pair --code EXPD-1234 --hub https://compute.orbyn.dev --role client",
     });
     await userEvent.click(pairBtn);
     expect(await screen.findByLabelText("Pairing code")).toHaveTextContent("EXPD-1234");
@@ -2279,7 +2279,7 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
           JSON.stringify({
             code: "WXYZ-2345",
             expires_at_unix_ms: Date.now() + 60_000,
-            cli_command: "orbyn-compute pair --code WXYZ-2345 --hub https://compute.orbyn.dev",
+            cli_command: "orbyn-compute pair --code WXYZ-2345 --hub https://compute.orbyn.dev --role client",
           }),
           { status: 200 },
         );

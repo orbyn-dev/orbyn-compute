@@ -1,3 +1,4 @@
+import { QueueHint } from "../components/JobEvidence";
 import { useEffect, useState } from "react";
 import { dashboard, type FleetSummary, type JobSummary, type ReadOnlyShard } from "../lib/webBridge";
 import { statusLabel } from "../lib/format";
@@ -111,7 +112,12 @@ export function DashboardView({ tab, initialJob = null }: { tab: "fleet" | "jobs
                       onClick={() => setSelected(selected === job.job_id ? null : job.job_id)}>{job.job_id}</button>
                     <span>{statusLabel(job.kind)} · {statusLabel(job.state)}</span>
                   </div>
-                  {selected === job.job_id && <Shards id={job.job_id} key={job.state + refresh} />}
+                  {selected === job.job_id && <>
+                    <QueueHint state={job.state} queue={queue} />
+                    {(job.state === "failed" || job.state === "timed_out") &&
+                      <p className="inline-note">Open this job on the submitting computer to inspect decrypted logs.</p>}
+                    <Shards id={job.job_id} key={job.state + refresh} />
+                  </>}
                 </div>
               ))}
             </div>

@@ -1328,6 +1328,8 @@ export function SettingsView({
                 <div className="kv settings-row"><span>Daemon</span><b>{daemon.running ? "Running" : "Offline"}</b></div>
                 <div className="kv settings-row"><span>Sharing</span><b>{daemon.sharing_enabled ? "Enabled" : "Off"}</b></div>
                 <div className="kv settings-row"><span>Container runtime</span><b>{daemon.capabilities.has_container_runtime ? "Available" : "Unavailable"}</b></div>
+                <div className="kv settings-row"><span>Machine role</span><b>{daemon.role}</b></div>
+                <div className="kv settings-row"><span>Sandbox</span><b>{daemon.active_budget.sandbox}</b></div>
                 <div className="kv settings-row"><span>Disk guard</span><b>{daemon.cache.disk_pressure ? "Low space" : "Clear"}</b></div>
                 <button className="ghost" type="button" onClick={async () => {
                   try {

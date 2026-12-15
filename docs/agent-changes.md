@@ -74,6 +74,34 @@ The response includes `request_digest`, `evidence_digest`, local outcomes,
 remote shard results and an advisory verdict. These digests do not sign a
 release. Run the repository's required checks on the actual review commit.
 
+### Audited verification
+
+Only mark checks deterministic when inputs are complete and commands have
+no external effects. Mixed policies run once without reuse. If every remote check opts in, the verifier submits a
+second, independent run of **all remote checks** against the pinned snapshot
+with both action and warm caches disabled. Detached requests do this at
+resume. Both runs share one wait deadline. Budget for the extra work.
+The local fixture reads the same immutable inputs once. The client compares
+required shard states and exit codes by check ID. Encrypted output bytes
+are not compared. A matching outcome does not prove identical artifacts.
+
+Inspect `audit.independent`, `audit.matched`, `missing_checks` and
+`first_failed_check` (in policy order). Source line and baseline information
+are unavailable in the status response. A reported matching action includes
+a source job when available. The Hub does not distinguish a join from a
+completed hit here. Missing evidence or a timeout cannot pass.
+
+A divergent terminal outcome blocks the verdict and writes a permanent
+`verification-<origin digest>.blocked` marker alongside local client keys.
+The origin includes account, device, Hub and Engine. Previous subscriptions
+for that policy become invalid. Submit again for a fresh uncached run. Keep
+the marker when upgrading or restoring client data. Unavailable storage
+prevents an audited verdict. This containment applies only to this client
+and data directory. Other clients and the Hub retain their own state.
+On a discrepancy stop reuse across the pilot by setting `deterministic`
+to false on every client, submit full checks again and investigate before
+any expansion. Existing pre-v3 subscriptions must be resubmitted.
+
 Checkpoint and expiry through CLI or MCP attempt to cancel obsolete
 subscriptions. Check `unconfirmed_cancellations` and retain job IDs for
 explicit cancellation if the Hub was offline or the device key unavailable.

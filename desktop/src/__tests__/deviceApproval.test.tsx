@@ -11,6 +11,7 @@ function pendingStatus(overrides: Partial<DeviceStatusView> = {}): DeviceStatusV
     device_id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
     device_name: "build-box",
     state: "pending",
+    actions: { email_code: true, email_link: true, signed_pairing: true },
     phase: "no_request",
     sas: null,
     approver_id: null,
@@ -36,6 +37,34 @@ afterEach(() => {
 });
 
 describe("DeviceApprovalPanel", () => {
+  it("offers only explicitly supported actions and fails closed on an older bridge", async () => {
+    const api = makeMockBridge();
+    vi.mocked(api.getDeviceApprovalStatus)
+      .mockResolvedValueOnce(pendingStatus({ actions: undefined }))
+      .mockResolvedValueOnce(pendingStatus({ actions: { email_code: false, email_link: true, signed_pairing: false } }));
+    render(<DeviceApprovalPanel bridgeApi={api} />);
+    await screen.findByText(/No supported approval method/);
+    expect(screen.queryByText("Email approval link")).not.toBeInTheDocument();
+    await userEvent.click(screen.getByText("Check again"));
+    await screen.findByText("Email approval link");
+    expect(screen.queryByText("Email an 8-digit code")).not.toBeInTheDocument();
+    expect(screen.queryByText(/devices approve/)).not.toBeInTheDocument();
+  });
+
+  it("keeps enrollment separate from optional peer evidence", async () => {
+    vi.stubEnv("VITE_COMPUTE_KEY_STATUS", "true");
+    try {
+      const api = makeMockBridge();
+      vi.mocked(api.getDeviceApprovalStatus).mockResolvedValue(pendingStatus({ state: "trusted", phase: "trusted", actions: undefined }));
+      vi.mocked(api.listAccountDevices).mockResolvedValue({ this_device_trusted: true, devices: [pendingDevice] });
+      render(<DeviceApprovalPanel bridgeApi={api} />);
+      await screen.findByText(/Verified peers: 0. Encrypted object access is unconfirmed/);
+      expect(screen.queryByText("Approve")).not.toBeInTheDocument();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("formats codes for reading aloud", () => {
     expect(spacedCode("482913")).toBe("482 913");
     expect(spacedCode(null)).toBe("");
@@ -50,7 +79,7 @@ describe("DeviceApprovalPanel", () => {
     expect(screen.getByText("Approve this computer with an email code or a trusted device.")).toBeInTheDocument();
     expect(screen.getByText("Pending")).toBeInTheDocument();
     expect(screen.getByText(/Enter an 8-digit email code here/)).toBeInTheDocument();
-    expect(screen.getByText(/Or use another trusted device/)).toHaveTextContent("Settings → Account");
+    expect(screen.getByText(/Use another trusted device/)).toHaveTextContent("Settings → Account");
     expect(screen.getByText(/orbyn-compute devices approve dddddddd/)).toBeInTheDocument();
     expect(screen.queryByText(/browser profile you used to sign up/)).not.toBeInTheDocument();
     expect(screen.queryByText(/can’t approve this computer/)).not.toBeInTheDocument();
@@ -77,7 +106,7 @@ describe("DeviceApprovalPanel", () => {
     render(<DeviceApprovalPanel bridgeApi={api} />);
     await userEvent.click(await screen.findByRole("button", { name: "Email approval link" }));
     expect(api.requestApprovalEmail).toHaveBeenCalledWith(pendingDevice.id, "link");
-    expect(await screen.findByRole("status")).toHaveTextContent("confirm on both screens");
+    expect(await screen.findByRole("status")).toHaveTextContent("link alone does not grant access");
     expect(screen.getByText("Email an 8-digit code")).toBeDisabled();
     await act(async () => vi.advanceTimersByTimeAsync(60_000));
     expect(screen.getByText("Email an 8-digit code")).toBeEnabled();

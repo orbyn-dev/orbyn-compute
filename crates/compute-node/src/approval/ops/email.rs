@@ -17,19 +17,29 @@ pub struct LimitedStatus {
     pub state: Option<String>,
 }
 
-fn supported(origin: &str) -> bool {
+pub(super) fn supported(origin: &str) -> bool {
     matches!(
         origin.trim_end_matches('/'),
         "https://api.orbyn.dev" | "https://api-staging.orbyn.dev" | "http://127.0.0.1:8080"
     )
 }
 
-async fn pending(dir: &Path, device_id: &str) -> Result<Session, NodeError> {
+async fn pending(dir: &Path, device_id: &str, method: &MethodChoice) -> Result<Session, NodeError> {
     let session = Session::load(dir).await?;
     if !supported(&session.identity.engine_url) || session.identity.device_id != device_id {
         return Err(NodeError::NotSignedIn);
     }
-    let me = session.current().await?.device;
+    let current = session.current().await?;
+    let actions = current.actions();
+    if !match method {
+        MethodChoice::Code => actions.email_code,
+        MethodChoice::Link => actions.email_link,
+    } {
+        return Err(NodeError::InvalidInput(
+            "This Engine does not offer this email action.".into(),
+        ));
+    }
+    let me = current.device;
     if me.id != device_id || me.state != "pending" {
         return Err(NodeError::NotSignedIn);
     }
@@ -38,7 +48,7 @@ async fn pending(dir: &Path, device_id: &str) -> Result<Session, NodeError> {
 }
 
 pub async fn request(dir: &Path, device_id: &str, method: MethodChoice) -> Result<(), NodeError> {
-    let session = pending(dir, device_id).await?;
+    let session = pending(dir, device_id, &method).await?;
     let body = serde_json::to_vec(&serde_json::json!({"method":method}))?;
     session
         .send_empty(Method::POST, "/v1/devices/approval-email", Some(body))
@@ -51,7 +61,7 @@ pub async fn verify(dir: &Path, device_id: &str, code: &str) -> Result<LimitedSt
         return Err(NodeError::InvalidInput("Expected eight digits".into()));
     }
     let _join = JOIN_LOCK.lock().await;
-    let session = pending(dir, device_id).await?;
+    let session = pending(dir, device_id, &MethodChoice::Code).await?;
     verify_with_session(session, code).await
 }
 
@@ -167,6 +177,7 @@ mod tests {
                         "pending"
                     };
                     Json(CurrentDevice {
+                        capabilities: None,
                         device: engine_device(DEV_ID, st.dev_public, s),
                         approval: None,
                     })

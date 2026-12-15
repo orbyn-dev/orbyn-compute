@@ -792,6 +792,7 @@ export function previewBridge(): ComputeBridge {
       device_id: "dev_demo_mac",
       device_name: "mac-studio",
       state: "trusted",
+      actions: { email_code: false, email_link: false, signed_pairing: true },
       phase: "trusted",
       sas: null,
       approver_id: null,

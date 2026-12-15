@@ -99,6 +99,7 @@ pub enum DevicePhase {
 /// `orbyn-compute devices status` and the Settings banner. `Debug` hides the digits.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceStatusView {
+    pub actions: super::wire::DeviceActions,
     pub device_id: String,
     pub device_name: String,
     pub state: String,
@@ -224,6 +225,16 @@ impl Session {
         Ok(())
     }
 
+    async fn require_signer(&self) -> Result<(), NodeError> {
+        let current = self.current().await?;
+        if !current.device.is_trusted() || !current.actions().signed_pairing {
+            return Err(NodeError::InvalidInput(
+                "Signed pairing is unavailable. Check device access and Engine version.".into(),
+            ));
+        }
+        Ok(())
+    }
+
     async fn approval(&self, id: &str) -> Result<PendingApproval, NodeError> {
         self.send(Method::GET, &approval_path(id, None)?, None)
             .await
@@ -306,7 +317,17 @@ fn view_of(list: &EngineDeviceList, trusted: &[String], trust: &TrustState) -> A
 pub async fn list_account_devices(config_dir: &Path) -> Result<AccountDevicesView, NodeError> {
     let mut session = Session::load(config_dir).await?;
     match session.verified_devices().await {
-        Ok((list, trusted)) => Ok(view_of(&list, &trusted, &session.trust)),
+        Ok((list, trusted)) => {
+            let current = session.current().await?;
+            let mut view = view_of(&list, &trusted, &session.trust);
+            view.this_device_trusted &= current.device.is_trusted();
+            if !view.this_device_trusted || !current.actions().signed_pairing {
+                for peer in &mut view.devices {
+                    peer.can_approve = false;
+                }
+            }
+            Ok(view)
+        }
         Err(NodeError::Server { status: 403, .. }) => {
             let mut me = session.current().await?.device;
             me.current = true;
@@ -413,6 +434,7 @@ async fn advance(
 ) -> Result<(DeviceStatusView, Option<(JoinedApproval, PendingApproval)>), NodeError> {
     let current = session.current().await?;
     let mut status = DeviceStatusView {
+        actions: current.actions(),
         device_id: session.identity.device_id.clone(),
         device_name: session.identity.device_name.clone(),
         state: current.device.state.clone(),
@@ -421,6 +443,16 @@ async fn advance(
         approver_id: None,
         expires_at: None,
     };
+    if !email::supported(&session.identity.engine_url) {
+        status.actions.email_code = false;
+        status.actions.email_link = false;
+    }
+    if !status.actions.signed_pairing {
+        if current.device.is_trusted() {
+            status.phase = DevicePhase::Trusted;
+        }
+        return Ok((status, None));
+    }
     let Some(view) = current.approval else {
         clear_joined(&session.config_dir).await?;
         if current.device.is_trusted() {
@@ -547,6 +579,10 @@ pub async fn accept_device_approval(
     status.phase = DevicePhase::Trusted;
     status.approver_id = None;
     status.expires_at = None;
+    status.actions = super::wire::DeviceActions {
+        signed_pairing: status.actions.signed_pairing,
+        ..Default::default()
+    };
     status.state = device.state;
     status.sas = None;
     Ok(status)
@@ -576,6 +612,7 @@ pub async fn start_device_approval(
 ) -> Result<ApproverSession, NodeError> {
     uuid_bytes(device_id)?;
     let mut session = Session::load(config_dir).await?;
+    session.require_signer().await?;
     let (list, _) = session.verified_devices().await?;
     ensure_this_device_trusted(&list, &session.identity.device_id)?;
     let device = list
@@ -625,6 +662,7 @@ pub async fn poll_device_approval(
     approver: &mut ApproverSession,
 ) -> Result<ApproverView, NodeError> {
     let session = Session::load(config_dir).await?;
+    session.require_signer().await?;
     let id = approver.approval_id().to_owned();
     let view = session.approval(&id).await?;
     approver.expires_at = Some(view.expires_at.clone());
@@ -685,6 +723,7 @@ pub async fn confirm_device_approval(
     approver: ApproverSession,
 ) -> Result<(), NodeError> {
     let mut session = Session::load(config_dir).await?;
+    session.require_signer().await?;
     let (list, trusted) = session.verified_devices().await?;
     ensure_this_device_trusted(&list, &session.identity.device_id)?;
     let id = approver.approval_id().to_owned();
@@ -778,6 +817,7 @@ mod tests {
 
     #[derive(Clone)]
     struct MockEngineState {
+        as_approver: bool,
         approver_trusted: bool,
         approver_dev: EngineDevice,
         pending_dev: EngineDevice,
@@ -863,9 +903,10 @@ mod tests {
             .route(
                 "/v1/devices/current",
                 get(|State(st): State<MockEngineState>| async move {
-                    let mut dev = st.pending_dev.clone();
+                    let mut dev = if st.as_approver { st.approver_dev.clone() } else { st.pending_dev.clone() };
                     dev.current = true;
                     Json(CurrentDevice {
+                        capabilities: Some(serde_json::json!({"version":1,"email_code":"unavailable","email_link":false,"signed_pairing":true})),
                         device: dev,
                         approval: st.approval.lock().expect("lock").clone(),
                     })
@@ -1002,6 +1043,7 @@ mod tests {
         };
 
         let state = MockEngineState {
+            as_approver: false,
             approver_trusted: true,
             approver_dev: app_dev,
             pending_dev,
@@ -1062,6 +1104,7 @@ mod tests {
 
         // Fail send_reveal on the first poll_device_approval call.
         let state = MockEngineState {
+            as_approver: true,
             approver_trusted: true,
             approver_dev: app_dev,
             pending_dev,
@@ -1144,6 +1187,7 @@ mod tests {
         let app_dev = make_engine_device(APP_ID, &app_keys, "pending");
         let pending_dev = make_engine_device(DEV_ID, &dev_keys, "pending");
         let state = MockEngineState {
+            as_approver: true,
             approver_trusted: false,
             approver_dev: app_dev,
             pending_dev,

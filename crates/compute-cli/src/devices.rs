@@ -83,9 +83,14 @@ pub fn format_devices_human(view: &AccountDevicesView) -> String {
         out.push_str("Pair an enrolled device for encrypted data with `orbyn-compute devices approve <ID>`. Compare six digits on both devices. Pairing alone does not verify key receipt.\n");
     }
     if view.devices.iter().any(|d| d.state == "pending") {
-        if view.this_device_trusted {
+        if view.this_device_trusted
+            && view
+                .devices
+                .iter()
+                .any(|d| d.state == "pending" && d.can_approve)
+        {
             out.push_str("approve a pending device with `orbyn-compute devices approve <ID>`");
-        } else {
+        } else if !view.this_device_trusted {
             out.push_str("this device is pending; run `orbyn-compute devices status`");
         }
     }
@@ -96,10 +101,27 @@ pub fn format_status_human(status: &DeviceStatusView) -> String {
     let code = status.sas.as_deref().map(spaced).unwrap_or_default();
     match status.phase {
         DevicePhase::Trusted => format!("this device ({}) is trusted", status.device_id),
-        DevicePhase::NoRequest => format!(
-            "this device is waiting for approval\napprove with an 8-digit email code in Settings → Account, or on a trusted device run `orbyn-compute devices approve {}`",
-            status.device_id
-        ),
+        DevicePhase::NoRequest => {
+            let mut help = vec!["this device is waiting for approval".to_owned()];
+            if status.actions.email_code {
+                help.push("Use an 8-digit email code in Settings → Account.".into());
+            }
+            if status.actions.email_link {
+                help.push("Request a link to Devices in Settings → Account.".into());
+            }
+            if status.actions.signed_pairing {
+                help.push(format!(
+                    "On a trusted device run `orbyn-compute devices approve {}`",
+                    status.device_id
+                ));
+            }
+            if help.len() == 1 {
+                help.push(
+                    "No supported device action. Check your Engine version and retry.".into(),
+                );
+            }
+            help.join("\n")
+        }
         DevicePhase::Waiting => "waiting for the trusted device to show its code".into(),
         DevicePhase::Compare => {
             format!("code: {code}\ncheck the trusted device shows the same code and confirm there")
@@ -141,6 +163,7 @@ pub async fn status(config_dir: &Path, json: bool, args: DeviceStatusArgs) -> Cl
     let mut shown: Option<String> = None;
     let mut status = device_approval_status(config_dir).await?;
     while args.wait
+        && status.actions.signed_pairing
         && !matches!(status.phase, DevicePhase::Trusted | DevicePhase::Confirm)
         && started.elapsed() < APPROVAL_WINDOW
     {
@@ -264,6 +287,11 @@ mod tests {
 
     fn status(phase: DevicePhase, sas: Option<&str>) -> DeviceStatusView {
         DeviceStatusView {
+            actions: compute_node::approval::wire::DeviceActions {
+                email_code: true,
+                email_link: true,
+                signed_pairing: true,
+            },
             device_id: "dev-1".into(),
             device_name: "box".into(),
             state: "pending".into(),
@@ -276,6 +304,10 @@ mod tests {
 
     #[test]
     fn status_text_shows_the_code_only_when_both_sides_have_it() {
+        let mut unsupported = status(DevicePhase::NoRequest, None);
+        unsupported.actions = Default::default();
+        assert!(format_status_human(&unsupported).contains("No supported device action"));
+        assert!(!format_status_human(&unsupported).contains("devices approve"));
         let no_req = format_status_human(&status(DevicePhase::NoRequest, None));
         assert!(no_req.contains("devices approve dev-1"));
         assert!(no_req.contains("8-digit email code"));

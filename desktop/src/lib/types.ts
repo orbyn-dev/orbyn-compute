@@ -189,6 +189,7 @@ export type DevicePhase = "trusted" | "no_request" | "waiting" | "compare" | "co
 
 /** The new device's approval state (`compute_node::approval::DeviceStatusView`). */
 export interface DeviceStatusView {
+  actions?: { email_code: boolean; email_link: boolean; signed_pairing: boolean };
   device_id: string;
   device_name: string;
   state: string;

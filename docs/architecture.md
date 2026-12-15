@@ -8,15 +8,15 @@ Engineers and AI agents run heavy builds, test suites, containers, and batch job
 
 Existing remote-compute and mesh tools either depend on external SaaS relays, queues, and object stores, require manual port forwarding or per-machine SSH maintenance, lack strict per-machine CPU/RAM/GPU/storage/politeness ceilings enforced locally on the host, or force AI agents to block on long synchronous shell commands instead of asynchronous, cancellable tasks.
 
-Orbyn Compute solves this using only self-hosted Orbyn infrastructure on `orbyn.dev` behind Cloudflare Tunnel, authenticated through **Orbyn Engine**.
+Compute coordinates trusted machines through a self-hosted Hub authenticated by **Orbyn Engine**. See [client and worker setup](setup.md) and [Hub deployment](deployment.md).
 
 ## 2. Goals and non-goals
 
 ### Goals
 
-- **Zero external SaaS dependencies:** Self-hosted on `orbyn.dev` (`compute.orbyn.dev`, `compute-staging.orbyn.dev`) using Docker Compose, Postgres 17, and `cloudflared` with zero open inbound ports.
+- **Self-hosting.** Run the Hub natively or in Docker with dedicated Postgres. A private deployment can use its own ingress. Cloudflare Tunnel is optional.
 - **Orbyn Engine identity:** Single Orbyn account, OPAQUE sign-in, Ed25519/X25519 device keys, 6-digit SAS device approval, and signed device revocation via `orbyn-engine` (`api.orbyn.dev`).
-- **CLI-first + cross-OS single binary:** Standalone `orbyn-compute` binary for Linux, Windows, and macOS installable via SHA-256-verified `install.sh` / `install.ps1` and registerable as an OS service (`systemd`, `launchd`, Windows Service), with an optional Tauri desktop/tray app talking to the same local daemon IPC.
+- **CLI-first + cross-OS single binary:** Standalone `orbyn-compute` binary for Linux, Windows, and macOS installable from a reviewed source checkout and registerable as an OS service (`systemd`, `launchd`, Windows Service), with an optional Tauri desktop/tray app talking to the same local daemon IPC.
 - **Local-only sharing role:** Explicit `DeviceRole` (`client` default on install, `node`, or `both`). Remote machines can pause or drain a node, but can never enable sharing on a `client`-only machine or raise a node's local hard ceiling.
 - **Per-machine resource & storage controls:** Local enforcement of CPU, RAM, GPU/VRAM, dedicated storage cap, minimum free host disk guard, politeness mode (`dedicated` | `shared` | `idle-only`), and container-first sandboxing (`--network=none` default).
 - **End-to-end encrypted payloads:** Inputs, commands, env vars, logs, and artifacts are encrypted on devices with `orbyn-crypto` (`XChaCha20-Poly1305`) before touching the hub or Cloudflare Tunnel.
@@ -34,7 +34,7 @@ Orbyn Compute solves this using only self-hosted Orbyn infrastructure on `orbyn.
 
 ### `orbyn-compute` (this repository)
 
-Units 1–15 are implemented on `main` across 7 Rust crates (`crates/compute-{contracts,core,crypto,hub,node,mcp,cli}`), 8 Postgres SQLx migrations (`migrations/0001_init.sql`..`0008_account_objects.sql`), cross-OS installers (`scripts/install.sh`, `scripts/install.ps1`), Dockerfiles and Compose stacks (`Dockerfile`, `compose.yaml`, `compose.local.yaml`, `compose.staging.yaml`), and the Tauri v2 + React/TypeScript Desktop app & Web Dashboard (`desktop/`). Product-line staging and cross-repo setup docs live in [orbyn-doc](https://github.com/orbyn-dev/orbyn-doc).
+This checkout includes 7 Rust workspace crates (`crates/compute-{contracts,core,crypto,hub,node,mcp,cli}`), [Postgres SQLx migrations](../migrations), cross-OS installers (`scripts/install.sh`, `scripts/install.ps1`), Dockerfiles and Compose stacks (`Dockerfile`, `compose.yaml`, `compose.local.yaml`, `compose.staging.yaml`), and the Tauri v2 + React/TypeScript Desktop app & Web Dashboard (`desktop/`). Product-line staging and cross-repo setup docs live in [orbyn-doc](https://github.com/orbyn-dev/orbyn-doc).
 
 ### `orbyn-engine` (`orbyn-dev/orbyn-engine`)
 
@@ -50,43 +50,37 @@ Verified capabilities and contracts that `orbyn-compute` builds on:
 - **Self-hosting pattern:** `docs/staging.md` runs `postgres` (Postgres 17), `migrate`, `server`, `worker`, and `cloudflared` with `127.0.0.1`-only bindings, `ORBYN_CLIENT_IP_HEADER=cf-connecting-ip`, and separate internal Docker networks for sensitive listeners (mirroring `keyservice:8443` vs `8480`).
 - **Desktop precedent:** `orbyn-planner` and `orbyn-compute` share the Tauri v2 (`desktop/src-tauri`) over TypeScript/React shell pattern defined in [orbyn-designs](https://github.com/orbyn-dev/orbyn-designs).
 
-## 4. Proposal
+## 4. System design
 
 ### Topology
 
 ```mermaid
-flowchart LR
-  subgraph Laptop["User Laptop / Workstation"]
-    Agent["AI Agent (MCP Client)"] -->|stdio or loopback HTTP| MCP["orbyn-compute mcp"]
-    CLI["orbyn-compute CLI"] --> IPC["Local Daemon IPC"]
-    Tauri["Orbyn Compute App (Tauri)"] --> IPC
-    MCP --> IPC
-  end
-
-  subgraph Host["Self-Hosted Server (Docker Compose + cloudflared, no open ports)"]
-    CF["cloudflared Tunnel"]
-    Engine["orbyn-engine (api.orbyn.dev)"]
-    Hub["orbyn-compute-hub (compute.orbyn.dev)"]
-    PG[("Compute Postgres + Ephemeral Encrypted CAS")]
-    CF --> Engine
-    CF --> Hub
-    Hub <-->|"Internal Docker net: POST /internal/v1/sessions/check"| Engine
-    Hub <--> PG
-  end
-
-  subgraph Nodes["User PCs and Servers (Linux / Windows / macOS)"]
-    N1["Linux Server (role=node, dedicated)"]
-    N2["Windows PC (role=both, shared or idle-only)"]
-    N3["Mac Studio (role=both, shared)"]
-  end
-
-  IPC -->|"wss (30s ping) + <=8 MiB E2E chunks"| CF
-  IPC -->|"OPAQUE login / SAS pairing"| CF
-  N1 -->|"Outbound wss (30s ping) + <=8 MiB E2E chunks"| CF
-  N2 -->|"Outbound wss (30s ping) + <=8 MiB E2E chunks"| CF
-  N3 -->|"Outbound wss (30s ping) + <=8 MiB E2E chunks"| CF
-  N1 <-.->|"Post-v1 Unit 6: direct LAN TLS (Ed25519)"| N2
+sequenceDiagram
+  participant C as CLI, Desktop or MCP client
+  participant E as Engine API
+  participant H as Compute Hub
+  participant D as Compute Postgres
+  participant S as Encrypted file store
+  participant W as Worker daemon
+  C->>E: Sign in and approve device
+  W->>H: Open outbound WebSocket and advertise capacity
+  C->>H: Submit metadata and encrypted inputs
+  H->>E: Check account session on private listener
+  H->>S: Store encrypted chunks
+  H->>D: Admit job and lease eligible shard
+  H-->>W: Dispatch on existing connection
+  W->>H: Fetch inputs and renew lease
+  W->>W: Check local limits, decrypt and run
+  W->>H: Report fenced result and encrypted outputs
+  H->>D: Record completion
+  C->>H: Request status and outputs
+  H-->>C: Deliver status and ciphertext
+  C->>C: Decrypt locally
 ```
+
+Engine handles account verification through its own mail worker. Dedicated
+workers can authenticate with [scoped credentials](setup.md#dedicated-worker-with-limited-credentials).
+The Web Dashboard uses a session in memory and holds no device keys.
 
 ### Owners and crate boundaries
 
@@ -98,7 +92,7 @@ Dependency direction is strictly one-way: binary/UI crates call engine/hub/node 
 | `crates/compute-core` | Pure domain statecharts, `clamp_budget`, filter-then-score scheduler, LPT shard ordering, DAG topological planner, CAS action digest, polyglot workflow/affected planning, warm-cache policy | None | Everywhere |
 | `crates/compute-crypto` | `XChaCha20-Poly1305` chunk/log/manifest sealing, X25519 per-job key wrapping, BLAKE3 Merkle tree builder/verifier over `orbyn-crypto` | None | Devices + CLI + MCP |
 | `crates/compute-hub` | Self-hosted coordinator (`compute.orbyn.dev`): Axum HTTP + WS hub, `orbyn-engine` internal session check, Postgres lease queue, TTL-pruned encrypted CAS | Postgres, HTTP, WS, disk | Server / Hub |
-| `crates/compute-node` | Cross-OS worker daemon: `DeviceRole` enforcement, hardware fingerprinting, CPU/RAM/GPU/storage limiters, LRU cache GC, container & process runners, OS service hooks (`systemd`/`launchd`/Windows Service), local IPC server | OS, Docker/Podman, WS, IPC | Linux, Windows, macOS |
+| `crates/compute-node` | Cross-OS worker daemon: `DeviceRole` enforcement, hardware fingerprinting, CPU/RAM/GPU/storage limiters, LRU cache GC, container & process runners, OS service hooks (`systemd`/`launchd`/Windows Service), local IPC server | OS, Docker CLI, WS, IPC | Linux, Windows, macOS |
 | `crates/compute-mcp` | MCP server (`stdio` and `127.0.0.1` Streamable HTTP) implementing MCP Tasks (`io.modelcontextprotocol/tasks`), `notifications/progress`, and explicit handle tools | stdio / loopback HTTP, IPC | Laptop / Workstation |
 | `crates/compute-cli` | Single `orbyn-compute` binary unifying CLI client, node daemon, MCP server, and hub subcommands | All | Linux, Windows, macOS |
 | `desktop/` | Optional Tauri v2 + TypeScript desktop/tray UI (`Orbyn Compute.app`) running an embedded single-instance `compute-node` background daemon (`File::try_lock()`, live `identity.json` reload, tray residency), styled with the open-source [orbyn-designs](https://github.com/orbyn-dev/orbyn-designs) Light, Dark, and Dim design system (components/icons synced via [design-handoff.md](design-handoff.md)); also compiles via `npm run build:web` to a static **Web Dashboard** served by `compute-hub` (`COMPUTE_WEB_DIST_DIR`) or standalone static hosting (`COMPUTE_CORS_ORIGINS`) with ephemeral in-memory bearer sessions (never `localStorage`/cookies; private E2E keys, logs, artifacts, shell, and MCP config stay Desktop/CLI-only) | Tauri IPC -> Local IPC (Desktop) or ephemeral `fetch` -> Hub HTTP (Web) | Linux, Windows, macOS, Web |
@@ -107,11 +101,11 @@ Dependency direction is strictly one-way: binary/UI crates call engine/hub/node 
 
 ### Local-only `DeviceRole` and Policy Contract
 
-Each machine chooses its role **locally during install** (stored in local config, never synced through Orbyn Engine or mutable by remote peers):
+Each machine chooses its role **locally during setup** (stored in local config, never synced through Orbyn Engine or mutable by remote peers):
 
 | `DeviceRole` | Intended machine | Shares local CPU/RAM/GPU/disk? | Submits remote jobs / runs MCP? |
 | --- | --- | --- | --- |
-| `client` *(default on install)* | Laptop, CLI-only workstation | Never (worker loop disabled) | Yes |
+| `client` *(default policy)* | Laptop, CLI-only workstation | Never (worker loop disabled) | Yes |
 | `node` | Headless Linux/Windows/macOS server | Yes (within local hard ceiling) | Optional CLI inspection only |
 | `both` | Desktop / Mac Studio workstation | Yes when `sharing_enabled = true`; instant toggle via `orbyn-compute share on\|off` or tray | Yes |
 
@@ -129,7 +123,7 @@ Each machine chooses its role **locally during install** (stored in local config
 | **GPU / VRAM** | `gpu_enabled`, `gpu_devices[]`, `max_vram_bytes` | Scheduler admission constraint + exclusive GPU lock per slot; container `--gpus` / `--device` pass-through on Linux/Windows; Metal capability tag on macOS (not mid-job preempted). |
 | **Storage** | `data_dir`, `max_storage_bytes`, `min_free_disk_bytes`, `max_job_scratch_bytes` | Pre-lease `statvfs` / `GetDiskFreeSpaceExW` check; refuses new leases with `disk_pressure` if host free space < `min_free_disk_bytes`; LRU garbage collector evicts unpinned CAS blobs & expired workspaces to stay <= `max_storage_bytes`. |
 | **Politeness & Schedule** | `dedicated` \| `shared` \| `idle-only`, `idle_after_secs`, `pause_on_battery`, quiet hours | OS idle probe (`GetLastInputInfo` on Windows, `CGEventSourceSecondsSinceLastEventType` on macOS, Wayland/X11/logind idle + `/proc/loadavg` on Linux) + AC power check. When user returns in `idle-only`, running lease is paused/gracefully cancelled and re-queued elsewhere. |
-| **Sandbox** | `container` *(default)* \| `process` *(explicit opt-in)* | **`container`:** Docker or rootless Podman with `--network=none` default (`--network=bridge` only if both job requests it and node ceiling permits), `--cap-drop=ALL`, non-root UID, bind-mounted scratch dir only. **`process`:** isolated temp workspace, scrubbed environment (`env_clear()` + explicit allowlist), optional command allowlist, OS resource wrapper above. |
+| **Sandbox** | `container` (default) or `process` (opt-in) | The daemon probes `docker info` and runs `docker run` with network off by default, dropped capabilities, a non-root user, a job workspace and optional caches. A native job requires the local ceiling, active budget and job request to permit `process`. It can access the daemon user's files and network. See [worker setup](setup.md#native-processes-require-explicit-trust). |
 
 ### Data shapes, queue, and scheduling
 
@@ -142,7 +136,7 @@ Each machine chooses its role **locally during install** (stored in local config
 - `shard_edges (job_id, parent_shard_id, child_shard_id, PK(job_id, parent_shard_id, child_shard_id))`
 - `leases (lease_id PK, shard_id FK, device_id FK, expires_at, released_at)` — monotonic UUIDv7/sequence fencing token checked on every progress/log/completion write.
 - `cas_objects (account_id, blake3_hash, size_bytes, expires_at, disk_path, PK(account_id, blake3_hash))`
-- `shard_duration_stats (account_id, shard_key_hash, ema_duration_ms, updated_at)` — feeds LPT ordering without storing plaintext names.
+- `shard_duration_stats (account_id, shard_key_hash, ema_duration_ms, updated_at)` — feeds LPT ordering without storing plaintext names. Affected tests send a versioned BLAKE3 digest of the normalized project scope, target (including command and partition), and container image. The digest stays stable across source edits and job reordering. It only identifies timing history. For keyed shards with a zero estimate, the Hub uses the account’s historical duration or 15 seconds on first submission. An explicit positive estimate takes precedence, and unkeyed shards keep the submitted estimate.
 
 **Submission admission & offline-node routing:**
 
@@ -154,7 +148,7 @@ Each machine chooses its role **locally during install** (stored in local config
 
 **Scheduling algorithm (`compute-core::scheduler`):**
 
-1. **Dequeuing:** When the account's queue is not paused (`account_queue_state.paused = false`), Hub claims ready shards (`state = 'queued' AND deps_remaining_count = 0`) in priority + FIFO + LPT order (`priority_rank DESC, created_at ASC, estimated_ms DESC`) using `FOR UPDATE SKIP LOCKED`.
+1. **Dequeuing:** When the account's queue is not paused (`account_queue_state.paused = false`), Hub claims ready shards (`state = 'queued' AND deps_remaining_count = 0`) in priority + FIFO + LPT order (`priority_rank DESC, created_at ASC, estimated_ms DESC`) using `FOR UPDATE SKIP LOCKED`. With live nodes, each pass checks the first 128 ready shards. If all 128 are blocked, the Hub scans one further page of up to 128 shards, resuming from the last sort key on subsequent blocked passes. A grant, a short page, or an offline fleet resets the scan. The cursor is local to the Hub and grants still require the normal eligibility checks.
 2. **Filter (hard constraints):** Node must be `Ready`, `role IN ('node', 'both')`, `sharing_enabled = true`, not `disk_pressure`, **`active_lease_count < budget.max_concurrent_leases`** (default `2`, clamped `1..=64`, also enforced locally by `compute-node`), **`device_id IN job.wrapped_key_recipients`** (so a node paired *after* job submission is never handed a shard it cannot decrypt), and matching OS/arch/runtime/GPU/VRAM/sandbox/free-RAM/free-CPU/free-storage.
 3. **Score (soft ranking):**
    - `+100` warm cache affinity (node already holds input root or dependency digests in its local CAS report),
@@ -243,14 +237,14 @@ Every device after the first signs in `pending` (`orbyn-core/src/accounts/login.
 
 ### CLI, installer, and MCP interface
 
-**Installer & distribution (`compute.orbyn.dev`):**
-- Linux/macOS: `curl -fsSL https://compute.orbyn.dev/install.sh | sh`
-- Windows: `irm https://compute.orbyn.dev/install.ps1 | iex`
-- Both fetch platform release tarball/zip + `SHA256SUMS`, verify SHA-256 locally before installing `orbyn-compute`, default `role = client` (no background sharing enabled unless the user configures `node` or `both`), and print next steps.
+[Install from source](setup.md#install-from-source) with `cargo install --locked --path crates/compute-cli`.
+The installer scripts require hosted archives and checksums. Public release
+availability is unverified. A new policy starts as a client. Pairing without
+an existing policy defaults to `both`, so pass `--role client` on submitters.
 
 **CLI commands (`--json` supported on all read/control commands):**
-- `orbyn-compute signup` / `verify-email` / `login` / `pair --code <XXXX-XXXX> --hub <URL>` / `devices [approve <id> | remove <id>]` / `logout [--forget]`
-- `orbyn-compute node init --role node|both --mode dedicated|shared|idle-only --cpu <N|%> --ram <size> --storage <size> --min-free-disk <size> --sandbox container|process`
+- `orbyn-compute signup` / `verify-email` / `login` / `pair --code <XXXX-XXXX> --hub <URL>` / `devices [list | status | approve <id> | deny <id>]` / `logout [--forget]`
+- `orbyn-compute node init --role client|node|both --mode dedicated|shared|idle-only --cpu <N> --ram <size> --storage <size> --min-free-disk <size> --sandbox container|process`
 - `orbyn-compute node limits show | set ...` (`--ceiling` required locally to raise hard caps; `--allow-shell true` enables opt-in E2E remote shell)
 - `orbyn-compute share on|off`, `node start|pause|drain|rename <name>|quiet-hours|wol|wake <id>`, `service install|uninstall|status|logs`, `cache status|prune`, `keys rotate`, `snapshots list [--dir <DIR>] [--limit <N>]`
 - `orbyn-compute nodes`, `presets [--category build-test|ai-batch]`, `test [dir] [--framework auto|cargo|cargo-nextest|vitest|playwright|pytest|go-test|generic] [--shards <1..=64>] [--nextest] [--check] [--clippy|--include-clippy] [--filter <EXPR>] [--sparse <PATH>...] [--affected --base-ref <REF> --features <CSV> --dry-run] [--no-warm-cache] [--cache-scope <KEY>] [--cache-read-only] [--cache-mount <SPEC>...] [--cache-ecosystem <ECOSYSTEM>...]` (auto-shards `cargo`/`cargo-nextest`, `vitest`, `playwright`, `pytest`, `go-test`, or plans mixed-toolchain affected targets and records EMA shard durations), `bisect --good <REV> --bad <REV> [--first-parent] [--max-parallel <N>] [--retries <N>] [--skip-exit-code <CODE>] -- <cmd...>` (parallel N-ary bisect via bounded pure-Rust `git archive` extraction; advisory-only revert command), `watch [dir]`, `run [--preset <id>] [--shards <1..=64>] [--os ...] [--gpu] [--vram-gib <N>] [--node ...] [--sync .] [--sparse <PATH>...] [--priority ...] [--no-warm-cache] [--cache-scope <KEY>] [--cache-read-only] [--cache-mount <SPEC>...] [--cache-ecosystem <ECOSYSTEM>...] -- <cmd...>`, `fanout ...`, `dag ...`, `jobs`, `status <id>`, `logs <id> [-f]`, `artifacts <id> -o <dir>`, `cancel <id>`, `shell <device-id>`, `queue status|pause|resume|priority <id> <priority>`
@@ -307,6 +301,36 @@ Every device after the first signs in `pending` (`orbyn-core/src/accounts/login.
   "artifacts_manifest": "blake3:9f82c1..."
 }
 ```
+
+### Agent verification and compute optimization
+
+The [Engineering integration contract](engineering-integration.md) keeps
+agent intent and review authority at the client. Engine validates identity.
+The Hub remains the compute relay and lease authority. Local CLI and MCP
+share the [change and verification protocol](agent-changes.md). Private Git
+objects pin selected content and dependencies. The verification request
+binds the candidate, policy and timeout. A job-key authenticator binds
+subscription metadata to the candidate and origin. A passing remote check
+requires the exact shard set, completed states and explicit zero exit codes.
+Evidence is advisory. The [GitHub adapter](github-integration.md) checks
+a separate hosted run on the exact PR head or merge-group commit.
+
+Migrations 0009 and 0010 add worker duration, scoped reuse and detached
+execution tracking. Transactional election serializes eligible work per
+account and action hash. Followers keep separate job records and require
+source envelope coverage for all recipients and the submitter. Cancellation
+detaches a subscriber. The last subscriber releases the lease. A retained
+lease keeps its original job keys and fence. Expiry, failure and revocation
+allow remaining eligible work to be scheduled again. Successful reuse
+requires a live cache entry and available output content where applicable.
+
+Only successful uncached execution samples train duration estimates.
+Desktop, Web and MCP distinguish reuse and measured worker elapsed time.
+The [optimizer](compute-throughput.md) evaluates fan-out within eligible
+capacity and local ceilings. Full workspace inputs remain the default.
+Sparse Cargo reuse requires an explicit hermetic declaration and an
+isolated, offline runner with a pinned image and platform. Shadow comparisons
+bypass reuse. A discrepancy disables the local optimization.
 
 ## 5. Alternatives rejected
 
@@ -371,9 +395,9 @@ Every device after the first signs in `pending` (`orbyn-core/src/accounts/login.
 - **Self-hosted & standalone Web Dashboard (`desktop/` -> `npm run build:web`):** Setting `COMPUTE_WEB_DIST_DIR` on `compute-hub` serves the static SPA bundle with strict `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `Content-Security-Policy` headers while keeping `/v1/*` and `/health` isolated (unknown `/v1/*` routes return JSON `404`). Standalone static hosting (e.g. Cloudflare Pages / Vercel) can target a Hub origin via `COMPUTE_CORS_ORIGINS`. Browser sessions store bearer tokens strictly in module memory (cleared on disconnect or tab close) and disable local-key actions (`This Machine`, `+ Run Job`, `Shell`, decrypted logs/artifacts, and local MCP file writes).
 - Wire structs use `#[serde(default)]` for additive fields and ignore unknown fields on read so older nodes and newer Hubs coexist cleanly during rolling updates. Nodes advertise `supported_manifest_versions` (defaulting to `[1]` when omitted by legacy nodes; `[1, 2, 3]` on Phase 1b+ nodes), and the scheduler excludes nodes lacking the job's `manifest_version` (both on initial admission and during `waiting_for_node` activation) while Hub and nodes still accept v1 inline and v2 tree manifests. During rolling upgrades, CLI, Desktop, and MCP submitters select the newest compatible version (`v3 -> v2 -> v1`) from `GET /v1/nodes` (with v2 fallback when `role == node` or no AOK is held) and retry once on `no_capable_node`.
 - `node-policy.toml` carries `schema_version = 1` with explicit forward-migration errors if an older binary encounters a newer policy schema.
-- Postgres schema uses sequential forward-only SQLx migrations (`migrations/0001_...` through `0008_account_objects.sql`, adding `account_objects`, `submitter_claims`, and `compute_aok_head`).
+- Postgres schema uses sequential forward-only SQLx migrations in [migrations](../migrations), including shared actions and detached execution.
 - CI enforces `ts-rs` TypeScript binding parity between `compute-contracts` and `desktop/`.
-- **Desktop embedded daemon & Docker Hub deployment (Unit 15):** `compute_node::daemon` provides a reusable in-process daemon runner (`start_or_attach_node_daemon` / `start_node_daemon_exclusive`) protected by an OS exclusive lock (`File::try_lock()` on `<ipc_endpoint>.lock` / `daemon.lock`) and live `identity.json` reload (`notify_identity_changed()`). `Orbyn Compute.app` spawns it at startup (attaching without interference if an external CLI or OS-service daemon already owns the IPC endpoint), stays resident in the menu-bar tray on window close, and cleanly shuts down on Quit. Self-hosted deployments run `Dockerfile` (`node:22-alpine` + `rust:1.90-bookworm` + non-root `debian:bookworm-slim` runtime on `127.0.0.1:19090` serving `COMPUTE_WEB_DIST_DIR`) via `compose.yaml` (or `compose.yaml` + `compose.local.yaml` targeting `host.docker.internal:8081` alongside local `orbyn-engine` on `:8080` public / `:8081` internal and a dedicated `orbyn_compute_local` Postgres DB).
+- **Desktop embedded daemon & Docker Hub deployment (Unit 15):** `compute_node::daemon` provides a reusable in-process daemon runner (`start_or_attach_node_daemon` / `start_node_daemon_exclusive`) protected by an OS exclusive lock (`File::try_lock()` on `<ipc_endpoint>.lock` / `daemon.lock`) and live `identity.json` reload (`notify_identity_changed()`). `Orbyn Compute.app` spawns it at startup (attaching without interference if an external CLI or OS-service daemon already owns the IPC endpoint), stays resident in the menu-bar tray on window close, and cleanly shuts down on Quit. The [operator guide](deployment.md) documents native hosting and the multi-stage [Docker build](../Dockerfile), local networks, private authentication and readiness checks.
 - **Related documentation:** Operator staging & production runbooks live in the [Deployment Guide](deployment.md); product-line staging & cross-repo setup lives in [orbyn-doc](https://github.com/orbyn-dev/orbyn-doc); shipped UI components, tokens, and app-icon sync live in [design-handoff.md](design-handoff.md) and [orbyn-designs](https://github.com/orbyn-dev/orbyn-designs).
 
 ## 9. Security and privacy
@@ -382,12 +406,12 @@ Every device after the first signs in `pending` (`orbyn-core/src/accounts/login.
   - **Local machine** is authoritative for `DeviceRole`, hard ceilings, storage guards, politeness mode, and allowed sandbox. Remote callers can never widen these.
   - **Orbyn Engine** is authoritative for accounts, passwords (OPAQUE), 2FA, device keys, SAS approvals, and revocations.
   - **Compute Hub** is authoritative for queues, leases, fencing tokens, and CAS quota/TTL.
-- **Two-layer node authentication:** To connect to `compute-hub`, a node must present **both**: (1) a valid `orbyn-engine` bearer session verified via `check_session` (`device_state == Trusted`), **and** (2) an Ed25519 signature (`orbyn/compute-connect/v1`) over a Hub-issued challenge nonce, `device_id`, `account_id`, and timestamp. A stolen bearer token without the OS-keychain Ed25519 private key cannot impersonate a node.
+- **Worker authentication.** An account device presents a trusted Engine session. A scoped worker instead presents its registered, unexpired certificate. Hub rejects combining the two credentials. Both paths require proof of key possession through a signed connection challenge.
 - **E2E encryption & metadata visibility:**
   - *Hidden from Hub and Cloudflare:* Source code, commands, arguments, environment variables, stdout/stderr logs, output artifacts, and repo/shard names.
   - *Visible to Hub (explicitly accepted):* `account_id`, `device_id`s, job/shard IDs, state transitions, timing, priority, OS/RAM/GPU constraint tags, `shard_key_hash`, and encrypted BLAKE3 chunk hashes/sizes.
-- **Important v1 trust boundary caveat:** As documented in `orbyn-engine/docs/engineering.md`, until Orbyn Engine's connected-app grants (or Unit 6 scoped compute-only worker certificates) ship, a **trusted device on an Orbyn account holds all account zone keys** (including Planner/Notes). In v1, docs and CLI `node init` explicitly warn users to approve only **their own trusted machines**, never shared or third-party servers.
-- **Sandbox & supply chain:** Container sandbox defaults to `--network=none`, `--cap-drop=ALL`, non-root user, and only the job scratch mount. `install.sh` and `install.ps1` verify SHA-256 digests before installing binaries. Secrets, tokens, and keys are never logged or included in error types.
+- **Trust boundary.** Fully trusted devices can receive account keys beyond Compute. Approve only machines you control. Use scoped worker credentials for dedicated nodes. Workers still see decrypted inputs and commands.
+- **Sandbox and supply chain.** A container mounts the job workspace and optionally caches. Process execution provides no host isolation. Review the source and runtime images. Keep tokens, worker keys and account files outside submitted directories.
 
 ## 10. Build plan
 
@@ -408,5 +432,5 @@ Every device after the first signs in `pending` (`orbyn-core/src/accounts/login.
 | --- | --- | --- |
 | Exact Hub ephemeral CAS retention TTL and global disk budget on the `orbyn.dev` host? | Anh | **Resolved (Unit 2):** Configurable via `COMPUTE_CAS_TTL_SECS` (default `7 days`) and `COMPUTE_CAS_MAX_BYTES` (default `50 GiB`). |
 | Should Unit 6 scoped compute-only node credentials be issued by a trusted device and verified by `compute-hub` alone, or wait for `orbyn-engine`'s planned connected-app grants? | Anh | **Resolved (Unit 6):** Trusted devices issue Ed25519-signed `ScopedWorkerCert` credentials (`version = 1`, `scopes = ["compute:worker"]`) registered via `POST /v1/workers/scoped` and revoked via `DELETE /v1/workers/scoped/{id}`. `compute-hub` enforces `role = node` on WS connect and restricts HTTP access strictly to `/v1/cas/*` via `Authorization: OrbynScoped`, while `orbyn-engine` `/v1/zones` and Hub job/admin routes reject scoped worker credentials (`401`). |
-| On Linux servers, should rootless Podman and Docker both be supported in Unit 2, or Docker first with Podman in Unit 6? | Anh | **Resolved (Unit 2+):** Docker and rootless Podman compatible CLI (`container` runner) supported cleanly via `ContainerRunner`. |
+| On Linux servers, should rootless Podman and Docker both be supported in Unit 2, or Docker first with Podman in Unit 6? | Anh | **Resolved (Unit 2+):** The daemon invokes `docker`. Other runtimes need a compatible executable and a verified `docker info` response. |
 | Have the `orbyn-compute` frame set / brief in `orbyn-designs` been synced with the shipped Desktop & Web UI and icon set? | Anh | **Handoff Ready (Unit 15+):** Shipped Desktop/Web UI, tokens, responsive breakpoints, and icon inventory are documented in [design-handoff.md](design-handoff.md) for syncing [orbyn-designs](https://github.com/orbyn-dev/orbyn-designs) and updating `desktop/src-tauri/icons/`. |

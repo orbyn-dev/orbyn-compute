@@ -58,8 +58,22 @@ pub struct LeaseSweepOutcome {
     pub cancel_targets: Vec<ActiveCancelTarget>,
 }
 
+/// Every field in the ready queue ordering, including both parts of the shard key.
+/// Retaining values rather than a row reference lets a scan survive a cancelled job.
+#[derive(Clone, Debug)]
+pub(crate) struct ReadyCursor {
+    priority_rank: i16,
+    created_at: DateTime<Utc>,
+    estimated_ms: i64,
+    shard_index: i32,
+    shard_id: String,
+    job_id: String,
+}
+
 #[derive(sqlx::FromRow)]
 struct ReadyRow {
+    priority_rank: i16,
+    created_at: DateTime<Utc>,
     job_id: String,
     account_id: String,
     submitter_device_id: String,
@@ -137,8 +151,18 @@ pub async fn load_ready_candidates(
     pool: &PgPool,
     limit: i64,
 ) -> Result<Vec<ReadyShardCandidate>, HubError> {
+    Ok(load_ready_page(pool, limit, None).await?.0)
+}
+
+/// Return a continuation only for full pages. Negating descending fields makes
+/// the row comparison advance in exactly the same direction as ORDER BY.
+pub(crate) async fn load_ready_page(
+    pool: &PgPool,
+    limit: i64,
+    after: Option<&ReadyCursor>,
+) -> Result<(Vec<ReadyShardCandidate>, Option<ReadyCursor>), HubError> {
     let rows: Vec<ReadyRow> = sqlx::query_as(
-        "SELECT j.id AS job_id, j.account_id, j.submitter_device_id, j.kind, j.priority,
+        "SELECT j.priority_rank, j.created_at, j.id AS job_id, j.account_id, j.submitter_device_id, j.kind, j.priority,
                 j.retry_policy, j.failure_policy, j.queue_timeout_secs,
                 j.manifest_digest_json, j.manifest_ref_json, j.sealed_manifest,
                 j.wrapped_keys_json, j.wrapped_key_recipients,
@@ -154,18 +178,39 @@ pub async fn load_ready_candidates(
          WHERE s.state = 'queued'
            AND s.deps_remaining_count = 0
            AND NOT COALESCE(qs.paused, FALSE)
+           AND ($2::smallint IS NULL OR
+                (-j.priority_rank, j.created_at, -s.estimated_ms, s.shard_index, s.shard_id, j.id)
+                > (-$2::smallint, $3::timestamptz, -$4::bigint, $5::int, $6::text, $7::text))
          ORDER BY
              j.priority_rank DESC,
              j.created_at ASC,
              s.estimated_ms DESC,
              s.shard_index ASC,
-             s.shard_id ASC
+             s.shard_id ASC,
+             j.id ASC
          LIMIT $1",
     )
     .bind(limit)
+    .bind(after.map(|key| key.priority_rank))
+    .bind(after.map(|key| key.created_at))
+    .bind(after.map(|key| key.estimated_ms))
+    .bind(after.map(|key| key.shard_index))
+    .bind(after.map(|key| key.shard_id.as_str()))
+    .bind(after.map(|key| key.job_id.as_str()))
     .fetch_all(pool)
     .await?;
 
+    let next = rows
+        .last()
+        .filter(|_| i64::try_from(rows.len()) == Ok(limit))
+        .map(|row| ReadyCursor {
+            priority_rank: row.priority_rank,
+            created_at: row.created_at,
+            estimated_ms: row.estimated_ms,
+            shard_index: row.shard_index,
+            shard_id: row.shard_id.clone(),
+            job_id: row.job_id.clone(),
+        });
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         let manifest_digest = row
@@ -217,7 +262,7 @@ pub async fn load_ready_candidates(
             has_parents: row.has_parents,
         });
     }
-    Ok(out)
+    Ok((out, next))
 }
 
 /// Atomically claims `(job_id, shard_id)` with `FOR UPDATE SKIP LOCKED`, inserts a new monotonic
@@ -230,38 +275,58 @@ pub async fn grant_lease_for_ready_shard(
     lease_ttl_secs: u64,
 ) -> Result<Option<LeaseGrant>, HubError> {
     let mut tx: Transaction<'_, Postgres> = pool.begin().await?;
-    let row: Option<(String, i32, i32)> = sqlx::query_as(
-        "SELECT state, deps_remaining_count, attempt
-         FROM shards
-         WHERE job_id = $1 AND shard_id = $2
-         FOR UPDATE SKIP LOCKED",
+    // Lock the candidate and elect the action owner in one round trip. A fresh
+    // statement after election is required for READ COMMITTED visibility.
+    let row: Option<(i32, Option<String>, bool)> = sqlx::query_as(
+        "SELECT s.attempt,
+                CASE WHEN s.use_action_cache THEN NULLIF(s.action_key_hash, '') END,
+                CASE WHEN s.use_action_cache AND s.action_key_hash <> ''
+                     THEN pg_try_advisory_xact_lock(hashtextextended(
+                         jsonb_build_array(j.account_id, s.action_key_hash)::text, 0))
+                     ELSE TRUE END
+         FROM shards s JOIN jobs j ON j.id = s.job_id
+         WHERE s.job_id = $1 AND s.shard_id = $2 AND s.state = 'queued'
+           AND s.deps_remaining_count = 0
+           AND NOT EXISTS (SELECT 1 FROM account_queue_state qs
+                           WHERE qs.account_id = j.account_id AND qs.paused)
+         FOR UPDATE OF j, s SKIP LOCKED",
     )
     .bind(job_id)
     .bind(shard_id)
     .fetch_optional(&mut *tx)
     .await?;
 
-    let Some((state_raw, deps, attempt)) = row else {
+    let Some((attempt, action_key, true)) = row else {
         return Ok(None);
     };
-    if parse_shard_state(&state_raw)? != ShardState::Queued || deps != 0 {
-        return Ok(None);
-    }
-
-    let queue_paused: bool = sqlx::query_scalar(
-        "SELECT COALESCE(
-            (SELECT qs.paused
-             FROM jobs j
-             LEFT JOIN account_queue_state qs ON qs.account_id = j.account_id
-             WHERE j.id = $1),
-            FALSE
-         )",
-    )
-    .bind(job_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    if queue_paused {
-        return Ok(None);
+    if let Some(key) = action_key {
+        // A single snapshot observes either a live owner or its committed result.
+        // Compare full account and action keys even on advisory hash collisions.
+        let (active, reusable, account_id): (bool, bool, String) = sqlx::query_as(
+            "SELECT EXISTS (
+                SELECT 1 FROM shards s
+                JOIN jobs leader ON leader.id = s.job_id
+                JOIN jobs follower ON follower.id = $1 AND follower.account_id = leader.account_id
+                WHERE s.use_action_cache AND s.action_key_hash <> '' AND s.action_key_hash = $2
+                  AND s.state IN ('leased', 'staging', 'running', 'uploading')
+                  AND action_covers_devices(leader.wrapped_keys_json,
+                                           follower.wrapped_key_recipients, follower.submitter_device_id)
+            ), EXISTS (SELECT 1 FROM reusable_shard_actions WHERE job_id = $1 AND shard_id = $3),
+               (SELECT account_id FROM jobs WHERE id = $1)",
+        )
+        .bind(job_id)
+        .bind(&key)
+        .bind(shard_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if active && !reusable {
+            return Ok(None);
+        }
+        if reusable {
+            resolve_ready_action_cache_hits_in_tx(&mut tx, &account_id, job_id).await?;
+            tx.commit().await?;
+            return Ok(None);
+        }
     }
 
     let ttl_i32 = i32::try_from(lease_ttl_secs).unwrap_or(30);
@@ -600,11 +665,13 @@ pub async fn complete_shard(
         .transpose()
         .map_err(|e| HubError::Internal(e.to_string()))?;
 
+    let dur_i64 = i64::try_from(duration_ms).unwrap_or(i64::MAX);
     let meta: (String, String, String, serde_json::Value, bool, String) = sqlx::query_as(
         "UPDATE shards s
          SET state = 'completed',
              lease_id = NULL,
              output_digest_json = $3,
+             duration_ms = $4,
              exit_code = 0
          FROM jobs j
          WHERE s.job_id = $1 AND s.shard_id = $2 AND j.id = s.job_id
@@ -614,6 +681,7 @@ pub async fn complete_shard(
     .bind(job_id)
     .bind(shard_id)
     .bind(&digest_json)
+    .bind(dur_i64)
     .fetch_one(&mut *tx)
     .await?;
 
@@ -661,7 +729,6 @@ pub async fn complete_shard(
 
     // Update EMA duration statistics when shard_key_hash is non-empty.
     if !meta.1.is_empty() {
-        let dur_i64 = i64::try_from(duration_ms).unwrap_or(i64::MAX);
         sqlx::query(
             "INSERT INTO shard_duration_stats (account_id, shard_key_hash, ema_duration_ms, updated_at)
              VALUES ($1, $2, $3, now())
@@ -707,6 +774,11 @@ pub async fn fail_shard(
         .bind(lid)
         .execute(&mut *tx)
         .await?;
+
+    if super::retire_detached(&mut tx, lid).await? {
+        tx.commit().await?;
+        return Ok(Vec::new());
+    }
 
     let row: (serde_json::Value, i32, i32, String, String) = sqlx::query_as(
         "SELECT s.constraints_json, s.attempt, s.max_attempts, j.failure_policy, j.retry_policy
@@ -972,6 +1044,16 @@ pub async fn sweep_expired_leases(
             continue;
         }
 
+        if super::retire_detached(&mut tx, lease_id).await? {
+            tx.commit().await?;
+            outcome.expired_leases.push(ActiveLeaseRef {
+                job_id,
+                shard_id,
+                lease_id: u64::try_from(lease_id).unwrap_or(0),
+            });
+            continue;
+        }
+
         let retry_policy = parse_retry_policy(&retry_raw)?;
         let failure_policy = parse_failure_policy(&fail_raw)?;
         let started_execution = matches!(state, ShardState::Running | ShardState::Uploading);
@@ -1014,6 +1096,11 @@ pub async fn sweep_expired_leases(
         });
     }
 
+    let mut tx = pool.begin().await?;
+    outcome
+        .cancel_targets
+        .extend(super::jobs::release_unsubscribed(&mut tx, None).await?);
+    tx.commit().await?;
     Ok(outcome)
 }
 

@@ -1,44 +1,112 @@
-# Orbyn Compute — Deployment Runbook (Staging, Production & Local Docker)
+# Operate a Compute Hub
 
-Operator guide for deploying self-hosted `compute-hub`, the Web Dashboard, and Compute Postgres alongside [Orbyn Engine](https://github.com/orbyn-dev/orbyn-engine). Product-line staging coordination lives in [orbyn-doc](https://github.com/orbyn-dev/orbyn-doc); the system design contract lives in [architecture.md](architecture.md).
+Use this guide to run a coordinator. To join an existing fleet, follow
+[client and worker setup](setup.md). For the whole product line, see
+[Orbyn deployment](https://github.com/orbyn-dev/orbyn-doc/blob/main/docs/deployment.md)
+and the [Compute architecture](architecture.md).
 
----
+## Identity and email
 
-## 1. Architecture & Topology
+Deploy [Orbyn Engine](https://github.com/orbyn-dev/orbyn-engine) first. Its
+public API handles sign-up, email verification, sign-in and device approval.
+The Hub calls only the private session endpoint for account validation.
+Keep the Engine database separate from Compute Postgres.
 
-```text
-Internet ─► Cloudflare Tunnel (cloudflared)
-                 │
-                 ├─► https://compute.orbyn.dev (or compute-staging.orbyn.dev)
-                 │       └─► compute-hub (:8080 in container / 127.0.0.1:19090 host loopback)
-                 │             ├─ REST + WS (/v1/*, /health, /ready)
-                 │             ├─ Web Dashboard SPA (/srv/orbyn-compute/web via COMPUTE_WEB_DIST_DIR)
-                 │             ├─ Ephemeral E2E CAS (/var/lib/orbyn-compute/cas)
-                 │             ├─ Compute Postgres (orbyn_compute, dedicated DB)
-                 │             └─ Private Docker net (orbyn-engine-staging_internal)
-                 │                    └─► POST /internal/v1/sessions/check (orbyn-engine :8081)
-                 │
-                 └─► https://api.orbyn.dev (or api-staging.orbyn.dev) ─► orbyn-engine (:8080 public)
+```mermaid
+flowchart LR
+  Client -->|HTTPS| Public[Engine public API 8080]
+  Client -->|HTTPS| Hub[Compute Hub]
+  Worker[Compute worker] -->|WSS| Hub
+  Hub -->|private session check| Internal[Engine internal API 8081]
+  Public --> Identity[(Engine database)]
+  Internal --> Identity
+  Mail[Engine mail worker] --> Identity
+  Mail --> SMTP[SMTP provider]
+  Hub --> Jobs[(Compute database)]
+  Hub --> Files[(Encrypted storage)]
 ```
 
-- **Single hardened runtime container (`Dockerfile`):** Multi-stage build compiles `desktop/dist` (`node:22-alpine`) and `orbyn-compute` (`rust:1.90-bookworm`) into a minimal `debian:bookworm-slim` image running as non-root `orbyn` (`10001:10001`).
-- **Session validation:** `compute-hub` never exposes or validates sessions through the public tunnel. It calls `orbyn-engine`'s private internal listener (`POST /internal/v1/sessions/check`) over a private Docker network (`orbyn-engine-staging_internal` or production equivalent) with `ORBYN_ENGINE_INTERNAL_TOKEN`.
-- **Database isolation:** Compute fleet, queue, shard, lease, and pairing tables live in a dedicated Postgres database (`orbyn_compute`), separate from `orbyn-engine`'s database.
+- Follow [Engine local setup](https://github.com/orbyn-dev/orbyn-engine/blob/main/docs/local.md)
+  for development. Run `scripts/local.sh setup` once in Engine, preserve
+  `ORBYN_AUTH_SETUP`, then run `scripts/local.sh up` and `scripts/local.sh status`.
+  For disposable invite-only staging accounts, use
+  `scripts/local.sh invite create --count 1 --label local` and
+  `scripts/local.sh codes` privately. The development worker logs codes
+  with `ORBYN_MAIL=log-codes`. Never use that mode with real users.
+- For actual email delivery, run the **Engine mail worker** alongside the
+  Engine server. Leave `ORBYN_MAIL` empty and configure `ORBYN_SMTP_URL`
+  with TLS and `ORBYN_MAIL_FROM` following
+  [Engine deployment](https://github.com/orbyn-dev/orbyn-engine/blob/main/docs/deployment.md).
+  If delivery stalls, check the worker, sender verification and SMTP errors.
+  Compute workers run jobs and never need mail credentials.
+- Set Engine's `ORBYN_INTERNAL_ADDR` to `127.0.0.1:8081` for two native
+  services on the same host or `0.0.0.0:8081` inside an isolated container
+  network. Never publish this port. Give Hub's `ORBYN_ENGINE_INTERNAL_TOKEN`
+  the same secret as Engine's `ORBYN_INTERNAL_TOKEN`. Keep both out of client
+  settings. Hub uses `POST /internal/v1/sessions/check` on port 8081.
+- Allow the dashboard origin in Engine's `ORBYN_ALLOWED_ORIGINS` and Hub's
+  `COMPUTE_ALLOWED_ORIGINS`. Give clients the two public origins only.
+  Use HTTPS and WSS off loopback.
 
----
+## Local Docker Compose
 
-## 2. Prerequisites
+**Engine also in Docker.** Follow [the shared private network recipe](https://github.com/orbyn-dev/orbyn-doc/blob/main/docs/local-setup.md#4-orbyn-compute).
+It attaches the Engine server and Hub to a common network with the private
+address `http://engine-api:8081`. Engine's published port 8080 cannot perform
+internal checks. The host overlay below is for a different layout.
 
-1. **Running `orbyn-engine` stack** exposing:
-   - Private internal listener: `ORBYN_INTERNAL_ADDR=0.0.0.0:8081` on an isolated internal Docker network (e.g. `orbyn-engine-staging_internal`).
-   - Shared internal secret: `ORBYN_INTERNAL_TOKEN` (must match `ORBYN_ENGINE_INTERNAL_TOKEN` below).
-   - `ORBYN_ALLOWED_ORIGINS` including `https://compute-staging.orbyn.dev` (staging) or `https://compute.orbyn.dev` (production).
-2. **Docker Engine + Docker Compose v2** on the host.
-3. **Cloudflare Tunnel token** (`CLOUDFLARE_TUNNEL_TOKEN`) for public HTTPS/WSS ingress without opening inbound firewall ports.
+**Engine running directly on the host.** Ensure Engine's private listener
+is reachable from the Docker bridge and restricted to that private path.
+A loopback-only listener may be unreachable from Linux containers. Prefer
+the shared network or two native services if you cannot isolate the bridge.
+Supply `ORBYN_ENGINE_INTERNAL_TOKEN` via the environment. The local overlay
+uses a development-only database password and `http://host.docker.internal:8081`.
 
----
+```sh
+docker compose -f compose.yaml -f compose.local.yaml config --quiet
+docker compose -f compose.yaml -f compose.local.yaml up --build -d
+docker compose -f compose.yaml -f compose.local.yaml ps
+```
 
-## 3. Staging Deployment (`compose.staging.yaml`)
+**Existing private Engine endpoint.** For the base file alone, supply
+`COMPUTE_POSTGRES_PASSWORD` (URL-safe), `ORBYN_ENGINE_INTERNAL_URL` and
+`ORBYN_ENGINE_INTERNAL_TOKEN` through your secret manager. Confirm the
+endpoint is reachable from the Hub container. Run `docker compose up --build -d`.
+
+Both configurations serve the Hub and Web Dashboard on
+`http://127.0.0.1:19090` by default. The image builds the web assets and
+Rust CLI, then runs as UID 10001. Postgres and encrypted files use separate
+volumes. Use the same Compose files with `down` to stop, preserving volumes.
+
+## Native Hub
+
+[Install the CLI](setup.md#install-from-source) on the server. Provision a
+dedicated Postgres 17 database and owner with migration privileges. Run Hub
+as an unprivileged service user. Configure its environment before startup.
+
+| Variable | Local value or source |
+| --- | --- |
+| `COMPUTE_DATABASE_URL` | Private connection URL for the Compute database, supplied by your secret manager |
+| `COMPUTE_BIND` | `127.0.0.1:19090` to avoid Engine's public port |
+| `ORBYN_ENGINE_INTERNAL_URL` | `http://127.0.0.1:8081` for same-host native Engine |
+| `ORBYN_ENGINE_INTERNAL_TOKEN` | Shared private secret described above |
+| `COMPUTE_CAS_DIR` | Absolute writable directory outside synced workspaces |
+| `COMPUTE_WEB_DIST_DIR` | Optional absolute path to `desktop/dist` after `npm --prefix desktop ci` and `npm --prefix desktop run build:web` |
+
+```sh
+orbyn-compute hub migrate
+orbyn-compute hub serve
+```
+
+The first command applies pending migrations and exits. Serving also checks
+and applies migrations at startup. Keep the second command running under a
+service manager. [Verify the installation](#verify-the-installation) before
+connecting users. The server does not require Docker to run natively.
+
+## Staging deployment
+
+Use Docker Compose with [Engine staging](https://github.com/orbyn-dev/orbyn-engine/blob/main/docs/staging.md).
+Check the private network name and service alias first.
 
 1. Create `.env.staging` from `.env.staging.example` (never commit `.env.staging`):
 
@@ -51,11 +119,11 @@ Internet ─► Cloudflare Tunnel (cloudflared)
    - `ORBYN_ENGINE_INTERNAL_URL=http://server:8081`
    - `ORBYN_ENGINE_INTERNAL_TOKEN` (matching `orbyn-engine`'s `ORBYN_INTERNAL_TOKEN`)
    - `ENGINE_INTERNAL_NETWORK=orbyn-engine-staging_internal`
-   - `CLOUDFLARE_TUNNEL_TOKEN`
+   - `CLOUDFLARE_TUNNEL_TOKEN` if using the tunnel profile
    - `COMPUTE_ALLOWED_ORIGINS=https://compute-staging.orbyn.dev`
    - `HUB_PORT=19090` (loopback `127.0.0.1:19090`, avoiding collision with `orbyn-account` on `18082`)
 
-3. Build and start the stack:
+3. Build and start the stack. Omit `--profile tunnel` for loopback-only testing. Staging trusts the Cloudflare client IP header. Restrict ingress to a trusted proxy before serving external requests.
 
    ```sh
    docker compose -f compose.staging.yaml --env-file .env.staging --profile tunnel up -d --build
@@ -68,35 +136,20 @@ Internet ─► Cloudflare Tunnel (cloudflared)
 
 ---
 
-## 4. Production Deployment (`compute.orbyn.dev`)
+## Production deployment
 
 Production follows the exact same hardened pattern as `compose.staging.yaml`:
 
 - Use a pinned Postgres image digest (`postgres:17-bookworm@sha256:...`) and dedicated production `orbyn_compute` database + credentials.
 - Attach `compute-hub` to the production `orbyn-engine` private internal network (`ORBYN_ENGINE_INTERNAL_URL=http://server:8081` + `ORBYN_ENGINE_INTERNAL_TOKEN`).
 - Set `COMPUTE_ALLOWED_ORIGINS=https://compute.orbyn.dev`.
-- Set `COMPUTE_CLIENT_IP_HEADER=cf-connecting-ip` so pairing/API rate limiters read real client IPs behind Cloudflare Tunnel.
+- Only behind a trusted Cloudflare proxy, set `COMPUTE_CLIENT_IP_HEADER=cf-connecting-ip` so pairing/API rate limiters read real client IPs behind Cloudflare Tunnel.
 - Keep `COMPUTE_WEB_DIST_DIR=/srv/orbyn-compute/web` (the `Dockerfile` default), `cap_drop: [ALL]`, `security_opt: ["no-new-privileges:true"]`, `read_only: true`, `tmpfs: [/tmp]`, and non-root `USER 10001:10001`.
 - Bind any host port strictly to loopback (`127.0.0.1:19090:8080`), never `0.0.0.0`, when ingress is handled by `cloudflared`.
 
 ---
 
-## 5. Local Docker Dev (`compose.yaml` + `compose.local.yaml`)
-
-For local containerized testing against an `orbyn-engine` running on the Docker host (`ORBYN_INTERNAL_ADDR=0.0.0.0:8081`):
-
-```sh
-ORBYN_ENGINE_INTERNAL_TOKEN=change-me \
-docker compose -f compose.yaml -f compose.local.yaml up --build
-```
-
-- Exposes Hub + Web Dashboard on `http://127.0.0.1:19090`.
-- Uses `host.docker.internal:host-gateway` to reach `http://host.docker.internal:8081` (or override `ORBYN_ENGINE_INTERNAL_PORT` if different).
-- Includes local dev CORS origins (`http://localhost:19090`, `http://127.0.0.1:19090`, `http://localhost:5174`, `http://localhost:5175`).
-
----
-
-## 6. Environment Variables Reference
+## Environment variables
 
 Verified against `crates/compute-hub/src/config.rs` and Compose manifests:
 
@@ -104,7 +157,7 @@ Verified against `crates/compute-hub/src/config.rs` and Compose manifests:
 | --- | --- | --- | --- |
 | `COMPUTE_DATABASE_URL` | Yes | *(fallback `DATABASE_URL`)* | Postgres connection string (`postgres://...`) |
 | `ORBYN_ENGINE_INTERNAL_URL` | Yes | `http://server:8081` (staging) / `http://host.docker.internal:8081` (local) | Private `orbyn-engine` internal listener URL |
-| `ORBYN_ENGINE_INTERNAL_TOKEN` | Recommended | `None` | Shared secret sent in `x-orbyn-internal-token` |
+| `ORBYN_ENGINE_INTERNAL_TOKEN` | Required for authenticated Engine checks | `None` | Shared secret sent in `x-orbyn-internal-token` |
 | `COMPUTE_BIND` | No | `0.0.0.0:8080` (`0.0.0.0:19090` in `Dockerfile` / `compose.yaml`) | In-container socket bind address |
 | `COMPUTE_DATABASE_POOL_SIZE` | No | `16` | SQLx Postgres connection pool size |
 | `COMPUTE_ALLOWED_ORIGINS` | No | `[]` (`https://compute-staging.orbyn.dev` in staging) | Comma-separated CORS origins (also merges `COMPUTE_CORS_ORIGINS`) |
@@ -125,18 +178,18 @@ Verified against `crates/compute-hub/src/config.rs` and Compose manifests:
 
 ---
 
-## 7. Cloudflare Tunnel Wiring
+## Optional Cloudflare Tunnel
 
 1. Route the public hostname (`compute-staging.orbyn.dev` or `compute.orbyn.dev`) in Cloudflare Zero Trust to:
    - **Staging (`compose.staging.yaml`):** `http://compute-hub:8080`
    - **Base (`compose.yaml`):** `http://compute-hub:19090`
 2. Ensure **WebSockets** are enabled on the tunnel/zone so `/v1/nodes/ws` (node workers) and `/v1/nodes/{id}/shell` (opt-in E2E remote shell relay) stay connected.
-3. Keep `COMPUTE_CLIENT_IP_HEADER=cf-connecting-ip` configured on `compute-hub`.
+3. Trust `cf-connecting-ip` only when every request passes through a trusted proxy that overwrites it.
 4. **Never** add a Cloudflare Tunnel public hostname pointing to `orbyn-engine:8081` (`ORBYN_INTERNAL_ADDR`).
 
 ---
 
-## 8. Health Checks, Verification & Operations
+## Verify the installation
 
 After startup, verify from the host loopback (`127.0.0.1:19090`):
 
@@ -150,7 +203,7 @@ After startup, verify from the host loopback (`127.0.0.1:19090`):
    curl -fsS -o /dev/null -w "%{http_code}\n" http://127.0.0.1:19090/ready
    ```
 
-2. **Web Dashboard & security headers:**
+2. **Web Dashboard and security headers** (when web assets are enabled)
 
    ```sh
    curl -fsSI http://127.0.0.1:19090/
@@ -166,17 +219,19 @@ After startup, verify from the host loopback (`127.0.0.1:19090`):
    # Expected: JSON {"code":"not_found","message":"There is nothing at this address."} + HTTP 404
    ```
 
-4. **Backups & rollback:**
-   - **Database:** Back up the `orbyn_compute` Postgres volume via `pg_dump` before upgrades. Migrations (`migrations/0001_init.sql`..`0006_pairing_codes.sql`) are sequential and forward-only.
-   - **CAS volume:** Ephemeral, encrypted, and content-addressed (`COMPUTE_CAS_TTL_SECS=604800`); safe to prune or recreate on a fresh volume without losing account/node identity.
-   - **Rollback:** Pin and re-tag the previous `orbyn-compute` Docker image tag and restore the `pg_dump` snapshot if a migration cannot stay forward-compatible.
+4. **Check a real session.** Neither probe tests Engine. Sign in using
+   [client setup](setup.md#sign-in-on-the-submitting-device) and run
+   `orbyn-compute nodes`. An empty fleet is valid. On errors check the
+   private DNS alias, listener, shared token and session state. Check the
+   WebSocket proxy if a signed-in worker never appears. Finally
+   [run a small job](setup.md#verify-the-first-job).
 
----
+## Backups and rollback
 
-## 9. Desktop App & Node Client Setup
-
-- **Desktop App (`Orbyn Compute.app`):** Embeds the local `compute-node` daemon in-process (`File::try_lock()` single-instance lock, menu-bar tray residency, live `identity.json` reload) — no separate `orbyn-compute node start` terminal is needed. Note that Tauri release builds require `--features custom-protocol` (`cargo build --release --manifest-path desktop/src-tauri/Cargo.toml --features custom-protocol`) after `npm --prefix desktop run build` so `desktop/dist` is embedded.
-- **Sign in or pair:**
-  - Interactive workstation / desktop: Sign in or Create Account via **Orbyn Engine** OPAQUE (`Settings → Account` in the Desktop app, or `orbyn-compute signup` / `verify-email` / `login`) pointing Hub URL to `https://compute.orbyn.dev` (or staging URL).
-  - Headless node / remote server: Generate a 60-second single-use Crockford Base32 pairing code on a signed-in device (`Settings → Account` in the Desktop app, or `POST /v1/pairing/codes`), then **redeem** it on the headless machine with `orbyn-compute pair --code <XXXX-XXXX> --hub <URL>`.
-- **AI agents (MCP):** Configure `Claude Desktop`, `Cursor`, `Windsurf`, or `Antigravity` in one click from Desktop `Settings → MCP & Agents` (`compute_node::mcp_setup`), or print JSON with `orbyn-compute mcp print-config`.
+Before upgrades, drain work, record the image digest and take a consistent
+backup of Compute Postgres and its encrypted files. Use `pg_dump` for the
+database and test recovery in isolation. [Migrations](../migrations) are
+forward-only. Restoring an older binary may require restoring the matching
+database and file snapshot. Losing encrypted chunks can break pending jobs
+or artifact downloads. Back up Engine separately with its authentication
+setup and keys.

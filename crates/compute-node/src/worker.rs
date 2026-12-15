@@ -1,5 +1,7 @@
 //! Outbound Hub WebSocket worker loop, self-fencing watchdog, and E2E shard execution.
 
+pub mod cargo_inputs;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -538,12 +540,67 @@ pub fn verified_scoped_recipients(
 }
 
 /// Computes topological `action_key_hash` values across `shards` and `edges` and populates
-/// `shard.action_key_hash` for shards with `use_action_cache == true` (when not already set).
+/// enabled shards. Supplied hashes are never authoritative.
 pub fn populate_action_key_hashes(
     shards: &mut [ShardSpec],
     edges: &[ShardEdge],
     cmds: &HashMap<String, EncryptedShardCommand>,
     workspace_root_blake3_hex: &str,
+) -> Result<(), NodeError> {
+    populate_action_keys_for_inputs(shards, edges, cmds, workspace_root_blake3_hex, None)
+}
+
+// The sparse closure is enforced when the worker materializes the workspace.
+// A mutable image, mounted cache or host process may introduce undeclared inputs.
+fn input_root(
+    cmd: &EncryptedShardCommand,
+    constraints: &compute_contracts::ShardConstraints,
+    files: Option<&[ManifestInputFile<'_>]>,
+    full: &str,
+) -> Result<String, NodeError> {
+    let pinned = cmd
+        .image
+        .as_deref()
+        .and_then(|s| s.rsplit_once("@sha256:"))
+        .is_some_and(|(name, hash)| {
+            !name.is_empty() && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        });
+    let Some(files) = files.filter(|_| {
+        pinned
+            && !cmd.sparse_paths.is_empty()
+            && cargo_inputs::allows_sparse_key(cmd)
+            && cmd.cache_policy.as_ref().is_none_or(|p| !p.enabled)
+            && constraints.cache_policy.as_ref().is_none_or(|p| !p.enabled)
+            && constraints.sandbox == compute_contracts::SandboxKind::Container
+            && !constraints.network_bridge
+            && constraints.os.is_some()
+            && constraints.arch.is_some()
+    }) else {
+        return Ok(full.to_owned());
+    };
+    let selected: Vec<_> = files
+        .iter()
+        .filter(|f| sparse_path_matches(f.path, false, &cmd.sparse_paths))
+        .cloned()
+        .collect();
+    if selected.is_empty()
+        || cmd
+            .sparse_paths
+            .iter()
+            .any(|p| !selected.iter().any(|f| is_path_prefix(p, f.path)))
+    {
+        return Ok(full.to_owned());
+    }
+    let (manifest, _) = build_merkle_manifest(&selected, MAX_CHUNK_BYTES)?;
+    Ok(format!("sparse-v1:{}", manifest.root_blake3_hex))
+}
+
+fn populate_action_keys_for_inputs(
+    shards: &mut [ShardSpec],
+    edges: &[ShardEdge],
+    cmds: &HashMap<String, EncryptedShardCommand>,
+    workspace_root_blake3_hex: &str,
+    files: Option<&[ManifestInputFile<'_>]>,
 ) -> Result<(), NodeError> {
     let dag = DagPlan::build(shards, edges).map_err(|e| NodeError::InvalidInput(e.to_string()))?;
     let idx_by_id: HashMap<String, usize> = shards
@@ -557,8 +614,10 @@ pub fn populate_action_key_hashes(
         let Some(&idx) = idx_by_id.get(shard_id) else {
             continue;
         };
-        let mut canonical_cmd = cmds.get(shard_id).cloned().unwrap_or_default();
-        canonical_cmd.env.sort();
+        let mut canonical_cmd = cmds.get(shard_id).cloned().ok_or_else(|| {
+            NodeError::InvalidInput(format!("missing command for shard {shard_id}"))
+        })?;
+        canonical_cmd.env.sort_by(|a, b| a.0.cmp(&b.0));
         canonical_cmd.sparse_paths = normalize_sparse_paths(&canonical_cmd.sparse_paths)
             .map_err(|e| NodeError::InvalidInput(e.to_string()))?;
         let cmd_bytes = serde_json::to_vec(&canonical_cmd)?;
@@ -575,11 +634,16 @@ pub fn populate_action_key_hashes(
 
         let hash = compute_action_key_hash(
             &cmd_bytes,
-            workspace_root_blake3_hex,
+            &input_root(
+                &canonical_cmd,
+                &canonical_constraints,
+                files,
+                workspace_root_blake3_hex,
+            )?,
             &constraints_bytes,
             &parent_hashes,
         );
-        if shards[idx].use_action_cache && shards[idx].action_key_hash.is_empty() {
+        if shards[idx].use_action_cache {
             shards[idx].action_key_hash = hash.clone();
         }
         computed.insert(shard_id.clone(), hash);
@@ -1264,10 +1328,7 @@ async fn prepare_and_upload_job_with_stats_and_concurrency(
 
     let hash_start = Instant::now();
     let mut job_with_manifest = job.clone();
-    let needs_workspace_root = job_with_manifest
-        .shards
-        .iter()
-        .any(|s| s.use_action_cache && s.action_key_hash.is_empty());
+    let needs_workspace_root = job_with_manifest.shards.iter().any(|s| s.use_action_cache);
 
     let encoded_cmds = encode_shard_commands(&normalized_commands)?;
     let extra_cmd_files: Vec<ManifestInputFile<'_>> = encoded_cmds
@@ -1286,11 +1347,12 @@ async fn prepare_and_upload_job_with_stats_and_concurrency(
         MAX_CHUNK_BYTES,
     )?;
     if let Some(ws_root) = workspace_root {
-        populate_action_key_hashes(
+        populate_action_keys_for_inputs(
             &mut job_with_manifest.shards,
             &job_with_manifest.edges,
             &normalized_commands,
             &ws_root.blake3_hex,
+            Some(workspace_files),
         )?;
     }
     let hash_dur = hash_start.elapsed();
@@ -1451,10 +1513,7 @@ async fn prepare_and_upload_job_v3_with_stats_and_concurrency(
         .fold(0u64, |acc, f| acc.saturating_add(f.data.len() as u64));
 
     let mut job_with_manifest = job.clone();
-    let needs_workspace_root = job_with_manifest
-        .shards
-        .iter()
-        .any(|s| s.use_action_cache && s.action_key_hash.is_empty());
+    let needs_workspace_root = job_with_manifest.shards.iter().any(|s| s.use_action_cache);
 
     let hash_seal_start = Instant::now();
     let subkeys = aok.derive_subkeys(&job.account_id)?;
@@ -1467,11 +1526,12 @@ async fn prepare_and_upload_job_v3_with_stats_and_concurrency(
         MAX_CHUNK_BYTES,
     )?;
     if let Some(ws_root) = workspace_root {
-        populate_action_key_hashes(
+        populate_action_keys_for_inputs(
             &mut job_with_manifest.shards,
             &job_with_manifest.edges,
             &normalized_commands,
             &ws_root,
+            Some(workspace_files),
         )?;
     }
 
@@ -1698,17 +1758,14 @@ pub async fn prepare_and_upload_job_v1_with_key_and_stats(
 
     let hash_start = Instant::now();
     let mut job_with_manifest = job.clone();
-    if job_with_manifest
-        .shards
-        .iter()
-        .any(|s| s.use_action_cache && s.action_key_hash.is_empty())
-    {
+    if job_with_manifest.shards.iter().any(|s| s.use_action_cache) {
         let (workspace_manifest, _) = build_merkle_manifest(workspace_files, MAX_CHUNK_BYTES)?;
-        populate_action_key_hashes(
+        populate_action_keys_for_inputs(
             &mut job_with_manifest.shards,
             &job_with_manifest.edges,
             &normalized_commands,
             &workspace_manifest.root_blake3_hex,
+            Some(workspace_files),
         )?;
     }
 
@@ -5549,7 +5606,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[derive(Default)]
-    struct MemoryCas {
+    pub(super) struct MemoryCas {
         blobs: Mutex<HashMap<String, Vec<u8>>>,
         account_objects: Mutex<HashMap<String, Vec<u8>>>,
         missing_object_batches: Mutex<Vec<Vec<String>>>,
@@ -6802,6 +6859,7 @@ mod tests {
         let status = JobStatusResponse {
             job_id: "job-art".into(),
             shards: vec![ShardStatusView {
+                duration_ms: None,
                 shard_id: "shard-0".into(),
                 output_digest: Some(CasDigest {
                     blake3_hex: manifest.root_blake3_hex.clone(),
@@ -7110,6 +7168,7 @@ mod tests {
         let status = JobStatusResponse {
             job_id: "job-cur".into(),
             shards: vec![ShardStatusView {
+                duration_ms: None,
                 shard_id: "shard-a".into(),
                 state: ShardState::Completed,
                 output_digest: Some(CasDigest {
@@ -7142,6 +7201,51 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sparse_action_key_binds_only_materialized_inputs_and_fails_closed() {
+        let mut cmd = EncryptedShardCommand {
+            image: Some(format!("rust@sha256:{}", "a".repeat(64))),
+            command: vec!["cargo".into(), "test".into()],
+            env: vec![("ORBYN_CARGO_HERMETIC".into(), "1".into())],
+            sparse_paths: vec!["crate".into(), "Cargo.lock".into()],
+            ..Default::default()
+        };
+        let constraints = ShardConstraints {
+            os: Some("linux".into()),
+            arch: Some("x86_64".into()),
+            ..Default::default()
+        };
+        let root = |cmd: &EncryptedShardCommand, lock, unrelated| {
+            let files = [
+                ManifestInputFile {
+                    path: "crate/src/lib.rs",
+                    executable: false,
+                    data: b"src",
+                },
+                ManifestInputFile {
+                    path: "Cargo.lock",
+                    executable: false,
+                    data: lock,
+                },
+                ManifestInputFile {
+                    path: "other/file",
+                    executable: false,
+                    data: unrelated,
+                },
+            ];
+            input_root(cmd, &constraints, Some(&files), "full").expect("root")
+        };
+        let original = root(&cmd, b"lock", b"a");
+        assert_ne!(original, "full");
+        assert_eq!(original, root(&cmd, b"lock", b"b"));
+        assert_ne!(original, root(&cmd, b"new", b"a"));
+        cmd.sparse_paths.push("missing".into());
+        assert_eq!(root(&cmd, b"lock", b"a"), "full");
+        cmd.sparse_paths.pop();
+        cmd.image = Some("rust:latest".into());
+        assert_eq!(root(&cmd, b"lock", b"a"), "full");
     }
 
     #[test]
@@ -7184,6 +7288,10 @@ mod tests {
         ]);
 
         let mut shards_v1 = shards.clone();
+        shards_v1[0].action_key_hash = "forged".into();
+        assert!(
+            populate_action_key_hashes(&mut shards_v1, &edges, &HashMap::new(), "root").is_err()
+        );
         populate_action_key_hashes(&mut shards_v1, &edges, &cmds, &"0".repeat(64))
             .expect("hash v1");
         assert_eq!(shards_v1[0].action_key_hash.len(), 64);
@@ -7937,6 +8045,7 @@ mod tests {
             wrapped_keys: Vec::new(),
             shards: vec![
                 ShardStatusView {
+                    duration_ms: None,
                     shard_id: "s0".into(),
                     shard_index: 0,
                     state: ShardState::Completed,
@@ -7955,6 +8064,7 @@ mod tests {
                     cached_wrapped_keys: Vec::new(),
                 },
                 ShardStatusView {
+                    duration_ms: None,
                     shard_id: "s1".into(),
                     shard_index: 1,
                     state: ShardState::Completed,

@@ -8,7 +8,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use compute_contracts::{
     DeviceRole, JobListResponse, JobPriority, JobSpec, JobState, JobStatusResponse, JobSummaryView,
     LogsPageResponse, MANIFEST_VERSION_V1, MANIFEST_VERSION_V2, MANIFEST_VERSION_V3, ManifestRef,
-    NodeStatus, QueueStatusResponse, SealedLogFrameView, ShardState, ShardStatusView,
+    NodeStatus, QueueStatusResponse, SealedLogFrameView, ShardSpec, ShardState, ShardStatusView,
     SubmitJobRequest, SubmitJobResponse, WrappedKeyEnvelope,
 };
 use compute_core::scheduler::admit_job;
@@ -23,6 +23,18 @@ use super::{
     shard_state_str,
 };
 use crate::error::HubError;
+
+const COLD_SHARD_ESTIMATE_MS: u64 = 15_000;
+
+fn estimated_duration_ms(shard: &ShardSpec, history: &HashMap<String, u64>) -> u64 {
+    if shard.estimated_ms > 0 || shard.shard_key_hash.is_empty() {
+        return shard.estimated_ms;
+    }
+    history
+        .get(&shard.shard_key_hash)
+        .copied()
+        .unwrap_or(COLD_SHARD_ESTIMATE_MS)
+}
 
 const MAX_LOG_FRAMES_PER_PAGE: usize = 400;
 const MAX_LOG_BYTES_PER_PAGE: usize = 64 * 1024;
@@ -55,6 +67,7 @@ struct ShardViewRow {
     assigned_device_id: Option<String>,
     output_digest_json: Option<serde_json::Value>,
     exit_code: Option<i32>,
+    duration_ms: Option<i64>,
     cache_hit: bool,
     cached_from_job_id: Option<String>,
     cached_submitter_device_id: Option<String>,
@@ -83,6 +96,7 @@ fn map_shard_view(row: ShardViewRow) -> Result<ShardStatusView, HubError> {
         assigned_device_id: row.assigned_device_id,
         output_digest,
         exit_code: row.exit_code,
+        duration_ms: row.duration_ms.and_then(|ms| u64::try_from(ms).ok()),
         cache_hit: row.cache_hit,
         cached_from_job_id: row.cached_from_job_id,
         cached_submitter_device_id: row.cached_submitter_device_id,
@@ -95,8 +109,15 @@ async fn load_shard_views<'e, E: PgExecutor<'e>>(
     job_id: &str,
 ) -> Result<Vec<ShardStatusView>, HubError> {
     let rows: Vec<ShardViewRow> = sqlx::query_as(
-        "SELECT shard_id, shard_index, state, attempt, max_attempts, lease_id, assigned_device_id,
-                output_digest_json, exit_code, cache_hit, cached_from_job_id,
+        "SELECT shard_id, shard_index,
+                CASE WHEN subscriber_detached THEN 'cancelled' ELSE state END AS state,
+                attempt, max_attempts,
+                CASE WHEN NOT subscriber_detached THEN lease_id END AS lease_id,
+                CASE WHEN NOT subscriber_detached THEN assigned_device_id END AS assigned_device_id,
+                CASE WHEN NOT subscriber_detached THEN output_digest_json END AS output_digest_json,
+                CASE WHEN NOT subscriber_detached THEN exit_code END AS exit_code,
+                CASE WHEN NOT subscriber_detached THEN duration_ms END AS duration_ms,
+                cache_hit, cached_from_job_id,
                 cached_submitter_device_id, cached_wrapped_keys_json
          FROM shards
          WHERE job_id = $1
@@ -424,11 +445,7 @@ pub async fn submit_job_with_limit(
             .copied()
             .unwrap_or(ShardState::Queued);
         let deps = i32::try_from(decision.dag.initial_deps_count(&shard.shard_id)).unwrap_or(0);
-        let est_ms = if shard.estimated_ms > 0 {
-            shard.estimated_ms
-        } else {
-            ema_map.get(&shard.shard_key_hash).copied().unwrap_or(0)
-        };
+        let est_ms = estimated_duration_ms(shard, &ema_map);
         let constraints_json = serde_json::to_value(&shard.constraints)
             .map_err(|e| HubError::Internal(e.to_string()))?;
 
@@ -511,7 +528,7 @@ pub async fn list_jobs(
                 j.kind,
                 j.priority,
                 COUNT(s.shard_id)::BIGINT AS shard_count,
-                COUNT(*) FILTER (WHERE s.state = 'completed')::BIGINT AS completed_shards,
+                COUNT(*) FILTER (WHERE s.state = 'completed' AND NOT s.subscriber_detached)::BIGINT AS completed_shards,
                 COUNT(*) FILTER (WHERE s.state IN ('failed', 'unknown_outcome', 'timed_out'))::BIGINT AS failed_shards,
                 j.created_at,
                 j.completed_at
@@ -604,29 +621,53 @@ pub async fn cancel_job(
     job_id: &str,
 ) -> Result<(JobStatusResponse, Vec<ActiveCancelTarget>), HubError> {
     let mut tx = pool.begin().await?;
-    let exists: Option<String> =
-        sqlx::query_scalar("SELECT state FROM jobs WHERE id = $1 AND account_id = $2 FOR UPDATE")
-            .bind(job_id)
-            .bind(account_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    if exists.is_none() {
+    // Serialize subscriber changes with admission and other cancellations. Two
+    // simultaneous final cancellations must not each observe the other as live.
+    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
+        .bind(0x4f52_4259_i32)
+        .bind(account_id)
+        .execute(&mut *tx)
+        .await?;
+    // Lock shards before touching the parent job, matching worker completion.
+    // A concurrent grant either finishes first or skips these locked rows.
+    let shard_rows: Vec<(String, String, Option<i64>, Option<String>)> = sqlx::query_as(
+        "SELECT s.shard_id, s.state, s.lease_id, s.assigned_device_id
+         FROM shards s JOIN jobs j ON j.id = s.job_id
+         WHERE s.job_id = $1 AND j.account_id = $2
+         ORDER BY s.shard_id FOR UPDATE OF s",
+    )
+    .bind(job_id)
+    .bind(account_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    if shard_rows.is_empty() {
         return Err(HubError::NotFound);
     }
 
-    let shard_rows: Vec<(String, String, Option<i64>, Option<String>)> = sqlx::query_as(
-        "SELECT shard_id, state, lease_id, assigned_device_id
-         FROM shards WHERE job_id = $1 FOR UPDATE",
-    )
-    .bind(job_id)
-    .fetch_all(&mut *tx)
-    .await?;
+    // Only the subscription is cancelled. The worker keeps the same key,
+    // manifest and lease until all compatible subscribers are gone.
+    let retained: HashSet<String> = if shard_rows.iter().any(|row| row.2.is_some()) {
+        sqlx::query_scalar(
+            "UPDATE shards s SET subscriber_detached = TRUE
+             WHERE s.job_id = $1 AND s.lease_id IS NOT NULL
+               AND EXISTS (SELECT 1 FROM shared_action_subscribers a
+                           WHERE a.job_id = s.job_id AND a.shard_id = s.shard_id)
+             RETURNING s.shard_id",
+        )
+        .bind(job_id)
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .collect()
+    } else {
+        HashSet::new()
+    };
 
     let mut to_cancel = Vec::new();
     let mut targets = Vec::new();
     for (sid, state_raw, lease_id, device_id) in shard_rows {
         let st = parse_shard_state(&state_raw)?;
-        if !st.is_terminal() {
+        if !st.is_terminal() && !retained.contains(&sid) {
             to_cancel.push(sid.clone());
             if let (Some(lid), Some(did)) = (lease_id, device_id)
                 && let Ok(lid_u64) = u64::try_from(lid)
@@ -663,10 +704,52 @@ pub async fn cancel_job(
     }
 
     super::recompute_job_state_in_tx(&mut tx, job_id).await?;
+    targets.extend(release_unsubscribed(&mut tx, Some(account_id)).await?);
     tx.commit().await?;
 
     let status = get_job_status(pool, account_id, job_id).await?;
     Ok((status, targets))
+}
+
+/// Also run during maintenance for subscribers lost to deadlines or DAG failure.
+pub(super) async fn release_unsubscribed(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account_id: Option<&str>,
+) -> Result<Vec<ActiveCancelTarget>, HubError> {
+    let released: Vec<(String, String, String, i64)> = sqlx::query_as(
+        "WITH abandoned AS (
+             SELECT s.job_id, s.shard_id, s.lease_id
+             FROM shards s JOIN jobs j ON j.id = s.job_id
+             WHERE s.subscriber_detached AND s.lease_id IS NOT NULL
+               AND ($1::text IS NULL OR j.account_id = $1)
+               AND NOT EXISTS (SELECT 1 FROM shared_action_subscribers a
+                               WHERE a.job_id = s.job_id AND a.shard_id = s.shard_id)
+             ORDER BY s.job_id, s.shard_id FOR UPDATE OF s
+         ), cancelled AS (
+             UPDATE shards s SET state = 'cancelled', lease_id = NULL, assigned_device_id = NULL
+             FROM abandoned a WHERE s.job_id = a.job_id AND s.shard_id = a.shard_id
+               AND s.lease_id = a.lease_id RETURNING a.lease_id
+         )
+         UPDATE leases l SET released_at = now() FROM cancelled c
+         WHERE l.lease_id = c.lease_id AND l.released_at IS NULL
+         RETURNING l.device_id, l.job_id, l.shard_id, l.lease_id",
+    )
+    .bind(account_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    released
+        .into_iter()
+        .map(|(device_id, job_id, shard_id, id)| {
+            let lease_id = u64::try_from(id)
+                .map_err(|_| HubError::Internal("invalid detached lease ID".into()))?;
+            Ok(ActiveCancelTarget {
+                device_id,
+                job_id,
+                shard_id,
+                lease_id,
+            })
+        })
+        .collect()
 }
 
 #[derive(sqlx::FromRow)]
@@ -891,7 +974,19 @@ pub async fn set_queue_paused(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use compute_contracts::ShardSpec;
+
+    #[test]
+    fn duration_estimate_prefers_explicit_then_history_then_cold_start() {
+        let history = HashMap::from([("known".into(), 42_000)]);
+        let mut shard = ShardSpec::default();
+        assert_eq!(estimated_duration_ms(&shard, &history), 0);
+        shard.shard_key_hash = "new".into();
+        assert_eq!(estimated_duration_ms(&shard, &history), 15_000);
+        shard.shard_key_hash = "known".into();
+        assert_eq!(estimated_duration_ms(&shard, &history), 42_000);
+        shard.estimated_ms = 900;
+        assert_eq!(estimated_duration_ms(&shard, &history), 900);
+    }
 
     fn valid_job() -> (JobSpec, Vec<WrappedKeyEnvelope>) {
         let job = JobSpec {

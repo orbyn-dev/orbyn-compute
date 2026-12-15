@@ -16,16 +16,37 @@ const READY_BATCH_LIMIT: i64 = 128;
 
 /// Runs one scheduler placement pass over ready queued shards. Returns number of leases granted.
 pub async fn schedule_once(state: &HubState) -> Result<u64, HubError> {
-    let candidates = db::load_ready_candidates(&state.pool, READY_BATCH_LIMIT).await?;
-    if candidates.is_empty() {
-        return Ok(0);
-    }
-
-    let live_ids: HashSet<String> = state.live_nodes.connected_device_ids();
+    // Serialize placement across HubState clones so concurrent passes cannot spend the
+    // same node headroom or overwrite one another's continuation.
+    let mut cursor = state.ready_cursor.lock().await;
+    let live_ids = state.live_nodes.connected_device_ids();
     if live_ids.is_empty() {
+        *cursor = None;
         return Ok(0);
     }
 
+    // Always reconsider the queue head first, including newly promoted work. Only
+    // a completely blocked full page warrants one extra page of lookahead.
+    let (head, head_end) = db::load_ready_page(&state.pool, READY_BATCH_LIMIT, None).await?;
+    let granted = place_page(state, &live_ids, head).await?;
+    let previous = cursor.take();
+    let Some(head_end) = head_end.filter(|_| granted == 0) else {
+        return Ok(granted);
+    };
+    let after = previous.as_ref().unwrap_or(&head_end);
+    let (page, next) = db::load_ready_page(&state.pool, READY_BATCH_LIMIT, Some(after)).await?;
+    let granted = place_page(state, &live_ids, page).await?;
+    if granted == 0 {
+        *cursor = next;
+    }
+    Ok(granted)
+}
+
+async fn place_page(
+    state: &HubState,
+    live_ids: &HashSet<String>,
+    candidates: Vec<db::ReadyShardCandidate>,
+) -> Result<u64, HubError> {
     let mut nodes_by_account: HashMap<String, Vec<RegisteredNode>> = HashMap::new();
     let mut granted = 0u64;
 
@@ -180,6 +201,7 @@ pub async fn sweep_once(state: &HubState) -> Result<(), HubError> {
     let live_ids = state.live_nodes.connected_device_ids();
     let activated = db::activate_waiting_shards(&state.pool, &live_ids).await?;
 
+    db::resolve_pending_actions(&state.pool).await?;
     let waiting_cancels = db::sweep_waiting_deadlines(&state.pool).await?;
     state.live_nodes.send_cancellations(&waiting_cancels);
 

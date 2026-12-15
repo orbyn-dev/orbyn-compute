@@ -406,6 +406,31 @@ pub async fn submit_encrypted_shards_with_aok_and_stats(
     key_dir: &Path,
     params: SubmitEncryptedShardsParams<'_>,
 ) -> Result<(SubmitJobResponse, JobKey, SyncStats), NodeError> {
+    submit_encrypted_shards_with_inputs(
+        identity,
+        engine,
+        engine_keychain,
+        hub,
+        peer_cache_path,
+        key_dir,
+        params,
+        None,
+    )
+    .await
+}
+
+/// Applies opt-in Cargo selection to the exact snapshot used by all manifest versions.
+#[allow(clippy::too_many_arguments)]
+pub async fn submit_encrypted_shards_with_inputs(
+    identity: &StoredDeviceIdentity,
+    engine: &dyn EngineAuthClient,
+    engine_keychain: Option<&dyn EngineKeychainClient>,
+    hub: &HubHttpClient,
+    peer_cache_path: &Path,
+    key_dir: &Path,
+    params: SubmitEncryptedShardsParams<'_>,
+    cargo_inputs: Option<&mut crate::worker::cargo_inputs::CargoInputs>,
+) -> Result<(SubmitJobResponse, JobKey, SyncStats), NodeError> {
     let total_start = Instant::now();
     let keys = identity.decode_keys()?;
     let config_dir = peer_cache_path.parent().unwrap_or_else(|| Path::new("."));
@@ -520,7 +545,7 @@ pub async fn submit_encrypted_shards_with_aok_and_stats(
     }
 
     let job_id = format!("job_{}", Uuid::now_v7());
-    let job = JobSpec {
+    let mut job = JobSpec {
         job_id,
         account_id: identity.account_id.clone(),
         submitter_device_id: identity.device_id.clone(),
@@ -535,6 +560,9 @@ pub async fn submit_encrypted_shards_with_aok_and_stats(
         ..JobSpec::default()
     };
 
+    if let Some(inputs) = cargo_inputs {
+        inputs.prepare(&mut job, &mut shard_commands, &input_refs)?;
+    }
     let (resp, job_key, mut submit_stats) = prepare_and_submit_with_version_fallback(
         &job,
         &keys,
@@ -1704,7 +1732,7 @@ pub fn record_plan_shard_durations(
     record_shard_duration_observations(config_dir, &observations)
 }
 
-/// Updates [`ShardDurationHistory`] from a completed [`JobStatusResponse`] and wall-clock `elapsed_ms`.
+/// Record worker timings, using elapsed time only for a single uncached legacy shard.
 pub fn record_completed_job_shard_durations(
     config_dir: &Path,
     plan: &ShardedTestPlan,
@@ -1715,7 +1743,12 @@ pub fn record_completed_job_shard_durations(
         .shards
         .iter()
         .filter(|s| s.state == ShardState::Completed && !s.cache_hit)
-        .map(|s| (s.shard_id.clone(), elapsed_ms.max(1)))
+        .filter_map(|s| {
+            let duration = s
+                .duration_ms
+                .or_else(|| (status.shards.len() == 1).then_some(elapsed_ms))?;
+            Some((s.shard_id.clone(), duration.max(1)))
+        })
         .collect();
     record_plan_shard_durations(config_dir, plan, &completed_ids)
 }
@@ -2242,6 +2275,7 @@ mod tests {
             manifest: None,
             wrapped_keys: Vec::new(),
             shards: vec![ShardStatusView {
+                duration_ms: None,
                 shard_id: "shard-0".into(),
                 shard_index: 0,
                 state: ShardState::Completed,
@@ -2718,6 +2752,7 @@ mod tests {
                 .shards
                 .iter()
                 .map(|s| ShardStatusView {
+                    duration_ms: Some(6_000),
                     shard_id: s.shard_id.clone(),
                     shard_index: s.shard_index,
                     state: ShardState::Completed,
@@ -2738,7 +2773,7 @@ mod tests {
         record_completed_job_shard_durations(&cfg_dir, &balanced_plan, &fake_status, 12_000)
             .expect("record completion");
         let reloaded = load_shard_duration_history(&cfg_dir);
-        assert!(reloaded.entries.contains_key("tests/test_slow_c.py"));
+        assert_eq!(reloaded.entries["tests/test_slow_c.py"].0, 43_800);
 
         // Verify nextest fallback, clippy/check, filter, playwright, go, generic --shards, and cache policy detection.
         let cargo_dir = dir.join("rust-ws");

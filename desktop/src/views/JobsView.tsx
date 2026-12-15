@@ -1,3 +1,4 @@
+import { ExecutionSummary, executionLabel } from "../components/ExecutionSummary";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../components/Icon";
 import { bridge, getRuntimeMode, type ComputeBridge } from "../lib/bridge";
@@ -710,6 +711,7 @@ export function JobsView({
             </div>
           )}
 
+          <ExecutionSummary jobs={jobs} />
           {jobs.length === 0 && !error ? (
             <div className="empty">
               <h3>{webMode ? "No account jobs" : "No local jobs"}</h3>
@@ -995,6 +997,7 @@ export function JobsView({
                               <th>Shard</th>
                               <th>State</th>
                               <th>Worker</th>
+                              <th>Time</th>
                               <th>Attempt</th>
                               <th className="col-right">Exit</th>
                             </tr>
@@ -1017,6 +1020,7 @@ export function JobsView({
                                       ? shortId(shard.assigned_device_id, 12)
                                       : "—"}
                                   </td>
+                                  <td data-label="Time" className="mono">{executionLabel(shard)}</td>
                                   <td data-label="Attempt" className="mono">
                                     {shard.attempt}/{shard.max_attempts}
                                   </td>

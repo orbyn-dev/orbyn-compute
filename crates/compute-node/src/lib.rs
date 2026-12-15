@@ -5,6 +5,7 @@ pub mod aok;
 pub mod approval;
 pub mod bisect;
 pub mod cache;
+pub mod changes;
 pub mod client;
 pub mod client_ops;
 pub mod daemon;

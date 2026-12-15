@@ -316,6 +316,9 @@ pub async fn revoke_node_and_leases(
         if state.is_terminal() {
             continue;
         }
+        if super::retire_detached(&mut tx, lease_id).await? {
+            continue;
+        }
         let retry_policy = parse_retry_policy(&retry_raw)?;
         let failure_policy = parse_failure_policy(&fail_raw)?;
 

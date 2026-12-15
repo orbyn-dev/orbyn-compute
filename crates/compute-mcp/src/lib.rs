@@ -1,5 +1,6 @@
 //! Local Model Context Protocol (MCP) server for Orbyn Compute.
 
+pub mod agent;
 pub mod client;
 pub mod error;
 pub mod http;

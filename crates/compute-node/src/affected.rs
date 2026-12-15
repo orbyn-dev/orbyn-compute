@@ -591,6 +591,15 @@ fn build_target_cache_policy(target: &AffectedTarget, scope_key: &str) -> Option
     build_cache_policy(&ecos, Some(scope_key), None, false, None).ok()
 }
 
+// Keep timing history across source edits and changes to the set of affected targets.
+// Unlike an action key, this digest must never authorize reuse of a result.
+fn duration_key(scope: &str, target: &AffectedTarget, image: &str) -> String {
+    let mut hasher = blake3::Hasher::new_derive_key("orbyn/affected-duration/v1");
+    serde_json::to_writer(&mut hasher, &(scope, target, image))
+        .expect("string and integer target fields serialize into an infallible hasher");
+    hasher.finalize().to_hex().to_string()
+}
+
 /// Builds a fan-out [`JobSpec`] and encrypted shard commands for `targets`.
 pub fn build_affected_job_spec(
     job_id: String,
@@ -646,7 +655,8 @@ pub fn build_affected_job_spec_with_scope(
                 timeout_secs: cfg.timeout_secs,
                 ..ShardConstraints::default()
             },
-            estimated_ms: 15_000,
+            shard_key_hash: duration_key(&normalized_scope, target, &image),
+            estimated_ms: 0, // Ask the Hub for the account's recorded duration.
             max_attempts: 2,
             use_action_cache: !cfg.no_cache,
             ..ShardSpec::default()
@@ -688,6 +698,55 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+
+    #[test]
+    fn affected_duration_keys_follow_the_work_across_submissions() {
+        let target = AffectedTarget {
+            runner: "cargo-nextest".into(),
+            target: "alpha".into(),
+            command: vec!["cargo".into(), "nextest".into(), "run".into()],
+            shard_index: Some(0),
+            shard_count: Some(2),
+            ..AffectedTarget::default()
+        };
+        let plan = |scope: &str, targets: &[AffectedTarget], cfg: &AffectedRunConfig| {
+            build_affected_job_spec_with_scope(
+                Uuid::new_v4().to_string(),
+                String::new(),
+                String::new(),
+                targets,
+                cfg,
+                Some(scope),
+            )
+            .0
+            .shards
+        };
+        let cfg = AffectedRunConfig::default();
+        let shards = plan("project", std::slice::from_ref(&target), &cfg);
+        let key = &shards[0].shard_key_hash;
+        assert!(blake3::Hash::from_hex(key).is_ok());
+        assert_eq!(shards[0].estimated_ms, 0);
+
+        let mut other = target.clone();
+        other.shard_index = Some(1);
+        let reordered = plan("project", &[other, target.clone()], &cfg);
+        assert_eq!(key, &reordered[1].shard_key_hash);
+        assert_ne!(key, &reordered[0].shard_key_hash);
+
+        let mut filtered = target.clone();
+        filtered.command.push("some_test".into());
+        let custom = AffectedRunConfig {
+            image: Some("custom:1".into()),
+            ..cfg.clone()
+        };
+        for different in [
+            plan("elsewhere", std::slice::from_ref(&target), &cfg),
+            plan("project", &[filtered], &cfg),
+            plan("project", &[target], &custom),
+        ] {
+            assert_ne!(key, &different[0].shard_key_hash);
+        }
+    }
 
     fn git(dir: &Path, args: &[&str]) {
         let status = Command::new("git")

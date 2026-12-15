@@ -182,6 +182,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     dir,
                     candidate,
                     policy,
+                    compare_base,
                     detach,
                     resume,
                     timeout_secs,
@@ -192,7 +193,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     };
                     (
                         "compute_verify",
-                        json!({"dir":dir,"candidate":candidate,"policy":policy,"timeout_secs":timeout_secs,"detach":detach,"resume":resume}),
+                        json!({"dir":dir,"candidate":candidate,"policy":policy,"compare_base":compare_base,"timeout_secs":timeout_secs,"detach":detach,"resume":resume}),
                     )
                 }
                 Commands::Wait {

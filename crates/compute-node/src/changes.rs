@@ -430,6 +430,14 @@ pub fn materialize(root: &Path, candidate: &str) -> Result<MaterializedCandidate
     repo.materialize(candidate)
 }
 
+/// Extract the candidate's pinned base with the same blob and path safeguards.
+pub fn materialize_base(root: &Path, id: &str) -> Result<MaterializedCandidate> {
+    let repo = Repo::new(root)?;
+    let (mut candidate, _) = repo.candidate(id)?;
+    candidate.tree = repo.tree(&candidate.base)?;
+    repo.materialize(candidate)
+}
+
 /// Read a bounded scalar input from a pinned revision for local diagnostics.
 /// Never accept a free-form Git revision expression or a working-tree path.
 pub fn budget_inputs(root: &Path, candidate_id: &str, tip: &str) -> Result<[u64; 2]> {

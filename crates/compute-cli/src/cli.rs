@@ -54,6 +54,9 @@ pub enum Commands {
         /// JSON map from check name to a container command, image and platform.
         #[arg(long)]
         policy: Option<PathBuf>,
+        /// Compare a failure against the pinned base for deterministic checks.
+        #[arg(long)]
+        compare_base: bool,
         /// Return the subscription immediately after submitting remote checks.
         #[arg(long, conflicts_with = "resume")]
         detach: bool,

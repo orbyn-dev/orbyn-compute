@@ -38,7 +38,7 @@ import type {
   WorkloadPresetView,
 } from "./types";
 import { toWorkloadPresetViews } from "./presets";
-import { createWebBridge } from "./webBridge";
+import { createWebBridge, type JobSummary } from "./webBridge";
 
 export const POLICY_UPDATED_EVENT = "orbyn://policy-updated";
 export const SHELL_OUTPUT_EVENT = "orbyn://shell-output";
@@ -77,6 +77,7 @@ export interface ComputeBridge {
   listFleetNodes: () => Promise<NodeListResponse>;
   remoteControlNode: (deviceId: string, action: NodeControlAction) => Promise<void>;
   remoteUpdateBudget: (deviceId: string, budget: NodeBudget) => Promise<void>;
+  listTrackedSummaries?: () => Promise<JobSummary[]>;
   listTrackedJobs: () => Promise<JobStatusResponse[]>;
   getJobStatus: (jobId: string) => Promise<JobStatusResponse>;
   getJobLogs: (jobId: string, after?: number) => Promise<DecryptedLogsPage>;
@@ -1460,6 +1461,10 @@ export const bridge: ComputeBridge = {
     isTauriRuntime()
       ? invoke<void>("remote_update_budget", { deviceId, budget })
       : activeNonTauriBridge().remoteUpdateBudget(deviceId, budget),
+  listTrackedSummaries: () =>
+    isTauriRuntime()
+      ? invoke<JobSummary[]>("list_tracked_summaries")
+      : activeNonTauriBridge().listTrackedJobs(),
   listTrackedJobs: () =>
     isTauriRuntime()
       ? invoke<JobStatusResponse[]>("list_tracked_jobs")

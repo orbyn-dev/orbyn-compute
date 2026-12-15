@@ -35,7 +35,7 @@ export interface CommandPaletteProps {
   sidebarHidden: boolean;
   themeChoice: ThemeChoice;
   onThemeChange: (choice: ThemeChoice) => void;
-  onNavigateTab: (tab: NavTab) => void;
+  onNavigateTab: (tab: NavTab, jobId?: string) => void;
   onNavigateSettingsSection: (section: SettingsSection) => void;
   onToggleSidebar: () => void;
   onRefreshDaemon: () => void;
@@ -193,6 +193,13 @@ export function CommandPalette({
 
     const navigateItems: PaletteItem[] = [
       {
+        id: "nav-overview",
+        label: "Overview",
+        keywords: "capacity activity queue failure",
+        icon: "activity",
+        run: () => onNavigateTab("overview"),
+      },
+      {
         id: "nav-fleet",
         label: "Fleet",
         keywords: "nodes machines remote cluster",
@@ -291,7 +298,7 @@ export function CommandPalette({
           hint: job.state,
           icon: "term",
           keywords: `${job.job_id} ${job.state} ${job.kind} ${job.priority} job task`,
-          run: () => onNavigateTab("jobs"),
+          run: () => onNavigateTab("jobs", job.job_id),
         }))
         .filter((item) => matchesQuery(item, q))
         .slice(0, MAX_LIVE_ITEMS);

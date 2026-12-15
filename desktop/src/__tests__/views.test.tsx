@@ -11,6 +11,7 @@ import {
   resetWebHubSessionForTests,
   validateWebOriginUrl,
 } from "../lib/webBridge";
+import { OverviewView } from "../views/OverviewView";
 import { FleetView } from "../views/FleetView";
 import { JobsView, parseCommandArgs } from "../views/JobsView";
 import { MachineView } from "../views/MachineView";
@@ -18,6 +19,45 @@ import { SettingsView } from "../views/SettingsView";
 import { GIB, makeDaemonStatus, makeMockBridge } from "./fixtures";
 
 describe("FleetView, JobsView, SettingsView, and offline handling", () => {
+  it("pauses overview while hidden and coalesces slow summaries independently of the queue", async () => {
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    const api = makeMockBridge();
+    let finish!: () => void;
+    api.listTrackedSummaries = vi.fn(() => new Promise<never[]>((resolve) => { finish = () => resolve([]); }));
+    try {
+      render(<OverviewView daemon={makeDaemonStatus()} api={api} delegated={false} web={false}
+        navigate={vi.fn()} openJob={vi.fn()} connect={vi.fn()} />);
+      expect(api.getQueueStatus).not.toHaveBeenCalled();
+      expect(api.listTrackedSummaries).not.toHaveBeenCalled();
+      visibility.mockReturnValue("visible");
+      fireEvent(document, new Event("visibilitychange"));
+      await waitFor(() => expect(screen.getByText("Free slots").parentElement).toHaveTextContent("2"));
+      fireEvent.click(screen.getByText("Refresh"));
+      expect(api.getQueueStatus).toHaveBeenCalledTimes(2);
+      expect(api.listTrackedSummaries).toHaveBeenCalledTimes(1);
+      expect(api.listTrackedJobs).not.toHaveBeenCalled();
+      await act(async () => finish());
+      expect(await screen.findByText(/No active jobs/)).toBeInTheDocument();
+    } finally {
+      visibility.mockRestore();
+    }
+  });
+
+  it("opens the failing job from overview and distinguishes missing capacity from zero", async () => {
+    const api = makeMockBridge();
+    const first = await api.getJobStatus("job_first");
+    const failed = { ...first, job_id: "job_failure", state: "failed" as const };
+    vi.mocked(api.listTrackedJobs).mockResolvedValue([first, failed]);
+    vi.mocked(api.getQueueStatus).mockRejectedValueOnce(new Error("offline"));
+    render(<App bridgeApi={api} />);
+    await screen.findByText(/Some activity is unavailable/);
+    expect(screen.getByText("Free slots").parentElement).toHaveTextContent("—");
+    await userEvent.click(screen.getByText("Inspect failure"));
+    expect(await screen.findByRole("heading", { level: 1, name: "Jobs & Logs" })).toHaveFocus();
+    expect(await screen.findByRole("button", { name: /job_failure/, pressed: true })).toBeInTheDocument();
+    expect(api.setSharing).not.toHaveBeenCalled();
+  });
+
   it("renders bottom-pinned Settings nav without Account & MCP", async () => {
     const bridgeApi = makeMockBridge();
     render(<App bridgeApi={bridgeApi} />);
@@ -854,7 +894,7 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     expect(mcp.json).toContain('"orbyn-compute"');
 
     render(<App />);
-    expect(await screen.findByRole("heading", { level: 1, name: "Fleet" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { level: 1, name: "Overview" })).toBeInTheDocument();
     expect(screen.queryByText(/Daemon offline \(browser preview\)/i)).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /This Machine/i })).not.toBeInTheDocument();
     expect(screen.queryByText(/IPC error/i)).not.toBeInTheDocument();
@@ -929,6 +969,7 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
 
     try {
       const { container } = render(<App bridgeApi={bridgeApi} />);
+      fireEvent.click(screen.getByRole("button", { name: /This Machine/i }));
 
       expect(
         await screen.findByRole("switch", { name: "Share local compute" }),
@@ -1056,6 +1097,7 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
   it("toggles sidebar collapse via top-bar button and Cmd/Ctrl+Backslash shortcut", async () => {
     const bridgeApi = makeMockBridge();
     const { container } = render(<App bridgeApi={bridgeApi} />);
+    fireEvent.click(screen.getByRole("button", { name: /This Machine/i }));
 
     const appRoot = container.querySelector(".app");
     expect(appRoot).not.toBeNull();
@@ -1115,6 +1157,7 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     const online = makeDaemonStatus();
     const bridgeApi = makeMockBridge(online);
     render(<App bridgeApi={bridgeApi} />);
+    fireEvent.click(screen.getByRole("button", { name: /This Machine/i }));
 
     await screen.findByRole("heading", { level: 1, name: "This Machine" });
 
@@ -1353,6 +1396,7 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
       });
 
     render(<App bridgeApi={bridgeApi} />);
+    fireEvent.click(screen.getByRole("button", { name: /This Machine/i }));
     await screen.findByRole("heading", { level: 1, name: "This Machine" });
 
     // Open via Cmd+K "Run new job…" action.
@@ -1510,6 +1554,7 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
     });
 
     const app = render(<App bridgeApi={bridgeOut} />);
+    fireEvent.click(screen.getByRole("button", { name: /This Machine/i }));
     const browserSwitch = await screen.findByRole("switch", { name: "Start daemon on login" });
     await waitFor(() =>
       expect(screen.getByText(/Launch the desktop app to configure login startup/i)).toBeInTheDocument(),
@@ -1722,6 +1767,7 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
       });
 
       const app = render(<App bridgeApi={bridgeApi} />);
+      fireEvent.click(screen.getByRole("button", { name: /This Machine/i }));
       await act(async () => {
         await Promise.resolve();
       });
@@ -2410,8 +2456,9 @@ describe("FleetView, JobsView, SettingsView, and offline handling", () => {
 
       render(<App bridgeApi={wb} runtimeMode="web" />);
 
-      // Default tab is Fleet, This Machine is hidden in sidebar & Cmd+K, Connect button jumps to Settings -> Account.
-      expect(await screen.findByRole("heading", { level: 1, name: "Fleet" })).toBeInTheDocument();
+      // Default tab is Overview, This Machine is hidden in sidebar & Cmd+K, Connect button jumps to Settings -> Account.
+      await screen.findByRole("button", { name: "Connect" });
+      expect(screen.getByRole("heading", { level: 1, name: "Overview" })).toBeInTheDocument();
       expect(screen.queryByRole("button", { name: /This Machine/i })).not.toBeInTheDocument();
       fireEvent.keyDown(window, { key: "k", metaKey: true });
       const palette = screen.getByRole("dialog", { name: "Quick jump palette" });

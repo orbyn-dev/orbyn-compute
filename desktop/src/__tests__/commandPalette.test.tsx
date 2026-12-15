@@ -78,7 +78,7 @@ describe("CommandPalette", () => {
   it("renders grouped sections, ARIA semantics, placeholder, and keycap footer hints", async () => {
     const bridgeApi = makeMockBridge(makeDaemonStatus());
     render(<App bridgeApi={bridgeApi} />);
-    await screen.findByRole("heading", { level: 1, name: "This Machine" });
+    await screen.findByRole("heading", { level: 1, name: "Overview" });
 
     fireEvent.keyDown(window, { key: "k", metaKey: true });
     const dialog = screen.getByRole("dialog", { name: "Quick jump palette" });
@@ -125,7 +125,7 @@ describe("CommandPalette", () => {
     chooseTheme("light");
     const bridgeApi = makeMockBridge(makeDaemonStatus());
     render(<App bridgeApi={bridgeApi} />);
-    await screen.findByRole("heading", { level: 1, name: "This Machine" });
+    await screen.findByRole("heading", { level: 1, name: "Overview" });
 
     // Light -> Dark
     fireEvent.keyDown(window, { key: "k", metaKey: true });
@@ -145,7 +145,7 @@ describe("CommandPalette", () => {
     chooseTheme("dim");
     cleanup();
     render(<App bridgeApi={bridgeApi} />);
-    await screen.findByRole("heading", { level: 1, name: "This Machine" });
+    await screen.findByRole("heading", { level: 1, name: "Overview" });
     fireEvent.keyDown(window, { key: "k", metaKey: true });
     dialog = screen.getByRole("dialog", { name: "Quick jump palette" });
     await userEvent.click(within(dialog).getByRole("option", { name: /Toggle theme/i }));
@@ -155,7 +155,7 @@ describe("CommandPalette", () => {
   it("jumps directly to Settings sections from the Settings group", async () => {
     const bridgeApi = makeMockBridge(makeDaemonStatus());
     render(<App bridgeApi={bridgeApi} />);
-    await screen.findByRole("heading", { level: 1, name: "This Machine" });
+    await screen.findByRole("heading", { level: 1, name: "Overview" });
 
     fireEvent.keyDown(window, { key: "k", metaKey: true });
     const dialog = screen.getByRole("dialog", { name: "Quick jump palette" });
@@ -192,7 +192,7 @@ describe("CommandPalette", () => {
     vi.mocked(bridgeApi.listTrackedJobs).mockResolvedValue(jobs);
 
     render(<App bridgeApi={bridgeApi} />);
-    await screen.findByRole("heading", { level: 1, name: "This Machine" });
+    await screen.findByRole("heading", { level: 1, name: "Overview" });
 
     // Open palette -> lazily loads fleet and jobs.
     fireEvent.keyDown(window, { key: "k", metaKey: true });
@@ -244,7 +244,7 @@ describe("CommandPalette", () => {
 
     try {
       render(<App bridgeApi={bridgeApi} />);
-      await screen.findByRole("heading", { level: 1, name: "This Machine" });
+      await screen.findByRole("heading", { level: 1, name: "Overview" });
 
       fireEvent.keyDown(window, { key: "k", metaKey: true });
       const dialog = screen.getByRole("dialog", { name: "Quick jump palette" });
@@ -283,7 +283,7 @@ describe("CommandPalette", () => {
   it("restores focus to trigger on dismiss and does not steal focus when executing an action", async () => {
     const bridgeApi = makeMockBridge(makeDaemonStatus());
     render(<App bridgeApi={bridgeApi} />);
-    await screen.findByRole("heading", { level: 1, name: "This Machine" });
+    await screen.findByRole("heading", { level: 1, name: "Overview" });
 
     const trigger = screen.getByRole("button", { name: /Quick jump/i });
     await userEvent.click(trigger);
@@ -310,7 +310,7 @@ describe("CommandPalette", () => {
     });
 
     render(<App bridgeApi={bridgeApi} runtimeMode="web" />);
-    await screen.findByRole("heading", { level: 1, name: "Fleet" });
+    await screen.findByRole("heading", { level: 1, name: "Overview" });
 
     fireEvent.keyDown(window, { key: "k", metaKey: true });
     const dialog = screen.getByRole("dialog", { name: "Quick jump palette" });
@@ -342,7 +342,7 @@ describe("CommandPalette", () => {
       chooseTheme("system");
       const bridgeApi = makeMockBridge(makeDaemonStatus());
       render(<App bridgeApi={bridgeApi} />);
-      await screen.findByRole("heading", { level: 1, name: "This Machine" });
+      await screen.findByRole("heading", { level: 1, name: "Overview" });
       expect(document.documentElement.dataset.theme).toBe("dark");
 
       fireEvent.keyDown(window, { key: "k", metaKey: true });
@@ -369,6 +369,7 @@ describe("CommandPalette", () => {
       if (previous === null) localStorage.removeItem(NOTIFICATIONS_KEY);
       else localStorage.setItem(NOTIFICATIONS_KEY, previous);
     }
+    fireEvent.click(screen.getByRole("button", { name: /This Machine/i }));
     await screen.findByRole("heading", { level: 1, name: "This Machine" });
     // The heading is also visible while the daemon and policy are still loading.
     await waitFor(() => expect(screen.queryByText("Loading machine policy…")).not.toBeInTheDocument());

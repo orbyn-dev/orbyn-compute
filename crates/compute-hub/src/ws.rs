@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Utc;
@@ -23,7 +23,7 @@ use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
 use crate::HubState;
-use crate::auth::{AuthUser, DeviceState, VerifyError, extract_bearer};
+use crate::auth::{AuthUser, DeviceState, VerifyError, extract_bearer, is_web_grant};
 use crate::db;
 use crate::error::HubError;
 
@@ -307,11 +307,15 @@ pub(crate) async fn ws_upgrade(
     State(state): State<HubState>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
-) -> impl IntoResponse {
+) -> Result<Response, HubError> {
     let upgrade_bearer = extract_bearer(&headers).map(str::to_owned);
-    ws.max_message_size(MAX_WS_FRAME_BYTES)
+    if upgrade_bearer.as_deref().is_some_and(is_web_grant) {
+        return Err(HubError::Unauthorized);
+    }
+    Ok(ws
+        .max_message_size(MAX_WS_FRAME_BYTES)
         .max_frame_size(MAX_WS_FRAME_BYTES)
-        .on_upgrade(move |socket| handle_socket(socket, state, upgrade_bearer))
+        .on_upgrade(move |socket| handle_socket(socket, state, upgrade_bearer)))
 }
 
 /// Client-facing WebSocket relay for opt-in E2E-encrypted interactive remote shells.
@@ -868,6 +872,10 @@ async fn handle_socket(socket: WebSocket, state: HubState, upgrade_bearer: Optio
             return;
         };
 
+        if is_web_grant(&bearer) {
+            close_with_error(&mut sink, 1008, "unauthorized", "Device session required.").await;
+            return;
+        }
         let session = match state.verifier.check_session(&bearer).await {
             Ok(s) => s,
             Err(VerifyError::Unauthorized) => {

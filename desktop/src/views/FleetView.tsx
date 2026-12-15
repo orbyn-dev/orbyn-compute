@@ -1,3 +1,4 @@
+import { AccountLogin } from "../components/AccountLogin";
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../components/Icon";
 import { TerminalDrawer } from "../components/TerminalDrawer";
@@ -206,6 +207,7 @@ export function FleetView({
       {!loggedIn ? (
         <div className="empty">
           <h3>{webMode ? "Connect to view fleet" : "Sign in to view fleet"}</h3>
+          {webMode && <AccountLogin />}
           {onConnectHub && (
             <button type="button" className="btn" onClick={onConnectHub}>
               {webMode ? "Connect" : "Sign In"}

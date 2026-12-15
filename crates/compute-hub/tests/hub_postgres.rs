@@ -4994,3 +4994,6 @@ async fn shared_action_deadline_releases_detached_owner_during_maintenance() {
     assert_eq!(result.cancel_targets.len(), 1);
     assert_eq!(result.cancel_targets[0].lease_id, lease.lease_id);
 }
+
+#[path = "hub_postgres/dashboard.rs"]
+mod dashboard;

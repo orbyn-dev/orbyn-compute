@@ -84,7 +84,7 @@ Source: `desktop/src-tauri/src/lib.rs`, `desktop/src/App.tsx`, `desktop/src/styl
 - **`Account`:**
   - *Desktop mode:* Orbyn Engine status (`Signed in` / `Local-only`), segmented **Sign In / Create Account** toggle (OPAQUE `signup` with optional **Invite Code** + `verify-email` code entry & resend flow, or OPAQUE `login`), **60-Second Device Pairing Code** generator with live countdown timer & copyable `orbyn-compute pair` CLI command, and Sign Out (`--forget` option).
   - *Device approval (`components/DeviceApprovalPanel.tsx`, desktop only):* on a pending device, a **Waiting for approval** banner with the 6-digit code (`.pair-code-value`, shown as `482 913`), **Codes match** / **Don't match** once the trusted device confirmed, and **Check again**. On a trusted device, a **Pending Devices** card: each row has **Approve** / **Deny**, then the code with **Codes match** / **Don't match** and the key fingerprint. Empty state: "No devices waiting" + **Check again**. Reuses `.bh`, `.card`, `.kv`, `.pillx`, `.btn`, `.ghost`, `.inline-note`; no new tokens. Not yet in `orbyn-designs`; needs a sync PR.
-  - *Web mode:* **Compute Hub Session** connect form (`Hub URL` + ephemeral Bearer Token, strictly kept in memory only and cleared on tab close). Device approval is hidden (no device keys); one note points to the desktop app or CLI.
+  - *Web mode:* **Sign in with Orbyn** opens Account in the same tab from Fleet, Jobs or Settings → Account on registered origins. **Advanced connection with a session token** keeps the separate manual connection for existing installations. Device approval remains in the desktop app and CLI.
 - **`Appearance`:** Theme switcher (`System`, `Light`, `Dark`, `Dim`) + `Dark variant` selector (`Dark` `#000` vs `Dim` `#101010`), plus Desktop/Browser **Notifications** toggle.
 - **`MCP & Agents`:** One-click configuration & status detection for **`Claude Desktop`**, **`Cursor`**, **`Windsurf`**, and **`Antigravity`** (Desktop only), plus copyable JSON `Client Config Snippet` for `stdio` / loopback HTTP.
 - **`About`:** Version/build details and `Local-Only DeviceRole & Privacy` summary.
@@ -105,12 +105,20 @@ Built from the same Vite bundle (`npm --prefix desktop run build:web` -> `deskto
 | Surface / Capability | Desktop (`runtimeMode = "desktop"`) | Web Dashboard (`runtimeMode = "web"`) |
 | --- | --- | --- |
 | Initial landing tab | `This Machine` | `Fleet` (`This Machine` hidden) |
-| Authentication | OPAQUE Sign In / Create Account / Verify Email + OS keychain Ed25519/X25519 keys | Ephemeral Bearer Token in memory only (cleared on disconnect / tab close) |
+| Authentication | OPAQUE Sign In / Create Account / Verify Email + OS keychain Ed25519/X25519 keys | Hosted Account sign-in with explicit read-only consent, or advanced manual token. Both stay in memory only. |
 | `+ Run Job` & `Shell` | Enabled (opt-in `allow_shell` for Shell) | Hidden (keys never leave Desktop/CLI) |
-| Job logs & artifacts | Decrypted & verified locally in Rust | Displays E2E notice card ("decrypt locally in Desktop or CLI") |
+| Job logs & artifacts | Decrypted & verified locally in Rust | Hidden for read-only access. Manual sessions show the E2E notice card. |
 | `MCP & Agents` setup | One-click file setup + snippet | CLI snippet / disabled local file writes |
 
 ---
+
+### Hosted Account sign-in and read-only states
+
+`desktop/src/components/AccountLogin.tsx` shows the sign-in action only for production, staging and the registered loopback Hub. Account checks device trust and any required second factor before asking for consent. A cancelled, expired or invalid return shows a retry message. The dashboard stores only the temporary state, S256 verifier, origin and timestamp in tab storage during navigation. It consumes them before exchange and immediately removes the authorization fragment.
+
+`desktop/src/views/DashboardView.tsx` uses the existing theme tokens, queue statistics, cards and **Read only** pill. Fleet shows roles and statuses. Jobs shows recent job states and expandable shard progress. No device identifiers, pairing codes, shell, budget edits, priority changes, queue controls or decrypted materials appear in this view. Quick jump retains navigation without querying native device details.
+
+**Disconnect** clears the grant locally and requests revocation. A failed revocation displays a warning. The Account login remains available. Reload, navigation away, expiry within 15 minutes or a 401 ends the in-memory dashboard session. Start a fresh sign-in to reconnect. Include these states in the next shared design sync.
 
 ## 5. Design Tokens (`desktop/src/styles/tokens.css`)
 
@@ -142,7 +150,7 @@ Sync any newly introduced or refined icons back into [orbyn-designs](https://git
 ## Jobs execution summary
 
 The Jobs view extends the queue bar in [Compute designs](https://github.com/orbyn-dev/orbyn-designs/blob/c7ed72ed36ac08ff6b87e91bac370ce8c5edbc8e/artifacts/compute-designs.html).
-Desktop and Web show the number of loaded jobs, summed worker time, measured shards,
+Desktop and manually connected Web sessions show the number of loaded jobs, summed worker time, measured shards,
 reused results and shards without timing. The denominator includes summaries still
 waiting for detail. The shard table shows execution time, Reused or a dash.
 The existing wrapping queue layout, theme tokens and mobile data labels apply.

@@ -225,6 +225,12 @@ stateDiagram-v2
   - Volumes are keyed by `(account, scope, toolchain, key)`, RAII-pinned while mounted via `WarmCacheLease` (reported in `CacheStatusView` via `warm_cache_bytes`, `warm_cache_entries`, `warm_cache_pinned`), LRU-evicted alongside CAS blobs under `max_storage_bytes` + `min_free_disk_bytes`, and wiped on `logout --forget`.
   - `CacheMountPolicy` stays sealed inside `EncryptedShardCommand` under `JobKey` (Hub-blind), with cross-OS path normalization (`docker_bind_path` for container bind mounts and Windows environment variable preservation).
 
+### Account sign-in for the web dashboard
+
+The Account portal can issue an opaque, short-lived `compute:read` grant through Engine. A web grant has the prefix `ocw_` and a 43-character suffix. Ordinary Engine session tokens are 43 characters in total, so the prefix alone does not distinguish them. The Hub checks the grant on every request via private `POST /internal/v1/sessions/check-compute-web`, authenticated by `x-orbyn-internal-token`. The only authority returned is an account ID for the exact read scope with a positive lifetime. Invalid, revoked or expired grants are rejected. Engine outages fail closed without caching a previous decision.
+
+The web principal can only read `GET /v1/queue`, `GET /v1/jobs`, `GET /v1/jobs/{id}` and `GET /v1/nodes` for its account. Job details expose state, priority, kind, timestamps and shard progress. Fleet entries expose only role and status. These responses disable caching. No device identity or key is issued. The grant cannot authorize a WebSocket, mutation, log, pairing, CAS, claim or encrypted-object request. Trusted device API clients retain the full original response shapes.
+
 ### Device approval (SAS)
 
 Every device after the first signs in `pending` (`orbyn-core/src/accounts/login.rs`) and becomes `trusted` only when a trusted device approves it with `orbyn-engine`'s two-way SAS (`/v1/devices/approvals/*`). `compute-node::approval` implements the device side byte for byte, ported from `orbyn-auth-client` and `orbyn-client/src/{pairing,trust}.rs`, with no engine crate dependency:

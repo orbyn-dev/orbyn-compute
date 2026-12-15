@@ -1,3 +1,4 @@
+import { finishLogin, isDashboardToken, revokeDashboard } from "./webLogin";
 import type { ComputeBridge } from "./bridge";
 import type {
   ConnectWebHubRequest,
@@ -20,6 +21,7 @@ interface WebHubSession {
   engineUrl: string;
   token: string;
   label?: string;
+  expiresAt?: number;
 }
 
 interface JobSummaryWire {
@@ -52,6 +54,82 @@ const SAFE_RESOURCE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 // Strictly ephemeral in-memory session; never stored in localStorage, sessionStorage, or cookies.
 let activeSession: WebHubSession | null = null;
 let sessionSeq = 0;
+let expiryTimer: ReturnType<typeof setTimeout> | undefined;
+const listeners = new Set<() => void>();
+
+export function onWebSignOut(notify: () => void) {
+  listeners.add(notify);
+  return () => { listeners.delete(notify); };
+}
+
+function clearWebSession() {
+  sessionSeq += 1;
+  clearTimeout(expiryTimer);
+  activeSession = null;
+  for (const notify of listeners) notify();
+}
+
+export function leaveDashboard() {
+  // A browser may keep the whole page alive in its back/forward cache.
+  if (activeSession?.expiresAt) clearWebSession();
+}
+
+async function disconnect() {
+  const previous = activeSession;
+  clearWebSession();
+  if (previous?.expiresAt) {
+    try {
+      await revokeDashboard(previous.engineUrl, previous.token);
+      return "Signed out of Compute. Your Orbyn Account session is unchanged.";
+    } catch {
+      return "Signed out locally. Revocation could not be confirmed. Access expires within 15 minutes.";
+    }
+  }
+  return "Disconnected web session (in-memory token cleared).";
+}
+
+// Run once before rendering React, so Strict Mode cannot consume a code twice.
+export async function acceptDashboardCallback(url: URL, storage: Storage, scrub: () => void) {
+  const seq = sessionSeq;
+  const session = await finishLogin(url, storage, scrub);
+  if (!session) return;
+  try {
+    const queue = await hubFetchJson<QueueStatusResponse>(session, "/v1/queue");
+    if (seq !== sessionSeq || Date.now() >= session.expiresAt || typeof queue?.paused !== "boolean" ||
+        typeof queue.max_queued_jobs !== "number") throw new Error("Dashboard session unavailable.");
+    activeSession = session;
+    expiryTimer = setTimeout(clearWebSession, session.expiresAt - Date.now());
+  } catch {
+    await revokeDashboard(session.engineUrl, session.token).catch(() => undefined);
+    throw new Error("Dashboard session unavailable.");
+  }
+}
+
+export type FleetSummary = Pick<import("./types").RegisteredNode, "role" | "status">;
+export type JobSummary = Pick<JobSummaryWire, "job_id" | "state" | "kind" | "priority" | "created_at">;
+export interface ReadOnlyShard {
+  shard_index: number;
+  state: string;
+  attempt: number;
+  max_attempts: number;
+  duration_ms?: number | null;
+  exit_code?: number | null;
+  cache_hit: boolean;
+}
+
+function dashboardSession() {
+  const session = requireWebSession();
+  if (!session.expiresAt) throw new Error("A dashboard sign-in is required.");
+  return session;
+}
+
+export const dashboard = {
+  fleet: () => hubFetchJson<{ nodes: FleetSummary[] }>(dashboardSession(), "/v1/nodes"),
+  jobs: () => hubFetchJson<{ jobs: JobSummary[] }>(dashboardSession(), "/v1/jobs?limit=50"),
+  job: (id: string) => hubFetchJson<{ shards: ReadOnlyShard[] }>(
+    dashboardSession(), "/v1/jobs/" + assertSafeResourceId("Job ID", id)),
+  queue: () => hubFetchJson<QueueStatusResponse>(dashboardSession(), "/v1/queue"),
+};
 
 function isLoopbackHost(hostname: string): boolean {
   const bare = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
@@ -119,8 +197,7 @@ export function defaultWebHubUrl(
 }
 
 export function resetWebHubSessionForTests(): void {
-  sessionSeq += 1;
-  activeSession = null;
+  clearWebSession();
 }
 
 function emptyQueueStatus(): QueueStatusResponse {
@@ -137,6 +214,7 @@ function emptyQueueStatus(): QueueStatusResponse {
 }
 
 function requireWebSession(): WebHubSession {
+  if (activeSession?.expiresAt && Date.now() >= activeSession.expiresAt) clearWebSession();
   if (!activeSession) {
     throw new Error("Connect to Compute Hub in Settings → Account first.");
   }
@@ -171,6 +249,9 @@ async function hubFetchRaw(
   path: string,
   init: { method?: string; body?: unknown } = {},
 ): Promise<{ status: number; text: string }> {
+  if (isDashboardToken(session.token) && (init.method ?? "GET") !== "GET") {
+    throw new Error("This dashboard session is read-only.");
+  }
   const headers: Record<string, string> = {
     Authorization: `Bearer ${session.token}`,
   };
@@ -197,6 +278,7 @@ async function hubFetchRaw(
       signal: controller.signal,
     });
     const text = await resp.text();
+    if (resp.status === 401 && activeSession === session && activeSession?.expiresAt) clearWebSession();
     if (!resp.ok) {
       throw new Error(extractErrorMessage(text, resp.status));
     }
@@ -255,11 +337,12 @@ function buildWebDaemonStatus(deps: WebBridgeDeps): DaemonStatusView {
   const label = activeSession.label || "Web session";
   return {
     ...base,
+    webScope: activeSession.expiresAt ? "compute:read" : undefined,
     node_name: "Web Dashboard",
     auth: {
       logged_in: true,
       account_id: label,
-      device_id: "web-dashboard",
+      device_id: activeSession.expiresAt ? undefined : "web-dashboard",
       device_name: label,
       engine_url: activeSession.engineUrl,
       hub_url: activeSession.hubUrl,
@@ -285,6 +368,9 @@ export function createWebBridge(deps: WebBridgeDeps): ComputeBridge {
         ? validateWebOriginUrl("Engine URL", request.engineUrl)
         : DEFAULT_ENGINE_URL;
       const cleanToken = request.token.trim();
+      if (isDashboardToken(cleanToken) || activeSession?.expiresAt) {
+        throw new Error("Use Orbyn Account to start a read-only web session.");
+      }
       if (!cleanToken) {
         throw new Error("Session bearer token is required.");
       }
@@ -333,22 +419,14 @@ export function createWebBridge(deps: WebBridgeDeps): ComputeBridge {
       );
     },
     pruneCache: async () => desktopRequired("pruning local CAS cache"),
-    logout: async () => {
-      sessionSeq += 1;
-      activeSession = null;
-      return "Disconnected web session (in-memory token cleared).";
-    },
+    logout: disconnect,
     signUpAccount: async () => desktopRequired("OPAQUE account registration"),
     verifyAccountEmail: async () =>
       desktopRequired("verifying an email code with local device keys"),
     resendVerificationEmail: async () =>
       desktopRequired("resending account verification emails"),
     signInAccount: async () => desktopRequired("OPAQUE device registration"),
-    signOutAccount: async () => {
-      sessionSeq += 1;
-      activeSession = null;
-      return "Disconnected web session (in-memory token cleared).";
-    },
+    signOutAccount: disconnect,
     createPairingCode: async (suggestedName, accountEmail) => {
       const session = requireWebSession();
       const email = (accountEmail?.trim() || session.label?.trim() || "").trim();

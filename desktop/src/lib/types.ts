@@ -12,7 +12,8 @@ export type { CacheMountSpec } from "../../../crates/compute-contracts/bindings/
 export type { CacheStatusView } from "../../../crates/compute-contracts/bindings/CacheStatusView";
 export type { CacheTierStats } from "../../../crates/compute-contracts/bindings/CacheTierStats";
 export type { CreatePairingCodeResponse } from "../../../crates/compute-contracts/bindings/CreatePairingCodeResponse";
-export type { DaemonStatusView } from "../../../crates/compute-contracts/bindings/DaemonStatusView";
+import type { DaemonStatusView as NativeStatus } from "../../../crates/compute-contracts/bindings/DaemonStatusView";
+export type DaemonStatusView = NativeStatus & { webScope?: "compute:read" };
 export type { DeviceRole } from "../../../crates/compute-contracts/bindings/DeviceRole";
 export type { JobKind } from "../../../crates/compute-contracts/bindings/JobKind";
 export type { JobPriority } from "../../../crates/compute-contracts/bindings/JobPriority";

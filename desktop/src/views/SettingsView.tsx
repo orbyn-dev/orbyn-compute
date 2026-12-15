@@ -1,3 +1,5 @@
+import { AccountLogin } from "../components/AccountLogin";
+import { webEnvironment } from "../lib/webLogin";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { DeviceApprovalPanel } from "../components/DeviceApprovalPanel";
 import { Icon } from "../components/Icon";
@@ -652,6 +654,7 @@ export function SettingsView({
 
               {auth?.logged_in ? (
                 <>
+                  {daemon?.webScope !== "compute:read" && <>
                   <div className="bh">
                     <b>Pair Another Machine</b>
                     <span>Single-use 60-second bootstrap code (hashed with BLAKE3)</span>
@@ -733,6 +736,7 @@ export function SettingsView({
                     )}
                   </div>
 
+                  </>}
                   <div className="bh">
                     <b>{webMode ? "Web Session" : "Device Session"}</b>
                     <span></span>
@@ -763,6 +767,9 @@ export function SettingsView({
                   <div className="bh">
                     <b>Connect Web Dashboard</b>
                   </div>
+                  <AccountLogin />
+                  <details open={!webEnvironment(window.location.origin)}>
+                    <summary>Advanced connection with a session token</summary>
                   <form className="card auth-form" onSubmit={(e) => void handleConnectWeb(e)}>
                     <div className="auth-form-grid">
                       <label>
@@ -830,6 +837,7 @@ export function SettingsView({
                       </span>
                     </div>
                   </form>
+                  </details>
                 </>
               ) : (
                 <>

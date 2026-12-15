@@ -2764,6 +2764,7 @@ async fn unit9_pairing_codes_single_use_hash_expiry_and_rate_limit() {
     assert_eq!(created_resp.status(), StatusCode::CREATED);
     let created: CreatePairingCodeResponse = created_resp.json().await.expect("create json");
     assert_eq!(created.code.len(), 9);
+    assert!(created.cli_command.ends_with(" --role client"));
     assert!(created.cli_command.contains(&created.code));
     assert!(created.cli_command.contains(&hub.base_url));
     assert!(created.expires_at_unix_ms > Utc::now().timestamp_millis());

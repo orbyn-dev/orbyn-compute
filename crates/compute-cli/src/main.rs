@@ -137,6 +137,25 @@ fn login_pending_hint(device_state: Option<&str>, device_id: &str) -> String {
     }
 }
 
+/// Pairing signs in a machine. Its existing local sharing policy always wins.
+async fn initialize_pair_policy(
+    path: &Path,
+    data_dir: &Path,
+    role: DeviceRole,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    if path.try_exists()? {
+        return Ok(false);
+    }
+    let manager = PolicyManager::load_or_init(path.to_owned(), &data_dir.to_string_lossy())?;
+    if role.can_share() {
+        let policy = manager.snapshot().await;
+        manager
+            .update_local_ceiling(role, policy.ceiling, Some(true), None)
+            .await?;
+    }
+    Ok(true)
+}
+
 async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     let config_dir = cli.config_dir.unwrap_or_else(default_config_dir);
     let data_dir = default_data_dir();
@@ -345,17 +364,8 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 },
             )
             .await?;
-            let mut initialized_policy = false;
-            if !policy_path.exists() {
-                let mgr =
-                    PolicyManager::load_or_init(policy_path.clone(), &data_dir.to_string_lossy())?;
-                let snap = mgr.snapshot().await;
-                let role: DeviceRole = args.role.into();
-                let _ = mgr
-                    .update_local_ceiling(role, snap.ceiling, Some(role.can_share()), None)
-                    .await?;
-                initialized_policy = true;
-            }
+            let initialized_policy =
+                initialize_pair_policy(&policy_path, &data_dir, args.role.into()).await?;
             print_output(
                 json_mode,
                 &serde_json::json!({
@@ -3221,6 +3231,57 @@ mod tests {
         DeviceRole, NodeBudget, NodeCapabilities, NodeStatus, RegisteredNode, SyncStats,
     };
     use uuid::Uuid;
+
+    #[tokio::test]
+    async fn pair_defaults_to_client_and_never_replaces_existing_policy() {
+        for (role, expected) in [
+            (None, DeviceRole::Client),
+            (Some("client"), DeviceRole::Client),
+            (Some("node"), DeviceRole::Node),
+            (Some("both"), DeviceRole::Both),
+        ] {
+            let mut command = vec![
+                "orbyn-compute",
+                "pair",
+                "--code",
+                "ABCD-2345",
+                "--hub",
+                "https://compute.orbyn.dev",
+            ];
+            if let Some(value) = role {
+                command.extend(["--role", value]);
+            }
+            let Commands::Pair(args) = Cli::try_parse_from(command).expect("pair").command else {
+                panic!("pair command")
+            };
+            let dir = std::env::temp_dir().join(format!("compute-pair-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).expect("temp config");
+            let path = dir.join("node-policy.toml");
+            assert!(
+                super::initialize_pair_policy(&path, &dir, args.role.into())
+                    .await
+                    .expect("initialize")
+            );
+            let policy = compute_node::policy::load_policy(&path).expect("policy");
+            assert_eq!(policy.role, expected);
+            assert_eq!(policy.sharing_enabled, expected.can_share());
+            assert_eq!(policy.active_budget.sharing_enabled, expected.can_share());
+            let saved = std::fs::read(&path).expect("saved bytes");
+            let other = if expected.can_share() {
+                DeviceRole::Client
+            } else {
+                DeviceRole::Both
+            };
+            assert!(
+                !super::initialize_pair_policy(&path, &dir, other)
+                    .await
+                    .expect("repeat")
+            );
+            assert_eq!(saved, std::fs::read(&path).expect("unchanged"));
+            std::fs::remove_dir_all(dir).expect("cleanup");
+        }
+        assert!(Cli::try_parse_from(["orbyn-compute", "node", "init"]).is_err());
+    }
 
     #[test]
     fn unit10_node_wake_quiet_hours_and_wol_cli_args_parse() {

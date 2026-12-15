@@ -131,8 +131,10 @@ headless sign-in, **Generate 60s Pairing Code** on a signed-in Desktop and
 run `orbyn-compute pair --code XXXX-XXXX --hub https://hub.example.org --role client`
 on the new machine. This single-use code supplies sign-in details. The
 account password and normal device approval still apply. With no existing
-policy, `pair` defaults to `both` and enables sharing unless you specify
-`--role client`. Pairing does not override an existing policy.
+policy, `pair` defaults to `client` and sharing stays off. Keep `--role client`
+in the copied command for compatibility with older CLIs. Choose `--role node`
+or `--role both` only if you want this new machine to run jobs. Pairing always
+preserves an existing policy, including its sharing setting and local limits.
 
 ## Add a worker
 

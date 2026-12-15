@@ -187,16 +187,22 @@ pub async fn create_pairing_code(
     .execute(pool)
     .await?;
 
-    let cli_command = if hub_url.contains('[') || hub_url.contains(']') {
-        format!("orbyn-compute pair --code {code} --hub '{hub_url}'")
-    } else {
-        format!("orbyn-compute pair --code {code} --hub {hub_url}")
-    };
+    let cli_command = pairing_command(&code, &hub_url);
     Ok(CreatePairingCodeResponse {
         code,
         expires_at_unix_ms: expires_at.timestamp_millis(),
         cli_command,
     })
+}
+
+/// Explicit client mode also protects users of older CLIs that default to sharing.
+fn pairing_command(code: &str, hub_url: &str) -> String {
+    let url = if hub_url.contains(['[', ']']) {
+        format!("'{hub_url}'")
+    } else {
+        hub_url.to_owned()
+    };
+    format!("orbyn-compute pair --code {code} --hub {url} --role client")
 }
 
 /// Atomically redeems a pairing code once while `redeemed_at IS NULL AND expires_at > NOW()`.
@@ -261,6 +267,19 @@ pub async fn redeem_pairing_code(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_commands_choose_client_for_dns_and_ipv6() {
+        for (url, quoted) in [
+            ("https://compute.orbyn.dev", "https://compute.orbyn.dev"),
+            ("http://[::1]:8080", "'http://[::1]:8080'"),
+        ] {
+            assert_eq!(
+                pairing_command("ABCD-2345", url),
+                format!("orbyn-compute pair --code ABCD-2345 --hub {quoted} --role client")
+            );
+        }
+    }
 
     #[test]
     fn generates_crockford_8char_code_and_normalizes_uniformly() {

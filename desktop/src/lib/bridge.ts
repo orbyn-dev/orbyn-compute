@@ -779,7 +779,7 @@ export function previewBridge(): ComputeBridge {
       return {
         code,
         expires_at_unix_ms: Date.now() + 60_000,
-        cli_command: `orbyn-compute pair --code ${code} --hub ${hubUrl}`,
+        cli_command: `orbyn-compute pair --code ${code} --hub ${hubUrl} --role client`,
       };
     },
     listAccountDevices: async () => ({

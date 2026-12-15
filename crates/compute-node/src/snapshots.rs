@@ -175,6 +175,10 @@ impl SnapshotStore {
                 ws_state.file_test_index = FileTestTargetIndex::compute_full(&all_paths, &inv);
                 ws_state.inventory_digest = Some(inv_digest);
             }
+        } else {
+            // Never apply incremental changes to an index from a failed scan.
+            ws_state.inventory_digest = None;
+            ws_state.file_test_index = FileTestTargetIndex::empty();
         }
         ws_state.path_index = ws_state.path_index.derive_incremental(&changeset, &());
         ws_state.latest_files = file_map;
@@ -273,7 +277,7 @@ fn evict_lru_workspaces(doc: &mut SnapshotStoreFile) {
 
 fn compute_inventory_digest(inv: &AffectedWorkspaceInventory) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"orbyn/affected-inventory/v2\0");
+    hasher.update(b"orbyn/affected-inventory/v3\0");
     hasher.update(&[
         u8::from(inv.has_root_cargo_toml),
         u8::from(inv.has_root_tsgo),
@@ -303,6 +307,18 @@ fn compute_inventory_digest(inv: &AffectedWorkspaceInventory) -> String {
             hasher.update(s.as_bytes());
         }
         hasher.update(&[u8::from(is_bin), u8::from(is_lib)]);
+    }
+
+    hasher.update(&[u8::from(inv.cargo_dependents.is_some())]);
+    if let Some(edges) = &inv.cargo_dependents {
+        hasher.update(&(edges.len() as u64).to_le_bytes());
+        for (name, users) in edges {
+            hasher.update(&(users.len() as u64).to_le_bytes());
+            for value in std::iter::once(name).chain(users) {
+                hasher.update(&(value.len() as u64).to_le_bytes());
+                hasher.update(value.as_bytes());
+            }
+        }
     }
 
     let mut vitest: Vec<(&str, &str, &str, bool, bool, bool)> = inv
@@ -534,12 +550,12 @@ mod tests {
 
         let before = store.load().expect("load before");
         let ws_before = before.workspaces.values().next().expect("ws");
-        assert!(
+        assert_eq!(
             ws_before
                 .file_test_index
-                .affected_targets_for_paths(&["web/src/app.ts".into()])
-                .is_empty(),
-            "web/src/app.ts has no target before web/package.json exists"
+                .affected_targets_for_paths(&["web/src/app.ts".into()]),
+            ["cargo:core"],
+            "unclassified inputs require the full Cargo fallback before web/package.json exists"
         );
 
         // Now add web/package.json without modifying web/src/app.ts itself.

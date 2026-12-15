@@ -359,6 +359,14 @@ Only successful uncached execution samples train duration estimates.
 Desktop, Web and MCP distinguish reuse and measured worker elapsed time.
 The [optimizer](compute-throughput.md) evaluates fan-out within eligible
 capacity and local ceilings. Full workspace inputs remain the default.
+The affected Cargo planner follows reverse dependencies through all scanned
+packages. It includes renamed, workspace, development, build, optional and
+target-specific edges regardless of the host or currently enabled features.
+Manifest edits, build scripts, recognized generated files, uncertain graphs and
+unclassified inputs expand to all discovered Cargo targets. Discovery errors
+stop the plan. This is advisory. Arbitrary file reads and build-time generation
+still require independent full verification.
+
 Sparse Cargo reuse requires an explicit hermetic declaration and an
 isolated, offline runner with a pinned image and platform. Shadow comparisons
 bypass reuse. A discrepancy disables the local optimization.

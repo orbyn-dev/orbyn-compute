@@ -73,6 +73,8 @@ pub struct GoModule {
 pub struct AffectedWorkspaceInventory {
     pub has_root_cargo_toml: bool,
     pub cargo_crates: Vec<CargoWorkspaceCrate>,
+    /// Package to all direct consumers, including conditional dependencies. None means unknown.
+    pub cargo_dependents: Option<BTreeMap<String, Vec<String>>>,
     pub vitest_projects: Vec<VitestProject>,
     pub playwright_projects: Vec<PlaywrightProject>,
     pub pytest_projects: Vec<PytestProject>,
@@ -926,22 +928,60 @@ pub fn plan_affected_tests(
     };
 
     if runner_category_allowed(filter, RunnerCategory::Cargo) {
-        if all_cargo {
-            for c in &inventory.cargo_crates {
+        let mut changed = Vec::new();
+        for path in &normalized {
+            if is_root_python_config(path)
+                || is_root_go_config(path)
+                || is_root_node_config(path)
+                || is_root_playwright_config(path)
+            {
+                continue;
+            }
+            let owner = find_most_specific(&inventory.cargo_crates, path, |c| &c.dir);
+            if !path.ends_with(".rs")
+                && !path.ends_with("/Cargo.toml")
+                && !path.ends_with("/Cargo.lock")
+                && owner.is_none_or(|c| c.dir == ".")
+                && has_more_specific_other_owner(path, inventory, RunnerCategory::Cargo)
+            {
+                continue;
+            }
+            match owner {
+                Some(c)
+                    if path.ends_with(".rs")
+                        && !matches!(
+                            path.rsplit('/').next(),
+                            Some("build.rs" | "generated.rs")
+                        )
+                        && !path.ends_with(".generated.rs")
+                        && !path.split('/').any(|part| part == "generated") =>
+                {
+                    changed.push(c.name.as_str())
+                }
+                _ if !inventory.cargo_crates.is_empty() => all_cargo = true,
+                _ => {}
+            }
+        }
+        let mut selected = std::collections::BTreeSet::new();
+        while let Some(name) = changed.pop() {
+            if !selected.insert(name) {
+                continue;
+            }
+            let Some(consumers) = inventory
+                .cargo_dependents
+                .as_ref()
+                .and_then(|g| g.get(name))
+            else {
+                all_cargo = true;
+                break;
+            };
+            changed.extend(consumers.iter().map(String::as_str));
+        }
+        fallback_full_suite |= all_cargo;
+        for c in &inventory.cargo_crates {
+            if all_cargo || selected.contains(c.name.as_str()) {
                 for t in build_cargo_targets(c, options, use_nextest)? {
                     insert_target(t);
-                }
-            }
-        } else {
-            for path in &normalized {
-                if let Some(best) = find_most_specific(&inventory.cargo_crates, path, |c| &c.dir) {
-                    let owned_by_other = normalize_rel_path(&best.dir) == "."
-                        && has_more_specific_other_owner(path, inventory, RunnerCategory::Cargo);
-                    if !owned_by_other {
-                        for t in build_cargo_targets(best, options, use_nextest)? {
-                            insert_target(t);
-                        }
-                    }
                 }
             }
         }
@@ -1054,6 +1094,10 @@ mod tests {
     fn mixed_inventory() -> AffectedWorkspaceInventory {
         AffectedWorkspaceInventory {
             has_root_cargo_toml: true,
+            cargo_dependents: Some(BTreeMap::from([
+                ("compute-cli".into(), vec![]),
+                ("compute-core".into(), vec![]),
+            ])),
             cargo_crates: vec![
                 CargoWorkspaceCrate {
                     name: "compute-core".into(),

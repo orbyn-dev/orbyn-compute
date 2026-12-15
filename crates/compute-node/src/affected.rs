@@ -17,7 +17,7 @@ use compute_core::cache_policy::{
 };
 use compute_core::workflows::{
     JsPackageManager, PythonRunner, TestFramework, package_json_uses_playwright,
-    package_json_uses_vitest, parse_cargo_toml_summary,
+    package_json_uses_vitest,
 };
 
 use crate::error::NodeError;
@@ -324,13 +324,22 @@ fn walk_affected_inventory(
     }
 
     let cargo_toml = dir.join("Cargo.toml");
-    if cargo_toml.is_file()
-        && let Ok(contents) = std::fs::read_to_string(&cargo_toml)
-    {
+    if cargo_toml.is_file() {
+        let contents = std::fs::read_to_string(&cargo_toml).map_err(|source| NodeError::Io {
+            context: "read Cargo manifest for affected planning",
+            source,
+        })?;
         if dir == root {
             inv.has_root_cargo_toml = true;
         }
-        let (pkg_name, _members) = parse_cargo_toml_summary(&contents);
+        let parsed = contents
+            .parse::<toml::Value>()
+            .map_err(|_| NodeError::InvalidInput(format!("invalid Cargo manifest in {dir_rel}")))?;
+        let pkg_name = parsed
+            .get("package")
+            .and_then(|p| p.get("name"))
+            .and_then(toml::Value::as_str)
+            .map(str::to_owned);
         if let Some(name) = pkg_name {
             let manifest_path = if dir_rel == "." {
                 "Cargo.toml".to_owned()
@@ -474,6 +483,7 @@ pub fn scan_affected_workspace(
         &mut lockfiles,
         &mut seen_uv_lock,
     )?;
+    inv.cargo_dependents = cargo_graph::reverse_edges(workspace_dir, &inv);
     inv.js_package_manager = JsPackageManager::from_lockfiles(&lockfiles);
     inv.python_runner = detect_python_runner(workspace_dir, seen_uv_lock);
     Ok(inv)
@@ -878,3 +888,5 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+mod cargo_graph;

@@ -67,7 +67,7 @@ export interface ComputeBridge {
   requestApprovalEmail: (deviceId: string, method: "link" | "code") => Promise<void>;
   verifyApprovalEmail: (deviceId: string, code: string) => Promise<{ email: string; trusted_devices: number; state?: string }>;
   getDeviceApprovalStatus: () => Promise<DeviceStatusView>;
-  acceptDeviceApproval: () => Promise<DeviceStatusView>;
+  acceptDeviceApproval: (sas: string) => Promise<DeviceStatusView>;
   rejectDeviceApproval: () => Promise<void>;
   startDeviceApproval: (deviceId: string) => Promise<ApproverView>;
   pollDeviceApproval: (deviceId: string) => Promise<ApproverView>;
@@ -1419,10 +1419,10 @@ export const bridge: ComputeBridge = {
     isTauriRuntime()
       ? invoke<DeviceStatusView>("get_device_approval_status")
       : activeNonTauriBridge().getDeviceApprovalStatus(),
-  acceptDeviceApproval: () =>
+  acceptDeviceApproval: (sas) =>
     isTauriRuntime()
-      ? invoke<DeviceStatusView>("accept_device_approval")
-      : activeNonTauriBridge().acceptDeviceApproval(),
+      ? invoke<DeviceStatusView>("accept_device_approval", { sas })
+      : activeNonTauriBridge().acceptDeviceApproval(sas),
   rejectDeviceApproval: () =>
     isTauriRuntime()
       ? invoke<void>("reject_device_approval")

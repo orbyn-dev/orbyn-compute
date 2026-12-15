@@ -19,7 +19,7 @@ function message(err: unknown): string {
 
 /**
  * Settings → Account device approval. A pending device shows its approval banner and code; a
- * trusted device lists pending devices and approves or denies them after comparing codes.
+ * trusted device can approve pending peers or pair with other enrolled devices.
  * Desktop only: the web session has no device keys to verify or sign with.
  */
 export function DeviceApprovalPanel({
@@ -30,11 +30,14 @@ export function DeviceApprovalPanel({
   onTrusted?: () => Promise<void> | void;
 }) {
   const [status, setStatus] = useState<DeviceStatusView | null>(null);
-  const [pending, setPending] = useState<AccountDeviceView[] | null>(null);
+  const [peers, setPeers] = useState<AccountDeviceView[] | null>(null);
   const [approval, setApproval] = useState<ApproverView | null>(null);
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const lastState = useRef<string | null>(null);
+  const trustedCallback = useRef(onTrusted);
+  useEffect(() => { trustedCallback.current = onTrusted; }, [onTrusted]);
   const pollingRef = useRef(false);
   const mountedRef = useRef(true);
   const refreshSeqRef = useRef(0);
@@ -47,41 +50,71 @@ export function DeviceApprovalPanel({
     };
   }, []);
 
-  const refresh = useCallback(async (throwOnError = false) => {
+  const refresh = useCallback(async () => {
     const seq = ++refreshSeqRef.current;
     setError(null);
     try {
       const next = await bridgeApi.getDeviceApprovalStatus();
       if (!mountedRef.current || seq !== refreshSeqRef.current) return;
+      if ((next.state !== "pending" && next.state !== "trusted") ||
+          (next.phase === "trusted" && next.state !== "trusted")) {
+        throw new Error("Access removed or unknown. Sign in again.");
+      }
+      const enrolled = lastState.current === "pending" && next.state === "trusted";
+      lastState.current = next.state;
       setStatus(next);
+      if (enrolled) await trustedCallback.current?.();
+      if (!mountedRef.current || seq !== refreshSeqRef.current) return;
       if (next.phase === "trusted") {
         const list = await bridgeApi.listAccountDevices();
         if (!mountedRef.current || seq !== refreshSeqRef.current) return;
-        setPending(list.devices.filter((d) => d.state === "pending" && d.can_approve));
+        if (!list.this_device_trusted) throw new Error("Device access changed. Check again.");
+        const eligible = list.devices.filter((d) =>
+          !d.current && !d.verified && d.can_approve && (d.state === "pending" || d.state === "trusted"),
+        );
+        setPeers(eligible);
+        setApproval((active) => eligible.some((d) => d.id === active?.device_id) ? active : null);
       } else {
-        setPending(null);
+        setPeers(null);
+        setApproval(null);
       }
     } catch (err) {
       if (!mountedRef.current || seq !== refreshSeqRef.current) return;
+      setPeers(null);
+      setApproval(null);
+      setStatus(null);
+      setNote(null);
       setError(message(err));
-      if (throwOnError) throw err;
     }
   }, [bridgeApi]);
 
   useEffect(() => {
+    const resume = () => {
+      if (document.visibilityState !== "hidden") void refresh();
+    };
     void refresh();
+    window.addEventListener("focus", resume);
+    window.addEventListener("online", resume);
+    document.addEventListener("visibilitychange", resume);
+    return () => {
+      window.removeEventListener("focus", resume);
+      window.removeEventListener("online", resume);
+      document.removeEventListener("visibilitychange", resume);
+    };
   }, [refresh]);
 
   // While the new device joins, check the approval this device started.
   useEffect(() => {
     if (!approval || approval.phase !== "waiting") return;
+    let cancelled = false;
     const timer = window.setInterval(() => {
       if (pollingRef.current) return;
       pollingRef.current = true;
       void bridgeApi
         .pollDeviceApproval(approval.device_id)
-        .then((next) => setApproval(next))
+        .then((next) => { if (!cancelled) setApproval(next); })
         .catch((err) => {
+          if (cancelled) return;
           setApproval(null);
           setError(message(err));
         })
@@ -89,7 +122,7 @@ export function DeviceApprovalPanel({
           pollingRef.current = false;
         });
     }, APPROVER_POLL_MS);
-    return () => window.clearInterval(timer);
+    return () => { cancelled = true; window.clearInterval(timer); };
   }, [approval, bridgeApi]);
 
   const run = async (action: () => Promise<void>) => {
@@ -113,21 +146,27 @@ export function DeviceApprovalPanel({
   );
 
   if (!status) {
-    return errorLine || null;
+    return error ? (
+      <div className="card approval-card">
+        {errorLine}
+        <button type="button" className="ghost" onClick={() => void refresh()}>Check again</button>
+      </div>
+    ) : null;
   }
 
   if (status.phase !== "trusted") {
+    const enrolled = status.state === "trusted";
     const code = spacedCode(status.sas);
     const detail =
       status.phase === "confirm"
         ? "Your trusted device confirmed this code."
         : status.phase === "compare"
           ? "Check it matches your trusted device."
-          : "Approve this computer with an email code or a trusted device.";
+          : enrolled ? "Signed in. Waiting for the other device." : "Approve this computer with an email code or a trusted device.";
     return (
       <>
         <div className="bh">
-          <b>Waiting for approval</b>
+          <b>{enrolled ? "Connect encrypted data" : "Waiting for approval"}</b>
           <span>{detail}</span>
         </div>
         <div className="card approval-card" aria-label="Device approval">
@@ -137,9 +176,9 @@ export function DeviceApprovalPanel({
                 {code}
               </code>
             ) : (
-              <span className="pillx amber">Pending</span>
+              <span className="pillx amber">{enrolled ? "Pairing" : "Pending"}</span>
             )}
-            {status.phase === "confirm" && (
+            {status.phase === "confirm" && status.sas && (
               <>
                 <button
                   type="button"
@@ -147,9 +186,7 @@ export function DeviceApprovalPanel({
                   disabled={busy}
                   onClick={() =>
                     void run(async () => {
-                      const next = await bridgeApi.acceptDeviceApproval();
-                      setStatus(next);
-                      await onTrusted?.();
+                      await bridgeApi.acceptDeviceApproval(status.sas ?? "");
                       await refresh();
                     })
                   }
@@ -184,9 +221,9 @@ export function DeviceApprovalPanel({
           </div>
           {!code ? (
             <>
-              <p className="inline-note">
-                Approve this computer right away using the 8-digit email code below.
-              </p>
+              {!enrolled && <p className="inline-note">
+                Enter an 8-digit email code here, then check device status.
+              </p>}
               <p className="inline-note">
                 Or use another trusted device (Settings → Account or{" "}
                 <code className="mono">orbyn-compute devices approve {status.device_id}</code>) to
@@ -204,11 +241,7 @@ export function DeviceApprovalPanel({
               key={status.device_id}
               api={bridgeApi}
               deviceId={status.device_id}
-              onApproved={async () => {
-                await onTrusted?.();
-                if (!mountedRef.current) return;
-                await refresh(true);
-              }}
+              onApproved={refresh}
             />
           )}
           {errorLine}
@@ -217,14 +250,15 @@ export function DeviceApprovalPanel({
     );
   }
 
-  const devices = pending ?? [];
+  const devices = peers ?? [];
   return (
     <>
       <div className="bh">
-        <b>Pending Devices</b>
+        <b>Device connections</b>
         <span>Compare the 6-digit code on both screens</span>
       </div>
-      <div className="card approval-card" aria-label="Pending devices">
+      <div className="card approval-card" aria-label="Device connections">
+        <p className="inline-note">Signed in. Pair a device to share encrypted data. Pairing alone does not confirm key receipt or grant worker access.</p>
         {devices.length === 0 ? (
           <div className="pair-code-head">
             <span className="t3">No devices waiting</span>
@@ -265,7 +299,7 @@ export function DeviceApprovalPanel({
                           void run(async () => {
                             await bridgeApi.confirmDeviceApproval(device.id);
                             setApproval(null);
-                            setNote(`Approved. Confirm the code on ${device.name}.`);
+                            setNote(`Signed. Confirm the code on ${device.name}.`);
                             await refresh();
                           })
                         }
@@ -315,9 +349,9 @@ export function DeviceApprovalPanel({
                           })
                         }
                       >
-                        Approve
+                        {device.state === "trusted" ? "Connect encrypted data" : "Approve"}
                       </button>
-                      <button
+                      {device.state === "pending" && <button
                         type="button"
                         className="ghost"
                         disabled={busy || approval !== null}
@@ -330,7 +364,7 @@ export function DeviceApprovalPanel({
                         }
                       >
                         Deny
-                      </button>
+                      </button>}
                     </>
                   )}
                 </div>

@@ -29,6 +29,23 @@ pub mod email;
 
 const JOIN_FILE: &str = "approval-join.json";
 
+// A status read can join a request and post a nonce. Serialize the entire read/modify/write
+// sequence across overlapping desktop lifecycle events and explicit confirmation or cancellation.
+static JOIN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn unchanged(session: &Session) -> Result<(), NodeError> {
+    let current = Session::load(&session.config_dir).await?.identity;
+    let original = &session.identity;
+    if current.account_id != original.account_id
+        || current.device_id != original.device_id
+        || current.engine_url != original.engine_url
+        || current.session_token != original.session_token
+    {
+        return Err(NodeError::NotSignedIn);
+    }
+    Ok(())
+}
+
 fn now_secs() -> i64 {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -191,7 +208,20 @@ impl Session {
     }
 
     async fn current(&self) -> Result<CurrentDevice, NodeError> {
-        self.send(Method::GET, "/v1/devices/current", None).await
+        let current: CurrentDevice = self.send(Method::GET, "/v1/devices/current", None).await?;
+        unchanged(self).await?;
+        self.check_device(&current.device)?;
+        Ok(current)
+    }
+
+    fn check_device(&self, device: &EngineDevice) -> Result<(), NodeError> {
+        if device.id != self.identity.device_id
+            || super::protocol::device_public(device) != Some(self.keys.public())
+            || !(device.is_trusted() || device.is_pending())
+        {
+            return Err(NodeError::NotSignedIn);
+        }
+        Ok(())
     }
 
     async fn approval(&self, id: &str) -> Result<PendingApproval, NodeError> {
@@ -209,12 +239,20 @@ impl Session {
     /// Verifies the server's list against this device's own trust and saves what it learned.
     async fn verified_devices(&mut self) -> Result<(EngineDeviceList, Vec<String>), NodeError> {
         let list = self.devices().await?;
+        unchanged(self).await?;
+        let me = list
+            .devices
+            .iter()
+            .find(|d| d.id == self.identity.device_id)
+            .ok_or(NodeError::NotSignedIn)?;
+        self.check_device(me)?;
         let trusted = self.trust.verify(&list);
         self.save_trust().await?;
         Ok((list, trusted))
     }
 
     async fn save_trust(&self) -> Result<(), NodeError> {
+        unchanged(self).await?;
         let store = FileTrustStore::in_config_dir(&self.config_dir);
         let state = self.trust.clone();
         run_blocking_io("save device trust", move || store.save(&state)).await
@@ -255,7 +293,7 @@ fn view_of(list: &EngineDeviceList, trusted: &[String], trust: &TrustState) -> A
                 app: d.app.clone(),
                 state: d.state.clone(),
                 verified: trusted.contains(&d.id),
-                can_approve: trust.may_approve(&d.id),
+                can_approve: (d.is_pending() || d.is_trusted()) && trust.may_approve(&d.id),
                 current: d.id == trust.device_id(),
                 created_at: d.created_at.clone(),
             })
@@ -419,6 +457,9 @@ async fn advance(
             // Joined from elsewhere, or this device lost its state: this approval can't finish.
             session.cancel_quietly(&view.id).await;
             clear_joined(&session.config_dir).await?;
+            if current.device.is_trusted() {
+                status.phase = DevicePhase::Trusted;
+            }
             status.approver_id = None;
             status.expires_at = None;
             return Ok((status, None));
@@ -447,6 +488,7 @@ async fn advance(
 /// On the new device: reports whether it is trusted or pending, joins an approval a trusted
 /// device started and shows the digits once both nonces are in.
 pub async fn device_approval_status(config_dir: &Path) -> Result<DeviceStatusView, NodeError> {
+    let _join = JOIN_LOCK.lock().await;
     let session = Session::load(config_dir).await?;
     Ok(advance(&session).await?.0)
 }
@@ -458,6 +500,7 @@ pub async fn accept_device_approval(
     config_dir: &Path,
     typed: Option<&str>,
 ) -> Result<DeviceStatusView, NodeError> {
+    let _join = JOIN_LOCK.lock().await;
     let mut session = Session::load(config_dir).await?;
     let (mut status, joined) = advance(&session).await?;
     let (DevicePhase::Confirm, Some((joined, view))) = (status.phase, joined) else {
@@ -474,21 +517,36 @@ pub async fn accept_device_approval(
             return Err(error);
         }
     };
-    let device: EngineDevice = session
+    let response: Result<EngineDevice, NodeError> = session
         .send(
             Method::POST,
             &approval_path(&view.id, Some("code"))?,
             Some(serde_json::to_vec(&ApprovalCode { code })?),
         )
-        .await?;
+        .await;
+    if let Ok(device) = &response {
+        session.check_device(device)?;
+    }
+    // An enrolled peer was already trusted before the POST. Require this exact signed
+    // receipt, including after a lost response, before pinning any peer.
+    let current = session.current().await?;
+    let device = current.device;
+    if !device.is_trusted()
+        || current.approval.is_some()
+        || device.approval_id.as_ref() != Some(&view.id)
+        || device.approved_by.as_ref() != Some(&view.approver_id)
+        || device.approval_signature != view.signature
+    {
+        return Err(response.err().unwrap_or(NodeError::ApprovalMismatch(
+            "approval not confirmed by Engine; check again",
+        )));
+    }
     session.trust = trust;
     session.save_trust().await?;
     clear_joined(config_dir).await?;
-    status.phase = if device.is_trusted() {
-        DevicePhase::Trusted
-    } else {
-        DevicePhase::NoRequest
-    };
+    status.phase = DevicePhase::Trusted;
+    status.approver_id = None;
+    status.expires_at = None;
     status.state = device.state;
     status.sas = None;
     Ok(status)
@@ -496,6 +554,7 @@ pub async fn accept_device_approval(
 
 /// On the new device: the digits differ or the person cancelled. Ends the approval.
 pub async fn reject_device_approval(config_dir: &Path) -> Result<(), NodeError> {
+    let _join = JOIN_LOCK.lock().await;
     let session = Session::load(config_dir).await?;
     if let Some(approval) = session.current().await?.approval {
         session
@@ -524,6 +583,9 @@ pub async fn start_device_approval(
         .iter()
         .find(|d| d.id == device_id)
         .ok_or_else(|| NodeError::InvalidInput("that device is not in the account".into()))?;
+    if !device.is_trusted() && !device.is_pending() {
+        return Err(NodeError::NotSignedIn);
+    }
     let (mut approver, create) =
         ApproverSession::start(&session.trust, &session.keys, device, now_secs())?;
     let created: ApprovalCreated = session
@@ -626,6 +688,15 @@ pub async fn confirm_device_approval(
     let (list, trusted) = session.verified_devices().await?;
     ensure_this_device_trusted(&list, &session.identity.device_id)?;
     let id = approver.approval_id().to_owned();
+    if !list
+        .devices
+        .iter()
+        .any(|peer| approver.still_matches(&session.trust, &session.keys, peer))
+    {
+        return Err(NodeError::ApprovalMismatch(
+            "device access or keys changed; start pairing again",
+        ));
+    }
     let confirm = approver.confirm(&session.trust, &session.keys, &trusted)?;
     session
         .send_empty(
@@ -755,6 +826,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn pairing_enrolled_peers_rechecks_identity_keys_and_revocation() {
+        let keys = DeviceKeys::generate().expect("keys");
+        let peer_keys = DeviceKeys::generate().expect("peer keys");
+        let trust = TrustState::new(ACCT_ID, APP_ID, keys.public()).expect("trust");
+        let mut peer = make_engine_device(DEV_ID, &peer_keys, "trusted");
+        let (approval, _) = ApproverSession::start(&trust, &keys, &peer, now_secs()).expect("pair");
+        assert!(approval.still_matches(&trust, &keys, &peer));
+        assert!(!approval.still_matches(&trust, &peer_keys, &peer));
+        peer.state = "revoked".into();
+        assert!(!approval.still_matches(&trust, &keys, &peer));
+        peer.state = "trusted".into();
+        peer.signing_key = B64.encode(keys.public().signing);
+        assert!(!approval.still_matches(&trust, &keys, &peer));
+    }
+
     async fn spawn_mock_engine(state: MockEngineState) -> String {
         let app = Router::new()
             .route(
@@ -880,7 +967,7 @@ mod tests {
     use axum::response::IntoResponse;
 
     #[tokio::test]
-    async fn m1_advance_resends_saved_nonce_after_transient_post_failure() {
+    async fn m1_resume_burst_serializes_join_and_retries_the_same_nonce() {
         let dir = std::env::temp_dir().join(format!("orbyn-m1-nonce-{}", uuid::Uuid::new_v4()));
         let app_keys = DeviceKeys::generate().expect("app keys");
         let dev_keys = DeviceKeys::generate().expect("dev keys");
@@ -928,18 +1015,18 @@ mod tests {
         let url = spawn_mock_engine(state.clone()).await;
         write_test_identity(&dir, DEV_ID, &dev_keys, &url);
 
-        // 1. First poll saves approval-join.json, then POST /nonce fails with 500.
-        let err = device_approval_status(&dir)
-            .await
-            .expect_err("first POST /nonce fails transiently");
-        assert!(matches!(err, NodeError::Server { status: 500, .. }));
+        // Resume, focus and a Strict Mode remount may race the first join. Fail one POST,
+        // then require exactly one retry with the same nonce and no third POST.
+        let (first, retry, resumed) = tokio::join!(
+            biased;
+            device_approval_status(&dir),
+            device_approval_status(&dir),
+            device_approval_status(&dir),
+        );
+        assert!(matches!(first, Err(NodeError::Server { status: 500, .. })));
         assert!(dir.join(JOIN_FILE).exists());
-
-        // 2. Second poll sees device_nonce is still None, resends the SAME saved nonce, and enters Waiting.
-        let status = device_approval_status(&dir)
-            .await
-            .expect("retry resends saved nonce");
-        assert_eq!(status.phase, DevicePhase::Waiting);
+        assert_eq!(retry.expect("retry").phase, DevicePhase::Waiting);
+        assert_eq!(resumed.expect("resumed").phase, DevicePhase::Waiting);
         let sent = state.nonce_calls.lock().expect("lock").clone();
         assert_eq!(sent.len(), 2);
         assert_eq!(sent[0], sent[1]);

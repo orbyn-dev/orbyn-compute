@@ -97,14 +97,25 @@ orbyn-compute login --email user@example.org --engine http://127.0.0.1:8080 --hu
 orbyn-compute devices status
 ```
 
-### Approve an additional trusted device
+### Enroll a device and connect encrypted data
 
-1. On the new device, sign in and run `orbyn-compute devices status --wait`.
+Run `orbyn-compute devices status` after sign-in. A trusted device can already
+use its permitted account features. If it is pending, open **Settings → Account**
+to request an eight-digit code or a link to Devices. After a timeout, choose
+**Check again** before resending. Older servers may still require peer approval.
+
+To pair two enrolled devices, choose **Connect encrypted data** beside the
+other device in **Settings → Account** or use the CLI below. Pairing verifies
+peers. Compute checks key access separately when submitting encrypted objects.
+No worker permissions change.
+
+1. Sign in on the receiving device.
 2. On an already trusted device, run `orbyn-compute devices list`. Check the
    machine name and ID. Run `orbyn-compute devices approve DEVICE_ID`.
-3. Compare the six digits on both screens. Confirm first on the trusted
+3. Run `orbyn-compute devices status --wait` on the receiving device.
+   Compare the six digits on both screens. Confirm first on the trusted
    device and then on the new one, only if they match. On mismatch, stop
-   and deny the unexpected device. Check `orbyn-compute devices status` again.
+   and cancel the pairing. Check `orbyn-compute devices status` again.
 
 Desktop offers the same approval flow in **Settings → Account**. For
 headless sign-in, **Generate 60s Pairing Code** on a signed-in Desktop and

@@ -10,10 +10,13 @@ COPY desktop/public ./desktop/public
 COPY desktop/src ./desktop/src
 RUN npm --prefix desktop run build:web
 
-FROM rust:1.90-bookworm AS rust-builder
+# The locked SQLx 0.9.1 packages require Rust 1.94 or later.
+FROM rust:1.94-bookworm@sha256:6ae102bdbf528294bc79ad6e1fae682f6f7c2a6e6621506ba959f9685b308a55 AS rust-builder
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+# The GitHub adapter embeds the reviewed workflow in the CLI binary.
+COPY .github/workflows/compute.yml ./.github/workflows/compute.yml
 COPY migrations ./migrations
 RUN cargo build --release --locked --bin orbyn-compute
 

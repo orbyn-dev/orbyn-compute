@@ -2,6 +2,7 @@
 
 mod cli;
 mod devices;
+mod github;
 
 use std::collections::HashMap;
 use std::io::Write as _;
@@ -46,9 +47,8 @@ use compute_node::client_ops::{
     LoginDeviceRequest, SignUpDeviceRequest, SubmitEncryptedShardsParams, TestRunScanOptions,
     collect_sync_dir, compute_workspace_fingerprint, format_submit_sync_summary,
     load_saved_job_key, login_device, logout_device, record_completed_job_shard_durations,
-    resend_account_verification, resolve_data_dir, scan_and_plan_test_run_with_options,
-    signup_device, submit_encrypted_shards_with_aok_and_stats, validate_scope_id,
-    verify_account_email,
+    resend_account_verification, resolve_data_dir, signup_device,
+    submit_encrypted_shards_with_inputs, validate_scope_id, verify_account_email,
 };
 use compute_node::daemon::{NodeDaemonOptions, start_node_daemon_exclusive};
 use compute_node::ipc::send_ipc_request;
@@ -62,6 +62,7 @@ use compute_node::runner::validate_container_image;
 use compute_node::service::{install_service, service_status, uninstall_service};
 use compute_node::shell::{RemoteShellEvent, open_remote_shell};
 use compute_node::snapshots::SnapshotStore;
+use compute_node::worker::cargo_inputs::{CargoInputs, pinned_image};
 use compute_node::worker::{
     EncryptedShardCommand, EnginePeerResolver, StaticPeerResolver, decrypt_all_job_logs,
     download_and_verify_artifacts_with_keys,
@@ -96,6 +97,36 @@ async fn main() -> ExitCode {
     }
 }
 
+/// A partial estimate could bias fan-out toward a subset of fast targets.
+/// Keep the regular planner until every selected target has repeat samples.
+async fn adaptive_count<'a>(
+    keystore: &Path,
+    history: &compute_core::derived::ShardDurationHistory,
+    mut labels: impl Iterator<Item = &'a str>,
+) -> Result<Option<u32>, Box<dyn std::error::Error>> {
+    use compute_core::optimization::{self, Estimate, Preference};
+    let total = labels.try_fold(0u64, |sum, t| {
+        let (duration, samples) = history.entries.get(t)?;
+        (*samples >= 2).then(|| sum.saturating_add(*duration))
+    });
+    let Some(work_ms) = total.filter(|v| *v > 0) else {
+        return Ok(None);
+    };
+    let hub = load_hub_client(keystore)?;
+    let nodes = hub.list_nodes().await?;
+    let capacity = optimization::live_capacity(&nodes.nodes, &ShardSpec::default());
+    let estimate = Estimate {
+        work_ms,
+        setup_ms: 0,
+        transfer_ms: 0,
+        queue_ms: 0,
+        target_ms: None,
+        max_shards: None,
+        preference: Preference::Balanced,
+    };
+    Ok(optimization::recommend(&estimate, &capacity).map(|r| r.selected.shards))
+}
+
 async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     let config_dir = cli.config_dir.unwrap_or_else(default_config_dir);
     let data_dir = default_data_dir();
@@ -105,6 +136,76 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     let json_mode = cli.json;
 
     match cli.command {
+        Commands::Github(args) => return github::run(args).await,
+        command @ (Commands::Change { .. }
+        | Commands::Verify { .. }
+        | Commands::Optimize { .. }
+        | Commands::Wait { .. }
+        | Commands::Explain { .. }
+        | Commands::Efficiency { .. }) => {
+            use serde_json::json;
+            let (name, args) = match command {
+                Commands::Change { dir, request } => (
+                    "compute_change",
+                    json!({"dir":dir,"request":serde_json::from_str::<serde_json::Value>(&request)?}),
+                ),
+                Commands::Verify {
+                    dir,
+                    candidate,
+                    policy,
+                    detach,
+                    resume,
+                    timeout_secs,
+                } => {
+                    let policy = match policy {
+                        Some(path) => serde_json::from_slice(&std::fs::read(path)?)?,
+                        None => json!({}),
+                    };
+                    (
+                        "compute_verify",
+                        json!({"dir":dir,"candidate":candidate,"policy":policy,"timeout_secs":timeout_secs,"detach":detach,"resume":resume}),
+                    )
+                }
+                Commands::Wait {
+                    job_id,
+                    timeout_secs,
+                } => (
+                    "compute_wait",
+                    json!({"job_id":job_id,"timeout_secs":timeout_secs}),
+                ),
+                Commands::Explain { job_id } => ("compute_explain", json!({"job_id":job_id})),
+                Commands::Efficiency { limit } => ("compute_efficiency", json!({"limit":limit})),
+                Commands::Optimize { estimate } => {
+                    ("compute_optimize", serde_json::from_str(&estimate)?)
+                }
+                _ => unreachable!(),
+            };
+            let backend =
+                compute_mcp::LiveHubBackend::new(Arc::new(FileKeyStore::new(&keystore_path)))
+                    .with_local_paths(config_dir, data_dir.clone(), ipc_endpoint);
+            let keys =
+                compute_mcp::JobKeyStore::with_disk(resolve_data_dir(&policy_path, &data_dir));
+            let result = compute_mcp::agent::dispatch(
+                &backend,
+                &keys,
+                &compute_mcp::TaskRegistry::default(),
+                name,
+                args,
+            )
+            .await?;
+            println!("{}", serde_json::to_string(&result)?);
+            if name == "compute_change"
+                && matches!(result["status"].as_str(), Some("conflict" | "stale"))
+            {
+                return Ok(ExitCode::FAILURE);
+            }
+            if matches!(name, "compute_verify" | "compute_wait")
+                && result["passed"] != true
+                && result["pending"] != true
+            {
+                return Ok(ExitCode::FAILURE);
+            }
+        }
         Commands::Signup(args) => {
             let password = resolve_cli_password(args.password, &args.password_env, true)?;
             let invite = args.invite.map(zeroize::Zeroizing::new);
@@ -854,7 +955,38 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             )
             .await?;
         }
-        Commands::Test(args) => {
+        Commands::Test(mut args) => {
+            let mut idle_slots = Vec::new();
+            let auto = args.optimize.as_deref() == Some("auto");
+            if let Some(raw) = args.optimize.as_deref().filter(|_| !auto) {
+                use compute_core::optimization::{self, Estimate, Preference};
+                let e: Estimate = serde_json::from_str(raw)?;
+                let nodes = load_hub_client(&keystore_path)?.list_nodes().await?;
+                let shard = ShardSpec {
+                    constraints: ShardConstraints {
+                        os: args.os.clone(),
+                        arch: args.arch.clone(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let capacity = optimization::live_capacity(&nodes.nodes, &shard);
+                if e.preference == Preference::IdleOnly {
+                    idle_slots = optimization::idle_slots(&nodes.nodes, &shard);
+                    if idle_slots.is_empty() {
+                        return Err("no ready idle-only nodes on AC power".into());
+                    }
+                }
+                let plan = optimization::recommend(&e, &capacity)
+                    .ok_or("no eligible slots or invalid work estimate")?;
+                args.shards = Some(u16::try_from(plan.selected.shards)?);
+            }
+            if args.cargo_inputs && !args.image.as_deref().is_some_and(pinned_image) {
+                return Err("--cargo-inputs requires an image pinned with @sha256:<64 lowercase hex digits>".into());
+            }
+            if args.cargo_shadow {
+                args.no_cache = true;
+            }
             let sparse_paths = normalize_sparse_paths(&args.sparse)?;
             let filter_args = split_filter_args(&args.filter)?;
             let default_scope = args
@@ -904,6 +1036,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     ..AffectedRunExtendedOptions::default()
                 };
                 let cfg_for_plan = cfg.clone();
+                let mut adaptive_opts = ext_opts.clone();
                 let mut result = tokio::task::spawn_blocking(move || {
                     plan_affected_tests_for_workspace_with_options(
                         &scan_dir,
@@ -914,6 +1047,24 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 .await
                 .map_err(|e| format!("affected test planner task failed: {e}"))??;
 
+                if auto {
+                    let history =
+                        compute_node::client_ops::load_shard_duration_history(&config_dir);
+                    let labels = result.affected_targets.iter().map(|t| t.target.as_str());
+                    if let Some(count) = adaptive_count(&keystore_path, &history, labels).await? {
+                        adaptive_opts.shards = Some(count);
+                        let root = args.dir.clone();
+                        let config = cfg.clone();
+                        result = tokio::task::spawn_blocking(move || {
+                            plan_affected_tests_for_workspace_with_options(
+                                &root,
+                                &config,
+                                &adaptive_opts,
+                            )
+                        })
+                        .await??;
+                    }
+                }
                 if !filter_args.is_empty() && !args.check {
                     apply_filter_to_affected_targets(&mut result.affected_targets, &filter_args)?;
                 }
@@ -952,14 +1103,21 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     return Ok(ExitCode::SUCCESS);
                 }
 
-                let (job, mut cmds) = compute_node::affected::build_affected_job_spec_with_scope(
-                    String::new(),
-                    String::new(),
-                    String::new(),
-                    &result.affected_targets,
-                    &cfg,
-                    args.warm_cache.cache_scope.as_deref().or(default_scope),
-                );
+                let (mut job, mut cmds) =
+                    compute_node::affected::build_affected_job_spec_with_scope(
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        &result.affected_targets,
+                        &cfg,
+                        args.warm_cache.cache_scope.as_deref().or(default_scope),
+                    );
+                if !idle_slots.is_empty() {
+                    for (idx, shard) in job.shards.iter_mut().enumerate() {
+                        shard.constraints.pinned_node_id =
+                            Some(idle_slots[idx % idle_slots.len()].clone());
+                    }
+                }
                 let has_warm_override = args.warm_cache.no_warm_cache
                     || args.warm_cache.cache_scope.is_some()
                     || args.warm_cache.cache_read_only
@@ -983,8 +1141,22 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                         )?;
                     }
                 }
+                let mut cargo_inputs = args.cargo_inputs.then(|| {
+                    let inputs = CargoInputs::new(&config_dir, args.cargo_shadow);
+                    if args.cargo_hermetic {
+                        inputs.with_hermetic_contract()
+                    } else {
+                        inputs
+                    }
+                });
+                if cargo_inputs.is_some() {
+                    for shard in &mut job.shards {
+                        shard.constraints.os.clone_from(&args.os);
+                        shard.constraints.arch.clone_from(&args.arch);
+                    }
+                }
                 let exec_started = Instant::now();
-                let (resp, job_key, hub, sync_stats) = submit_encrypted_job_with_local_config(
+                let (resp, job_key, hub, sync_stats) = submit_job_with_inputs(
                     &keystore_path,
                     &policy_path,
                     &data_dir,
@@ -1000,8 +1172,23 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                         edges: Vec::new(),
                         shard_commands: cmds,
                     },
+                    cargo_inputs.as_mut(),
                 )
                 .await?;
+                if let Some(inputs) = &cargo_inputs {
+                    eprintln!(
+                        "Cargo input selection applied to {} of {} commands{}",
+                        inputs.selected(),
+                        result.affected_targets.len(),
+                        if args.cargo_shadow {
+                            " with uncached controls"
+                        } else if args.cargo_hermetic {
+                            " under the declared hermetic input contract"
+                        } else {
+                            " (full workspace, no hermetic input contract)"
+                        }
+                    );
+                }
                 result.job_id = Some(resp.job_id.clone());
                 result.status = "submitted".into();
                 report_submit_sync_stats(&sync_stats, args.stats_json.as_deref())?;
@@ -1010,6 +1197,9 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 let Some(status) = final_status else {
                     return Ok(ExitCode::FAILURE);
                 };
+                if let Some(inputs) = cargo_inputs {
+                    inputs.verify(&hub, &status, &job_key).await?;
+                }
                 if status.state == JobState::Completed {
                     let elapsed_ms = u64::try_from(exec_started.elapsed().as_millis())
                         .unwrap_or(u64::MAX)
@@ -1071,18 +1261,29 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 cargo_filter_args: filter_args,
                 ..TestRunScanOptions::default()
             };
-            let plan = tokio::task::spawn_blocking(move || {
-                scan_and_plan_test_run_with_options(
-                    &scan_dir,
-                    framework_override,
-                    shards_cap,
-                    image_override.as_deref(),
-                    no_cache,
-                    &scan_opts,
-                )
+            let discovery = tokio::task::spawn_blocking(move || {
+                compute_node::client_ops::discover_test_input(&scan_dir, &scan_opts)
             })
-            .await
-            .map_err(|e| format!("test planner task failed: {e}"))??;
+            .await??;
+            let make_plan = |cap| {
+                compute_core::workflows::plan_sharded_test_run(
+                    framework_override,
+                    &discovery,
+                    cap,
+                    image_override.as_deref(),
+                    !no_cache,
+                )
+            };
+            let mut plan = make_plan(shards_cap)?;
+            if auto && let Some(history) = &discovery.duration_history {
+                let labels = plan
+                    .shards
+                    .iter()
+                    .flat_map(|s| s.targets.iter().map(String::as_str));
+                if let Some(count) = adaptive_count(&keystore_path, history, labels).await? {
+                    plan = make_plan(count as usize)?;
+                }
+            }
             if args.dry_run {
                 let human_rows = plan
                     .shards
@@ -1125,7 +1326,12 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     estimated_ms: s.estimated_ms,
                     max_attempts: 2,
                     use_action_cache: s.use_action_cache,
-                    constraints: ShardConstraints::default(),
+                    constraints: ShardConstraints {
+                        pinned_node_id: idle_slots
+                            .get(shards.len() % idle_slots.len().max(1))
+                            .cloned(),
+                        ..Default::default()
+                    },
                     ..ShardSpec::default()
                 });
                 cmds.insert(
@@ -2563,20 +2769,29 @@ fn report_submit_sync_stats(
     Ok(())
 }
 
+type Submission = (
+    compute_contracts::SubmitJobResponse,
+    compute_crypto::JobKey,
+    HubHttpClient,
+    SyncStats,
+);
+
 async fn submit_encrypted_job_with_local_config(
     keystore_path: &Path,
     policy_path: &Path,
     data_dir: &Path,
     params: SubmitEncryptedShardsParams<'_>,
-) -> Result<
-    (
-        compute_contracts::SubmitJobResponse,
-        compute_crypto::JobKey,
-        HubHttpClient,
-        SyncStats,
-    ),
-    Box<dyn std::error::Error>,
-> {
+) -> Result<Submission, Box<dyn std::error::Error>> {
+    submit_job_with_inputs(keystore_path, policy_path, data_dir, params, None).await
+}
+
+async fn submit_job_with_inputs(
+    keystore_path: &Path,
+    policy_path: &Path,
+    data_dir: &Path,
+    params: SubmitEncryptedShardsParams<'_>,
+    cargo_inputs: Option<&mut CargoInputs>,
+) -> Result<Submission, Box<dyn std::error::Error>> {
     let store = FileKeyStore::new(keystore_path);
     let identity = store
         .load()?
@@ -2588,7 +2803,7 @@ async fn submit_encrypted_job_with_local_config(
         .unwrap_or_else(|| Path::new("."))
         .join("known-peers.json");
     let key_dir = resolve_data_dir(policy_path, data_dir);
-    let (resp, job_key, sync_stats) = submit_encrypted_shards_with_aok_and_stats(
+    let (resp, job_key, sync_stats) = submit_encrypted_shards_with_inputs(
         &identity,
         &engine,
         Some(&engine),
@@ -2596,6 +2811,7 @@ async fn submit_encrypted_job_with_local_config(
         &peer_cache_path,
         &key_dir,
         params,
+        cargo_inputs,
     )
     .await?;
     Ok((resp, job_key, hub, sync_stats))

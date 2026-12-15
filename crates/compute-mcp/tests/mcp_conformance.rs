@@ -302,6 +302,7 @@ impl McpHubBackend for FakeBackend {
                 .shards
                 .iter()
                 .map(|s| ShardStatusView {
+                    duration_ms: None,
                     shard_id: s.shard_id.clone(),
                     shard_index: s.shard_index,
                     state: shard_state,
@@ -937,6 +938,7 @@ async fn compute_artifacts_downloads_verifies_and_rejects_path_traversal() {
         let mut guard = backend.state.lock().expect("lock");
         let job = guard.jobs.get_mut(&job_id).expect("job");
         job.shards.push(ShardStatusView {
+            duration_ms: None,
             shard_id: "../evil-shard".into(),
             shard_index: 1,
             state: ShardState::Completed,
@@ -1398,6 +1400,7 @@ async fn mcp_action_cache_hashing_and_cached_artifacts_work() {
                 manifest: None,
                 wrapped_keys: vec![],
                 shards: vec![ShardStatusView {
+                    duration_ms: None,
                     shard_id: "shard-0".into(),
                     shard_index: 0,
                     state: ShardState::Completed,
@@ -2395,4 +2398,508 @@ async fn mcp_stage3_presets_cache_status_sharded_run_and_affected_options() {
     );
 
     let _ = std::fs::remove_dir_all(&repo);
+}
+
+mod agent_tools {
+    use super::*;
+    use std::{fs, path::PathBuf, process::Command};
+
+    struct Workspace(PathBuf);
+    impl Drop for Workspace {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl Workspace {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("compute-agent-{}", Uuid::new_v4()));
+            fs::create_dir(&path).expect("workspace");
+            let dir = Self(path);
+            fs::write(dir.0.join("input.txt"), "base").expect("base input");
+            for args in [
+                &["init", "--template=", "-b", "main"][..],
+                &["add", "input.txt"],
+                &["commit", "-m", "base"],
+            ] {
+                let output = Command::new("git")
+                    .current_dir(&dir.0)
+                    .args([
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "user.email=test@localhost",
+                        "-c",
+                        "commit.gpgSign=false",
+                    ])
+                    .args(args)
+                    .output()
+                    .expect("run git");
+                assert!(
+                    output.status.success(),
+                    "{args:?}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            dir
+        }
+    }
+
+    async fn call(server: &McpServer, name: &str, args: Value) -> Result<Value, String> {
+        let reply = server
+            .handle_request(compute_mcp::JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(100)),
+                method: "tools/call".into(),
+                params: Some(json!({"name":name,"arguments":args})),
+            })
+            .await
+            .expect("JSON-RPC response");
+        if let Some(error) = reply.error {
+            return Err(error.message);
+        }
+        Ok(reply.result.expect("tool response")["structuredContent"].clone())
+    }
+
+    async fn pinned(server: &McpServer, dir: &Workspace) -> Value {
+        pinned_revision(server, dir).await.0
+    }
+
+    async fn pinned_revision(server: &McpServer, dir: &Workspace) -> (Value, Value) {
+        let opened = call(
+            server,
+            "compute_change",
+            json!({"dir":dir.0,"request":{
+            "op":"open","base":"HEAD","goal":"verify selected files","checks":["unit","lint"]}}),
+        )
+        .await
+        .expect("open");
+        let first = &opened["revision"];
+        fs::write(dir.0.join("input.txt"), "pinned").expect("selected input");
+        let updated = call(
+            server,
+            "compute_change",
+            json!({"dir":dir.0,"request":{
+            "op":"checkpoint","change_id":first["change_id"],"expected_tip":first["tip"],
+            "paths":["input.txt"],"token":"checkpoint-1"}}),
+        )
+        .await
+        .expect("checkpoint");
+        let composed = call(
+            server,
+            "compute_change",
+            json!({"dir":dir.0,"request":{
+            "op":"compose","base":first["base"],"revisions":[updated["revision"]["tip"]]}}),
+        )
+        .await
+        .expect("compose");
+        fs::write(dir.0.join("input.txt"), "later").expect("live edit");
+        (
+            composed["candidate"]["id"].clone(),
+            updated["revision"].clone(),
+        )
+    }
+
+    fn plan(dir: &Workspace, candidate: &Value) -> Value {
+        let image = format!("example/build@sha256:{}", "a".repeat(64));
+        json!({"dir":dir.0,"candidate":candidate,"timeout_secs":20,"policy":{
+            "unit":{"command":["cargo","test"],"image":image,"os":"linux","arch":"x86_64"},
+            "lint":{"command":["cargo","clippy"],"image":image,"os":"linux","arch":"x86_64"}
+        }})
+    }
+
+    #[tokio::test]
+    async fn verify_uses_pinned_inputs_and_isolated_remote_policy() {
+        let backend = Arc::new(FakeBackend::new());
+        let server = McpServer::new(backend.clone());
+        let dir = Workspace::new();
+        let candidate = pinned(&server, &dir).await;
+        let args = plan(&dir, &candidate);
+        for bad in [
+            json!({}),
+            json!({"unit":{"image":"rust:latest","command":["cargo","test"],"os":"linux","arch":"x86_64"}}),
+        ] {
+            let mut rejected = args.clone();
+            rejected["policy"] = bad;
+            assert!(call(&server, "compute_verify", rejected).await.is_err());
+        }
+        {
+            let mut state = backend.state.lock().expect("state");
+            assert_eq!(state.submitted_count, 0);
+            assert_eq!(state.cas_put_count, 0);
+            state
+                .bisect_outcomes
+                .insert("check-0".to_owned(), (JobState::Completed, Some(0)));
+        }
+        let verified = call(&server, "compute_verify", args.clone())
+            .await
+            .expect("remote verification");
+        assert_eq!(verified["passed"], true, "{verified}");
+        assert_eq!(verified["advisory"], true);
+        assert_eq!(verified["candidate"]["id"], candidate);
+        assert_eq!(verified["policy"][1]["check"], "lint");
+        let job = verified["remote"]["job_id"].as_str().expect("remote job");
+        let key = server.key_store().get(job).await.expect("verification key");
+        for (index, subcommand) in ["test", "clippy"].iter().enumerate() {
+            let command = decrypt_v2_shard_command(&backend, job, &key, &format!("check-{index}"));
+            assert_eq!(command.command, ["cargo", *subcommand]);
+            assert_eq!(
+                command.image.as_deref(),
+                args["policy"]["unit"]["image"].as_str()
+            );
+            assert!(
+                !command
+                    .cache_policy
+                    .expect("explicit no-warm-cache policy")
+                    .enabled
+            );
+        }
+        {
+            let state = backend.state.lock().expect("state");
+            let request = &state.submitted_reqs[job];
+            assert_eq!(request.job.kind, compute_contracts::JobKind::Fanout);
+            assert_eq!(request.job.shards.len(), 2);
+            for shard in &request.job.shards {
+                assert_eq!(shard.constraints.os.as_deref(), Some("linux"));
+                assert_eq!(shard.constraints.arch.as_deref(), Some("x86_64"));
+                assert_eq!(shard.constraints.sandbox, SandboxKind::Container);
+                assert_eq!(shard.constraints.timeout_secs, Some(20));
+                assert!(!shard.constraints.network_bridge);
+                assert!(!shard.use_action_cache);
+            }
+            let root = &request.manifest.as_ref().expect("v2 manifest").root_tree;
+            let sealed = SealedPayload::from_bytes(&state.cas[&root.blake3_hex]).expect("root");
+            let (tree, _) = key
+                .open_tree(&backend.identity.account_id, job, root, &sealed)
+                .expect("root tree");
+            let input = tree
+                .entries
+                .iter()
+                .find(|entry| entry.name == "input.txt")
+                .expect("selected file");
+            let digest = &input.chunks[0].blake3_hex;
+            let sealed = SealedPayload::from_bytes(&state.cas[digest]).expect("input chunk");
+            assert_eq!(
+                key.open_chunk(&backend.identity.account_id, job, digest, &sealed)
+                    .expect("input bytes"),
+                b"pinned"
+            );
+        }
+        for exit in [Some(1), None] {
+            backend
+                .state
+                .lock()
+                .expect("state")
+                .bisect_outcomes
+                .insert("check-0".into(), (JobState::Completed, exit));
+            let failed = call(&server, "compute_verify", args.clone())
+                .await
+                .expect("verification outcome");
+            assert_eq!(failed["passed"], false, "exit {exit:?} cannot pass");
+        }
+    }
+
+    #[tokio::test]
+    async fn checkpoint_cancels_only_authenticated_subscriptions_for_the_superseded_tip() {
+        let backend = Arc::new(FakeBackend::new());
+        let server = McpServer::new(backend.clone());
+        let dir = Workspace::new();
+        let (id, revision) = pinned_revision(&server, &dir).await;
+        let other = pinned(&server, &dir).await;
+        let mut ids = Vec::new();
+        for candidate in [&id, &other] {
+            let mut args = plan(&dir, candidate);
+            args["detach"] = json!(true);
+            let pending = call(&server, "compute_verify", args).await.expect("detach");
+            ids.push(pending["job_id"].as_str().expect("job").to_owned());
+            if candidate == &other {
+                let saved = compute_node::changes::resume(
+                    &dir.0,
+                    other.as_str().expect("candidate"),
+                    pending["subscription"].as_str().expect("key"),
+                )
+                .expect("resume");
+                compute_node::changes::subscribe(&dir.0, id.as_str().expect("candidate"), &saved)
+                    .expect("copy unrelated pin");
+            }
+        }
+        let result = call(
+            &server,
+            "compute_change",
+            json!({"dir":dir.0,"request":{
+            "op":"checkpoint","change_id":revision["change_id"],"expected_tip":revision["tip"],
+            "token":"second-edit","paths":["input.txt"]}}),
+        )
+        .await
+        .expect("checkpoint");
+        assert_eq!(result["unconfirmed_cancellations"], 1);
+        let state = backend.state.lock().expect("state");
+        assert_eq!(state.jobs[&ids[0]].state, JobState::Cancelled);
+        assert_ne!(state.jobs[&ids[1]].state, JobState::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn expire_cancels_detached_verification_after_restart() {
+        let backend = Arc::new(FakeBackend::new());
+        let store = Workspace::new();
+        let server = McpServer::new(backend.clone()).with_disk_key_store(&store.0);
+        let dir = Workspace::new();
+        let id = pinned(&server, &dir).await;
+        let mut args = plan(&dir, &id);
+        args["detach"] = json!(true);
+        let pending = call(&server, "compute_verify", args).await.expect("detach");
+        let job = pending["job_id"].as_str().expect("job");
+        drop(server);
+        let fresh = McpServer::new(backend.clone()).with_disk_key_store(&store.0);
+        let result = call(
+            &fresh,
+            "compute_change",
+            json!({"dir":dir.0,"request":{"op":"expire","id":id}}),
+        )
+        .await
+        .expect("expire");
+        assert_eq!(result["unconfirmed_cancellations"], 0);
+        assert_eq!(
+            backend.state.lock().expect("state").jobs[job].state,
+            JobState::Cancelled
+        );
+    }
+
+    #[tokio::test]
+    async fn detached_verification_recovers_after_restart_and_binds_policy_origin_and_result() {
+        let backend = Arc::new(FakeBackend::new());
+        let store = Workspace::new();
+        let server = McpServer::new(backend.clone()).with_disk_key_store(&store.0);
+        let dir = Workspace::new();
+        let candidate = pinned(&server, &dir).await;
+        let mut args = plan(&dir, &candidate);
+        args["detach"] = json!(true);
+        args["policy"]["unit"]["deterministic"] = json!(true);
+        let pending = call(&server, "compute_verify", args.clone())
+            .await
+            .expect("detach");
+        assert_eq!(pending["pending"], true);
+        assert_eq!(pending["passed"], false);
+        let id = pending["job_id"].as_str().expect("job id");
+        let subscription = pending["subscription"].as_str().expect("subscription");
+        Uuid::parse_str(subscription).expect("opaque subscription UUID");
+        drop(server);
+        {
+            let mut state = backend.state.lock().expect("state");
+            let shards = &state.submitted_reqs[id].job.shards;
+            assert!(shards[0].use_action_cache);
+            assert!(!shards[0].action_key_hash.is_empty());
+            assert!(!shards[1].use_action_cache);
+            let job = state.jobs.get_mut(id).expect("submitted job");
+            job.state = JobState::Completed;
+            for shard in &mut job.shards {
+                shard.state = ShardState::Completed;
+                shard.exit_code = Some(0);
+            }
+        }
+        let fresh = McpServer::new(backend.clone()).with_disk_key_store(&store.0);
+        args["resume"] = json!(subscription);
+        assert!(
+            call(&fresh, "compute_verify", args.clone()).await.is_err(),
+            "cannot resume and detach simultaneously"
+        );
+        args["detach"] = json!(false);
+        let mut timeout = args.clone();
+        timeout["timeout_secs"] = json!(21);
+        assert!(
+            call(&fresh, "compute_verify", timeout)
+                .await
+                .expect_err("changed execution timeout")
+                .contains("policy")
+        );
+        let mut changed = args.clone();
+        changed["policy"]["unit"]["command"] = json!(["cargo", "test", "--all-features"]);
+        assert!(
+            call(&fresh, "compute_verify", changed)
+                .await
+                .expect_err("changed policy")
+                .contains("policy")
+        );
+        let mut other = FakeBackend::new();
+        other.state = backend.state.clone();
+        other.identity.hub_url = "https://other.invalid".into();
+        let wrong_hub = McpServer::new(Arc::new(other));
+        assert!(
+            call(&wrong_hub, "compute_verify", args.clone())
+                .await
+                .expect_err("changed origin")
+                .contains("origin")
+        );
+        let success = call(&fresh, "compute_verify", args.clone())
+            .await
+            .expect("resume");
+        assert_eq!(success["passed"], true);
+        assert_eq!(success["remote"]["job_id"], id);
+        assert_eq!(success["subscription"], subscription);
+        assert_eq!(success["request_digest"], pending["request_digest"]);
+        assert_eq!(
+            success["request_digest"]
+                .as_str()
+                .expect("request digest")
+                .len(),
+            64
+        );
+        assert_eq!(
+            success["evidence_digest"]
+                .as_str()
+                .expect("evidence digest")
+                .len(),
+            64
+        );
+
+        // Hold the job, candidate and request constant to isolate the result binding.
+        backend
+            .state
+            .lock()
+            .expect("state")
+            .jobs
+            .get_mut(id)
+            .expect("job")
+            .shards[1]
+            .exit_code = Some(1);
+        let failed = call(&fresh, "compute_verify", args)
+            .await
+            .expect("changed evidence");
+        assert_eq!(failed["passed"], false);
+        assert_eq!(failed["request_digest"], success["request_digest"]);
+        assert_ne!(failed["evidence_digest"], success["evidence_digest"]);
+        assert_eq!(backend.state.lock().expect("state").submitted_count, 1);
+    }
+
+    #[tokio::test]
+    async fn optimization_and_efficiency_exclude_unavailable_and_reused_work() {
+        let backend = Arc::new(FakeBackend::new());
+        let server = McpServer::new(backend.clone());
+        {
+            let mut state = backend.state.lock().expect("state");
+            state.nodes[0].budget.max_concurrent_leases = 8;
+            state.nodes[0].capabilities.active_lease_count = Some(4);
+            state.jobs.insert(
+                "metrics".into(),
+                JobStatusResponse {
+                    job_id: "metrics".into(),
+                    state: JobState::Completed,
+                    shards: vec![
+                        ShardStatusView {
+                            shard_id: "executed".into(),
+                            duration_ms: Some(320),
+                            state: ShardState::Completed,
+                            exit_code: Some(0),
+                            ..Default::default()
+                        },
+                        ShardStatusView {
+                            shard_id: "cached".into(),
+                            duration_ms: Some(5000),
+                            state: ShardState::Completed,
+                            exit_code: Some(0),
+                            cache_hit: true,
+                            cached_from_job_id: Some("earlier".into()),
+                            ..Default::default()
+                        },
+                        ShardStatusView {
+                            shard_id: "legacy".into(),
+                            duration_ms: None,
+                            state: ShardState::Completed,
+                            exit_code: Some(0),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+            );
+        }
+        for tool in ["compute_optimize", "compute_estimate"] {
+            let report = call(&server,tool,json!({"work_ms":120000,"setup_ms":5000,"transfer_ms":1000,"queue_ms":1000,"target_ms":40000})).await.expect("plan");
+            assert_eq!(report["available_slots"], 4);
+            assert_eq!(
+                report["selected"],
+                json!({"shards":4,"worker_ms":144000,"latency_ms":37000})
+            );
+            let economy = call(
+                &server,
+                tool,
+                json!({"work_ms":120000,"setup_ms":5000,"preference":"economy"}),
+            )
+            .await
+            .expect("economy");
+            assert_eq!(economy["selected"]["shards"], 1);
+            assert!(
+                call(
+                    &server,
+                    tool,
+                    json!({"work_ms":200,"preference":"idle_only"})
+                )
+                .await
+                .is_err()
+            );
+        }
+        let costs = call(&server, "compute_efficiency", json!({"limit":1}))
+            .await
+            .expect("efficiency");
+        assert_eq!(
+            costs,
+            json!({"jobs":1,"measured":1,"reused":1,"unmeasured":1,"worker_ms":320})
+        );
+        assert!(
+            call(&server, "compute_efficiency", json!({"limit":101}))
+                .await
+                .is_err()
+        );
+        let explain = call(&server, "compute_explain", json!({"job_id":"metrics"}))
+            .await
+            .expect("explain");
+        assert_eq!(explain["shards"][1]["source"], "earlier");
+        assert_eq!(explain["worker_ms"], 320);
+        let state = backend.state.lock().expect("state");
+        assert_eq!(state.submitted_count, 0);
+        assert_eq!(state.cas_put_count, 0);
+    }
+
+    #[tokio::test]
+    async fn wait_times_out_without_cancelling_shared_work() {
+        let backend = Arc::new(FakeBackend::new());
+        let server = McpServer::new(backend.clone());
+        backend.state.lock().expect("state").jobs.insert(
+            "pending".into(),
+            JobStatusResponse {
+                job_id: "pending".into(),
+                state: JobState::Running,
+                ..Default::default()
+            },
+        );
+        for seconds in [0, 3601] {
+            assert!(
+                call(
+                    &server,
+                    "compute_wait",
+                    json!({"job_id":"pending","timeout_secs":seconds})
+                )
+                .await
+                .is_err()
+            );
+        }
+        let response = tokio::time::timeout(
+            Duration::from_secs(4),
+            call(
+                &server,
+                "compute_wait",
+                json!({"job_id":"pending","timeout_secs":1}),
+            ),
+        )
+        .await
+        .expect("deadline respected")
+        .expect("wait");
+        assert_eq!(response["timed_out"], true);
+        assert_eq!(response["passed"], false);
+        assert_eq!(response["terminal"], false);
+        assert_eq!(
+            backend.state.lock().expect("state").jobs["pending"].state,
+            JobState::Running
+        );
+    }
 }

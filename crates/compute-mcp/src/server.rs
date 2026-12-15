@@ -143,6 +143,17 @@ impl McpServer {
         let progress_token = call._meta.get("progressToken").cloned();
 
         match call.name.as_str() {
+            name @ ("compute_change" | "compute_verify" | "compute_wait" | "compute_estimate"
+            | "compute_optimize" | "compute_explain" | "compute_efficiency") => sync_tool_result(
+                crate::agent::dispatch(
+                    self.backend.as_ref(),
+                    &self.key_store,
+                    &self.tasks,
+                    name,
+                    args,
+                )
+                .await?,
+            ),
             "compute_nodes" => sync_tool_result(handle_compute_nodes(self.backend.as_ref()).await?),
             "compute_presets" => sync_tool_result(handle_compute_presets(args).await?),
             "compute_cache_status" => {

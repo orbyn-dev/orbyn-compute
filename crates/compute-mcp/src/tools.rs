@@ -235,7 +235,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         }
     });
 
-    vec![
+    let mut definitions = vec![
         ToolDefinition {
             name: "compute_nodes".into(),
             description: "List registered compute nodes, roles, live statuses, capabilities, and clamped budgets.".into(),
@@ -502,7 +502,9 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 }
             }),
         },
-    ]
+    ];
+    definitions.extend(crate::agent::definitions());
+    definitions
 }
 
 #[derive(Default, Deserialize)]

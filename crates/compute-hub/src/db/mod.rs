@@ -19,6 +19,7 @@ pub use leases::{
     sweep_expired_action_cache, sweep_expired_leases, sweep_waiting_deadlines,
     update_shard_progress,
 };
+pub(crate) use leases::{ReadyCursor, ReadyShardCandidate, load_ready_page};
 pub use nodes::{
     get_account_node, list_account_nodes, revoke_node_and_leases, set_node_budget,
     touch_node_session_checked, update_node_heartbeat, update_node_status, upsert_connected_node,
@@ -381,11 +382,27 @@ pub(crate) async fn apply_failure_policy_in_tx(
     Ok(cancel_targets)
 }
 
+/// An abandoned owner never retries under a cancelled job identity. Its queued
+/// subscribers elect a new owner through the ordinary lease path.
+async fn retire_detached(
+    tx: &mut Transaction<'_, Postgres>,
+    lease_id: i64,
+) -> Result<bool, HubError> {
+    let updated = sqlx::query(
+        "UPDATE shards SET state = 'cancelled', lease_id = NULL, assigned_device_id = NULL
+         WHERE subscriber_detached AND lease_id = $1",
+    )
+    .bind(lease_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(updated.rows_affected() == 1)
+}
+
 pub(crate) async fn recompute_job_state_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     job_id: &str,
 ) -> Result<JobState, HubError> {
-    let states_raw: Vec<String> = sqlx::query_scalar("SELECT state FROM shards WHERE job_id = $1")
+    let states_raw: Vec<String> = sqlx::query_scalar("SELECT CASE WHEN subscriber_detached THEN 'cancelled' ELSE state END FROM shards WHERE job_id = $1")
         .bind(job_id)
         .fetch_all(&mut **tx)
         .await?;
@@ -407,6 +424,32 @@ pub(crate) async fn recompute_job_state_in_tx(
     .execute(&mut **tx)
     .await?;
     Ok(next)
+}
+
+#[derive(sqlx::FromRow)]
+struct ReusableAction {
+    shard_id: String,
+    source_job_id: String,
+    source_submitter_device_id: String,
+    source_wrapped_keys_json: serde_json::Value,
+    output_digest_json: Option<serde_json::Value>,
+}
+
+/// Recover completed actions even if the last worker disconnected or the Hub restarted.
+/// Each subscriber has its own transaction so cancellation cannot roll back the leader.
+pub(crate) async fn resolve_pending_actions(pool: &sqlx::PgPool) -> Result<(), HubError> {
+    let jobs: Vec<(String, String)> = sqlx::query_as(
+        "SELECT DISTINCT account_id, job_id FROM reusable_shard_actions
+         ORDER BY account_id, job_id LIMIT 128",
+    )
+    .fetch_all(pool)
+    .await?;
+    for (account_id, job_id) in jobs {
+        let mut tx = pool.begin().await?;
+        resolve_ready_action_cache_hits_in_tx(&mut tx, &account_id, &job_id).await?;
+        tx.commit().await?;
+    }
+    Ok(())
 }
 
 /// Resolves ready `use_action_cache = true` shards for `job_id` in a fixed-point loop inside `tx`.
@@ -442,71 +485,29 @@ pub async fn resolve_ready_action_cache_hits_in_tx(
     }
 
     loop {
-        let ready_cached: Vec<(String, String)> = sqlx::query_as(
-            "SELECT shard_id, action_key_hash
-             FROM shards
-             WHERE job_id = $1
-               AND state IN ('queued', 'waiting_for_node')
-               AND deps_remaining_count = 0
-               AND use_action_cache = TRUE
-               AND action_key_hash <> ''
-             ORDER BY shard_index ASC, shard_id ASC
-             FOR UPDATE",
+        let hits: Vec<ReusableAction> = sqlx::query_as(
+            "SELECT s.shard_id, a.source_job_id, a.source_submitter_device_id,
+                    a.source_wrapped_keys_json, a.output_digest_json
+             FROM shards s
+             JOIN reusable_shard_actions a ON a.job_id = s.job_id AND a.shard_id = s.shard_id
+             WHERE s.job_id = $1 AND a.account_id = $2
+               AND s.state IN ('queued', 'waiting_for_node') AND s.deps_remaining_count = 0
+             ORDER BY s.shard_index, s.shard_id
+             FOR UPDATE OF s",
         )
         .bind(job_id)
+        .bind(account_id)
         .fetch_all(&mut **tx)
         .await?;
+        if hits.is_empty() {
+            break;
+        }
 
-        let mut resolved_any = false;
-        for (shard_id, action_key_hash) in ready_cached {
-            let entry: Option<(
-                String,
-                String,
-                serde_json::Value,
-                Option<serde_json::Value>,
-                i32,
-            )> = sqlx::query_as(
-                "SELECT source_job_id, source_submitter_device_id, source_wrapped_keys_json,
-                        output_digest_json, exit_code
-                 FROM action_cache
-                 WHERE account_id = $1
-                   AND action_key_hash = $2
-                   AND expires_at > now()",
-            )
-            .bind(account_id)
-            .bind(&action_key_hash)
-            .fetch_optional(&mut **tx)
-            .await?;
-
-            let Some((
-                source_job_id,
-                source_submitter_device_id,
-                source_wrapped_keys_json,
-                output_digest_json,
-                exit_code,
-            )) = entry
-            else {
-                continue;
-            };
-            if exit_code != 0 {
-                continue;
-            }
-
-            let source_wrapped_keys: Vec<WrappedKeyEnvelope> =
-                serde_json::from_value(source_wrapped_keys_json.clone()).map_err(|e| {
-                    HubError::Internal(format!("invalid source_wrapped_keys_json: {e}"))
-                })?;
-            let covered_devices: HashSet<&str> = source_wrapped_keys
-                .iter()
-                .map(|k| k.device_id.as_str())
-                .collect();
-            if !required_devices
-                .iter()
-                .all(|req| covered_devices.contains(req.as_str()))
-            {
-                continue;
-            }
-
+        for hit in hits {
+            let shard_id = hit.shard_id;
+            let source_job_id = hit.source_job_id;
+            let source_submitter_device_id = hit.source_submitter_device_id;
+            let output_digest_json = hit.output_digest_json;
             let output_digest: Option<CasDigest> = output_digest_json
                 .clone()
                 .map(serde_json::from_value)
@@ -514,34 +515,14 @@ pub async fn resolve_ready_action_cache_hits_in_tx(
                 .map_err(|e| {
                     HubError::Internal(format!("invalid cached output_digest_json: {e}"))
                 })?;
-
-            if let Some(digest) = &output_digest {
-                let blob_alive: bool = sqlx::query_scalar(
-                    "SELECT (
-                         EXISTS(
-                             SELECT 1 FROM cas_scoped_objects
-                             WHERE account_id = $1
-                               AND scope_id = $2
-                               AND blake3_hash = $3
-                               AND expires_at > now()
-                         )
-                         OR EXISTS(
-                             SELECT 1 FROM cas_objects
-                             WHERE account_id = $1
-                               AND blake3_hash = $3
-                               AND expires_at > now()
-                         )
-                     )",
-                )
-                .bind(account_id)
-                .bind(&source_job_id)
-                .bind(&digest.blake3_hex)
-                .fetch_one(&mut **tx)
-                .await?;
-                if !blob_alive {
-                    continue;
-                }
-            }
+            // The source may have wrapped for a superset. Keep only this job's envelopes.
+            let mut envelopes: Vec<WrappedKeyEnvelope> =
+                serde_json::from_value(hit.source_wrapped_keys_json).map_err(|e| {
+                    HubError::Internal(format!("invalid source_wrapped_keys_json: {e}"))
+                })?;
+            envelopes.retain(|key| required_devices.contains(&key.device_id));
+            let source_wrapped_keys_json =
+                serde_json::to_value(envelopes).map_err(|e| HubError::Internal(e.to_string()))?;
 
             sqlx::query(
                 "UPDATE shards
@@ -599,12 +580,6 @@ pub async fn resolve_ready_action_cache_hits_in_tx(
                 .execute(&mut **tx)
                 .await?;
             }
-
-            resolved_any = true;
-        }
-
-        if !resolved_any {
-            break;
         }
     }
 

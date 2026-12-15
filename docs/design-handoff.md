@@ -138,3 +138,11 @@ All inline icons share a **`24x24` `viewBox`**, `1.6px` round-cap/round-join str
 `cpu`, `laptop`, `term`, `user`, `shield`, `lock`, `key`, `refresh`, `play`, `pause`, `stop`, `trash`, `copy`, `check2`, `ok`, `alert`, `info`, `cloudoff`, `search`, `sliders`, `gear`, `sun`, `moon`, `activity`, `plug`, `files`, `x`, `right`, `down`, `sidebar`, `plus`, `download`.
 
 Sync any newly introduced or refined icons back into [orbyn-designs](https://github.com/orbyn-dev/orbyn-designs) alongside the updated `Orbyn Compute` frame set.
+
+## Jobs execution summary
+
+The Jobs view extends the queue bar in [Compute designs](https://github.com/orbyn-dev/orbyn-designs/blob/c7ed72ed36ac08ff6b87e91bac370ce8c5edbc8e/artifacts/compute-designs.html).
+Desktop and Web show the number of loaded jobs, summed worker time, measured shards,
+reused results and shards without timing. The denominator includes summaries still
+waiting for detail. The shard table shows execution time, Reused or a dash.
+The existing wrapping queue layout, theme tokens and mobile data labels apply.

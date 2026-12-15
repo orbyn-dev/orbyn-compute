@@ -370,6 +370,83 @@ fn sample_submit_request(
 
 #[tokio::test]
 #[ignore = "needs DATABASE_URL"]
+async fn successful_shard_durations_change_ready_order_across_submissions() {
+    let _guard = db_guard().lock().await;
+    let (_, pool) = setup_clean_db().await;
+    db::upsert_connected_node(
+        &pool,
+        "acct",
+        "n1",
+        None,
+        DeviceRole::Node,
+        &ready_caps(),
+        ready_budget(true),
+    )
+    .await
+    .expect("register node");
+    let mut request = sample_submit_request(
+        vec!["n1".into()],
+        60,
+        None,
+        ShardConstraints::default(),
+        RetryPolicy::Idempotent,
+    );
+    let key = blake3::hash(b"learned").to_hex().to_string();
+    request.job.shards[0].shard_key_hash = key.clone();
+    request.job.shards[0].estimated_ms = 0;
+
+    for (expected, observed) in [(15_000, 35_000), (35_000, 25_000)] {
+        let (job, _) = db::submit_job(&pool, "acct", "client", request.clone())
+            .await
+            .expect("submit");
+        let ready = db::load_ready_candidates(&pool, 1).await.expect("load");
+        assert_eq!(ready[0].shard.shard_key_hash, key);
+        assert_eq!(ready[0].shard.estimated_ms, expected);
+        let lease = db::grant_lease_for_ready_shard(&pool, &job.job_id, "s1", "n1", 30)
+            .await
+            .expect("grant")
+            .expect("lease");
+        for state in [ShardState::Staging, ShardState::Running] {
+            db::update_shard_progress(&pool, "n1", &job.job_id, "s1", lease.lease_id, state)
+                .await
+                .expect("advance shard");
+        }
+        db::complete_shard(
+            &pool,
+            "n1",
+            &job.job_id,
+            "s1",
+            lease.lease_id,
+            None,
+            observed,
+        )
+        .await
+        .expect("complete");
+    }
+
+    // The learned shard now has a different ID and follows a cold shard in the request.
+    request.job.kind = JobKind::Fanout;
+    let learned = ShardSpec {
+        shard_id: "s2".into(),
+        shard_index: 1,
+        ..request.job.shards[0].clone()
+    };
+    request.job.shards[0].shard_key_hash = blake3::hash(b"cold").to_hex().to_string();
+    request.job.shards.push(learned);
+    db::submit_job(&pool, "acct", "client", request)
+        .await
+        .expect("submit fanout");
+    let ready = db::load_ready_candidates(&pool, 2)
+        .await
+        .expect("load fanout");
+    assert_eq!(ready.len(), 2);
+    assert_eq!(ready[0].shard.shard_id, "s2");
+    assert_eq!(ready[0].shard.estimated_ms, 32_000); // 70% of 35s + 30% of 25s.
+    assert_eq!(ready[1].shard.estimated_ms, 15_000);
+}
+
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
 async fn submission_admission_idempotency_and_waiting_for_node_wakeup() {
     let _guard = db_guard().lock().await;
     let (url, pool) = setup_clean_db().await;
@@ -4287,4 +4364,633 @@ async fn v3_submitter_claim_and_aok_head_cas_contracts() {
     let head: compute_contracts::ComputeAokHead = rot_resp.json().await.expect("head json");
     assert_eq!(head.key_id_b64, k2);
     assert_eq!(head.prev_key_id_b64.as_deref(), Some(k1.as_str()));
+}
+
+/// Compare placement on either side of the original 128-candidate window.
+/// Run with --ignored --nocapture against a disposable database (tables are truncated).
+#[tokio::test]
+#[ignore = "scheduler benchmark needs disposable DATABASE_URL"]
+async fn benchmark_scheduler_busy_macos_idle_linux() {
+    let _guard = db_guard().lock().await;
+    const PASSES: u32 = 10;
+
+    for blocked in [127_u32, 128, 256, 512] {
+        let (url, pool) = setup_clean_db().await;
+        // Drive individual passes without the background scheduler racing the measurement.
+        let state = HubState::new(
+            test_config(url, temp_cas_dir("placement")),
+            pool.clone(),
+            Arc::new(MockSessionVerifier::new()),
+        );
+        for os in ["macos", "linux"] {
+            let mut caps = ready_caps();
+            caps.os = os.into();
+            let mut budget = ready_budget(true);
+            budget.max_concurrent_leases = 1;
+            db::upsert_connected_node(&pool, "acct", os, None, DeviceRole::Node, &caps, budget)
+                .await
+                .expect("register single-slot node");
+        }
+        let (_, mut mac, _) = state.live_nodes.register("acct", "macos").expect("mac");
+        let (_, mut linux, _) = state.live_nodes.register("acct", "linux").expect("linux");
+        let request = |os: &str| {
+            sample_submit_request(
+                vec![os.into()],
+                60,
+                None,
+                ShardConstraints {
+                    os: Some(os.into()),
+                    ..ShardConstraints::default()
+                },
+                RetryPolicy::Idempotent,
+            )
+        };
+        db::submit_job(&pool, "acct", "client", request("macos"))
+            .await
+            .expect("submit occupying job");
+        assert_eq!(
+            scheduler::schedule_once(&state).await.expect("occupy mac"),
+            1
+        );
+        assert!(matches!(
+            mac.try_recv(),
+            Ok(NodeServerMessage::LeaseAssign { .. })
+        ));
+
+        let mut backlog = request("macos");
+        backlog.job.kind = JobKind::Fanout;
+        let template = backlog.job.shards.remove(0);
+        backlog.job.shards = (0..blocked)
+            .map(|index| ShardSpec {
+                shard_id: format!("mac-{index}"),
+                shard_index: index,
+                ..template.clone()
+            })
+            .collect();
+        db::submit_job(&pool, "acct", "client", backlog)
+            .await
+            .expect("submit mac backlog");
+        let (probe, _) = db::submit_job(&pool, "acct", "client", request("linux"))
+            .await
+            .expect("submit linux probe");
+        let ready = db::load_ready_candidates(&pool, i64::from(blocked) + 1)
+            .await
+            .expect("verify initial placement order");
+        assert_eq!(ready.len(), blocked as usize + 1);
+        assert_eq!(ready.last().expect("probe").job.job_id, probe.job_id);
+
+        let start = std::time::Instant::now();
+        let mut placed = None;
+        for pass in 1..=PASSES {
+            match scheduler::schedule_once(&state).await.expect("placement") {
+                0 => continue,
+                1 => {
+                    let NodeServerMessage::LeaseAssign { job, .. } =
+                        linux.try_recv().expect("linux lease")
+                    else {
+                        panic!("expected lease assignment");
+                    };
+                    assert_eq!(job.job_id, probe.job_id);
+                    placed = Some(pass);
+                    break;
+                }
+                count => panic!("only one free slot, got {count} grants"),
+            }
+        }
+        println!(
+            "busy_macos_shards={blocked} passes={} linux_leased={} elapsed_us={}",
+            placed.unwrap_or(PASSES),
+            placed.is_some(),
+            start.elapsed().as_micros()
+        );
+        let pass_limit = (blocked / 128).max(1);
+        assert!(
+            placed.is_some_and(|pass| pass <= pass_limit),
+            "Linux must receive a lease within {pass_limit} passes behind {blocked} busy shards"
+        );
+        pool.close().await;
+    }
+}
+
+fn shared_action(key: &str, recipients: &[&str]) -> SubmitJobRequest {
+    let mut req = sample_submit_request(
+        recipients.iter().map(|id| (*id).to_owned()).collect(),
+        60,
+        None,
+        ShardConstraints::default(),
+        RetryPolicy::Idempotent,
+    );
+    req.job.shards[0].use_action_cache = true;
+    req.job.shards[0].action_key_hash = blake3::hash(key.as_bytes()).to_hex().to_string();
+    req
+}
+
+async fn register_action_worker(pool: &PgPool, account: &str, node: &str) {
+    db::upsert_connected_node(
+        pool,
+        account,
+        node,
+        None,
+        DeviceRole::Node,
+        &ready_caps(),
+        ready_budget(true),
+    )
+    .await
+    .expect("register action worker");
+}
+
+#[tokio::test]
+#[ignore = "needs disposable DATABASE_URL"]
+async fn shared_action_elects_one_execution_and_recovers_followers_after_restart() {
+    let _guard = db_guard().lock().await;
+    let (url, pool) = setup_clean_db().await;
+    register_action_worker(&pool, "acct", "node").await;
+    let submissions = futures_util::future::try_join_all((0..5).map(|_| {
+        db::submit_job(
+            &pool,
+            "acct",
+            "client",
+            shared_action("build", &["client", "node"]),
+        )
+    }))
+    .await
+    .expect("five concurrent submissions");
+    let jobs: Vec<_> = submissions
+        .iter()
+        .map(|(job, new)| {
+            assert!(*new);
+            job.job_id.as_str()
+        })
+        .collect();
+    let leases = futures_util::future::try_join_all(
+        jobs.iter()
+            .map(|id| db::grant_lease_for_ready_shard(&pool, id, "s1", "node", 30)),
+    )
+    .await
+    .expect("competing lease transactions");
+    let mut grants = leases.into_iter().flatten();
+    let leader = grants.next().expect("one execution");
+    assert!(grants.next().is_none());
+    let followers: Vec<_> = jobs
+        .iter()
+        .copied()
+        .filter(|id| *id != leader.job_id)
+        .collect();
+    assert_eq!(followers.len(), 4);
+    let (cancelled, targets) = db::cancel_job(&pool, "acct", followers[0])
+        .await
+        .expect("detach");
+    assert_eq!(cancelled.state, JobState::Cancelled);
+    assert!(targets.is_empty());
+    for state in [ShardState::Staging, ShardState::Running] {
+        db::update_shard_progress(&pool, "node", &leader.job_id, "s1", leader.lease_id, state)
+            .await
+            .expect("advance");
+    }
+    assert!(
+        db::grant_lease_for_ready_shard(&pool, followers[1], "s1", "node", 30)
+            .await
+            .expect("active lease")
+            .is_none()
+    );
+    db::complete_shard(
+        &pool,
+        "node",
+        &leader.job_id,
+        "s1",
+        leader.lease_id,
+        None,
+        3456,
+    )
+    .await
+    .expect("complete leader");
+    // One request races with completion and rechecks the cache at grant time.
+    assert!(
+        db::grant_lease_for_ready_shard(&pool, followers[1], "s1", "node", 30)
+            .await
+            .expect("late lease")
+            .is_none()
+    );
+    // A fresh Hub with no connected workers must deliver remaining results from Postgres.
+    let restarted = HubState::new(
+        test_config(url, temp_cas_dir("restart")),
+        pool.clone(),
+        Arc::new(MockSessionVerifier::new()),
+    );
+    scheduler::sweep_once(&restarted)
+        .await
+        .expect("restart sweep");
+    for id in jobs {
+        let status = db::get_job_status(&pool, "acct", id).await.expect("status");
+        let shard = &status.shards[0];
+        if id == followers[0] {
+            assert_eq!(status.state, JobState::Cancelled);
+            assert!(!shard.cache_hit);
+        } else if id == leader.job_id {
+            assert_eq!(shard.duration_ms, Some(3456));
+            assert_eq!(shard.attempt, 1);
+        } else {
+            assert_eq!(status.state, JobState::Completed);
+            assert_eq!(shard.attempt, 0);
+            assert_eq!(shard.duration_ms, None);
+            assert!(shard.cache_hit);
+            assert_eq!(
+                shard.cached_from_job_id.as_deref(),
+                Some(leader.job_id.as_str())
+            );
+        }
+    }
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM leases")
+        .fetch_one(&pool)
+        .await
+        .expect("lease count");
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
+#[ignore = "needs disposable DATABASE_URL"]
+async fn shared_action_releases_followers_on_detached_failure_expiry_and_revocation() {
+    let _guard = db_guard().lock().await;
+    let (_, pool) = setup_clean_db().await;
+    register_action_worker(&pool, "acct", "node").await;
+    register_action_worker(&pool, "acct", "backup").await;
+    for outcome in ["failure", "expire", "revoke"] {
+        let req = shared_action(outcome, &["client", "node", "backup"]);
+        let (leader, _) = db::submit_job(&pool, "acct", "client", req.clone())
+            .await
+            .expect("leader");
+        let lease = db::grant_lease_for_ready_shard(&pool, &leader.job_id, "s1", "node", 30)
+            .await
+            .expect("elect")
+            .expect("leader lease");
+        let (follower, _) = db::submit_job(&pool, "acct", "client", req)
+            .await
+            .expect("follower");
+        assert!(
+            db::grant_lease_for_ready_shard(&pool, &follower.job_id, "s1", "backup", 30)
+                .await
+                .expect("busy action")
+                .is_none()
+        );
+        let (status, targets) = db::cancel_job(&pool, "acct", &leader.job_id)
+            .await
+            .expect("cancel original subscription");
+        assert_eq!(status.state, JobState::Cancelled);
+        assert!(targets.is_empty());
+        match outcome {
+            "failure" => {
+                db::fail_shard(
+                    &pool,
+                    "node",
+                    &leader.job_id,
+                    "s1",
+                    lease.lease_id,
+                    compute_contracts::ShardFailureKind::BadDigest,
+                    None,
+                )
+                .await
+                .expect("fail");
+            }
+            "expire" => {
+                sqlx::query(
+                    "UPDATE leases SET expires_at = now() - interval '1 second' WHERE job_id = $1",
+                )
+                .bind(&leader.job_id)
+                .execute(&pool)
+                .await
+                .expect("expire leader");
+                db::sweep_expired_leases(&pool, Utc::now(), false)
+                    .await
+                    .expect("sweep");
+            }
+            "revoke" => {
+                db::revoke_node_and_leases(&pool, "node")
+                    .await
+                    .expect("revoke");
+            }
+            _ => unreachable!(),
+        }
+        let detached = db::get_job_status(&pool, "acct", &leader.job_id)
+            .await
+            .expect("detached");
+        assert_eq!(detached.state, JobState::Cancelled);
+        let ready = db::load_ready_candidates(&pool, 10)
+            .await
+            .expect("ready followers");
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].job.job_id, follower.job_id);
+        let next = db::grant_lease_for_ready_shard(&pool, &follower.job_id, "s1", "backup", 30)
+            .await
+            .expect("take over")
+            .expect("new lease");
+        assert_ne!(next.lease_id, lease.lease_id);
+        assert!(matches!(
+            db::complete_shard(
+                &pool,
+                "node",
+                &leader.job_id,
+                "s1",
+                lease.lease_id,
+                None,
+                10
+            )
+            .await,
+            Err(HubError::LeaseSuperseded { .. })
+        ));
+        db::cancel_job(&pool, "acct", &leader.job_id)
+            .await
+            .expect("detach old subscriber");
+        let (_, targets) = db::cancel_job(&pool, "acct", &follower.job_id)
+            .await
+            .expect("last subscriber");
+        assert_eq!(targets.len(), 1);
+    }
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM leases WHERE released_at IS NULL")
+        .fetch_one(&pool)
+        .await
+        .expect("active leases");
+    assert_eq!(count, 0);
+}
+
+#[tokio::test]
+#[ignore = "needs disposable DATABASE_URL"]
+async fn shared_action_respects_account_recipients_submitter_and_opt_out() {
+    let _guard = db_guard().lock().await;
+    let (_, pool) = setup_clean_db().await;
+    register_action_worker(&pool, "acct", "node").await;
+    register_action_worker(&pool, "other", "other-node").await;
+    let original = shared_action("test", &["node", "client", "other-node"]);
+    let mut disabled = original.clone();
+    disabled.job.shards[0].use_action_cache = false;
+    for (account, client, node, req) in [
+        ("acct", "client", "node", original.clone()),
+        ("other", "client", "other-node", original.clone()),
+        (
+            "acct",
+            "client",
+            "node",
+            shared_action("test", &["node", "client", "new"]),
+        ),
+        ("acct", "uncovered", "node", original.clone()),
+        ("acct", "client", "node", disabled),
+        (
+            "acct",
+            "client",
+            "node",
+            shared_action("different", &["node", "client"]),
+        ),
+    ] {
+        let (job, _) = db::submit_job(&pool, account, client, req)
+            .await
+            .expect("submit");
+        assert!(
+            db::grant_lease_for_ready_shard(&pool, &job.job_id, "s1", node, 30)
+                .await
+                .expect("independent grant")
+                .is_some(),
+            "unexpected sharing for {account}/{client}"
+        );
+    }
+}
+
+#[path = "hub_postgres/replay.rs"]
+mod replay;
+
+#[tokio::test]
+#[ignore = "needs disposable DATABASE_URL"]
+async fn shared_action_owner_cancellation_preserves_lease_and_encryption_scope() {
+    let _guard = db_guard().lock().await;
+    let (url, pool) = setup_clean_db().await;
+    register_action_worker(&pool, "acct", "node").await;
+    let (owner, _) = db::submit_job(
+        &pool,
+        "acct",
+        "first",
+        shared_action("build", &["first", "second", "node"]),
+    )
+    .await
+    .expect("owner");
+    let grant = db::grant_lease_for_ready_shard(&pool, &owner.job_id, "s1", "node", 30)
+        .await
+        .expect("elect")
+        .expect("grant");
+    let (follower, _) = db::submit_job(
+        &pool,
+        "acct",
+        "second",
+        shared_action("build", &["second", "node"]),
+    )
+    .await
+    .expect("subscriber");
+    for _ in 0..2 {
+        let (status, targets) = db::cancel_job(&pool, "acct", &owner.job_id)
+            .await
+            .expect("detach owner");
+        assert_eq!(status.state, JobState::Cancelled);
+        assert_eq!(status.shards[0].state, ShardState::Cancelled);
+        assert!(status.shards[0].lease_id.is_none());
+        assert!(targets.is_empty());
+    }
+    let restarted = HubState::new(
+        test_config(url, temp_cas_dir("detached")),
+        pool.clone(),
+        Arc::new(MockSessionVerifier::new()),
+    );
+    scheduler::sweep_once(&restarted)
+        .await
+        .expect("recover detached lease");
+    let active = ActiveLeaseRef {
+        job_id: owner.job_id.clone(),
+        shard_id: "s1".into(),
+        lease_id: grant.lease_id,
+    };
+    let (reattached, stale) =
+        db::reattach_leases(&pool, "node", std::slice::from_ref(&active), 30, None)
+            .await
+            .expect("reattach original lease");
+    assert_eq!(reattached, [active]);
+    assert!(stale.is_empty());
+    assert!(
+        db::grant_lease_for_ready_shard(&pool, &follower.job_id, "s1", "node", 30)
+            .await
+            .expect("deduplicate")
+            .is_none()
+    );
+    for next in [
+        ShardState::Staging,
+        ShardState::Running,
+        ShardState::Uploading,
+    ] {
+        db::update_shard_progress(&pool, "node", &owner.job_id, "s1", grant.lease_id, next)
+            .await
+            .expect("same worker and lease");
+    }
+    let digest = CasDigest {
+        blake3_hex: "d".repeat(64),
+        size_bytes: 6,
+    };
+    restarted
+        .cas
+        .put_chunk_in_scope(
+            &pool,
+            "acct",
+            Some(&owner.job_id),
+            &digest.blake3_hex,
+            b"sealed",
+        )
+        .await
+        .expect("scoped output");
+    db::complete_shard(
+        &pool,
+        "node",
+        &owner.job_id,
+        "s1",
+        grant.lease_id,
+        Some(digest.clone()),
+        502,
+    )
+    .await
+    .expect("same lease completes");
+    scheduler::sweep_once(&restarted)
+        .await
+        .expect("deliver shared result");
+    let original = db::get_job_status(&pool, "acct", &owner.job_id)
+        .await
+        .expect("cancelled owner");
+    assert_eq!(original.state, JobState::Cancelled);
+    assert_eq!(original.shards[0].state, ShardState::Cancelled);
+    assert!(original.shards[0].output_digest.is_none());
+    let status = db::get_job_status(&pool, "acct", &follower.job_id)
+        .await
+        .expect("subscriber");
+    assert_eq!(status.state, JobState::Completed);
+    let shard = &status.shards[0];
+    assert_eq!(shard.attempt, 0);
+    assert_eq!(
+        shard.cached_from_job_id.as_deref(),
+        Some(owner.job_id.as_str())
+    );
+    assert_eq!(shard.cached_submitter_device_id.as_deref(), Some("first"));
+    assert_eq!(shard.output_digest, Some(digest));
+    assert_eq!(
+        shard
+            .cached_wrapped_keys
+            .iter()
+            .map(|key| key.device_id.as_str())
+            .collect::<Vec<_>>(),
+        ["second", "node"]
+    );
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM leases")
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    assert_eq!(count, 1);
+    std::fs::remove_dir_all(restarted.cas.root()).expect("cleanup scoped output");
+}
+
+#[tokio::test]
+#[ignore = "needs disposable DATABASE_URL"]
+async fn shared_action_concurrent_final_cancellations_fence_original_worker_once() {
+    let _guard = db_guard().lock().await;
+    let (_, pool) = setup_clean_db().await;
+    register_action_worker(&pool, "acct", "node").await;
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let (job, _) = db::submit_job(
+            &pool,
+            "acct",
+            "client",
+            shared_action("build", &["client", "node"]),
+        )
+        .await
+        .expect("submit");
+        ids.push(job.job_id);
+    }
+    // This fourth request cannot decrypt the owner's result, so cannot keep its lease alive.
+    db::submit_job(
+        &pool,
+        "acct",
+        "uncovered",
+        shared_action("build", &["node", "uncovered"]),
+    )
+    .await
+    .expect("uncovered");
+    let lease = db::grant_lease_for_ready_shard(&pool, &ids[0], "s1", "node", 30)
+        .await
+        .expect("elect")
+        .expect("lease");
+    let (_, targets) = db::cancel_job(&pool, "acct", &ids[0])
+        .await
+        .expect("detach");
+    assert!(targets.is_empty());
+    let cancelled = futures_util::future::try_join_all(
+        ids[1..].iter().map(|id| db::cancel_job(&pool, "acct", id)),
+    )
+    .await
+    .expect("cancel remaining");
+    let targets: Vec<_> = cancelled
+        .into_iter()
+        .flat_map(|(_, targets)| targets)
+        .collect();
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].lease_id, lease.lease_id);
+    assert_eq!(targets[0].job_id, ids[0]);
+    assert_eq!(targets[0].device_id, "node");
+    assert!(matches!(
+        db::update_shard_progress(
+            &pool,
+            "node",
+            &ids[0],
+            "s1",
+            lease.lease_id,
+            ShardState::Staging
+        )
+        .await,
+        Err(HubError::LeaseSuperseded { .. })
+    ));
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM leases WHERE released_at IS NULL")
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    assert_eq!(count, 0);
+}
+
+#[tokio::test]
+#[ignore = "needs disposable DATABASE_URL"]
+async fn shared_action_deadline_releases_detached_owner_during_maintenance() {
+    let _guard = db_guard().lock().await;
+    let (_, pool) = setup_clean_db().await;
+    register_action_worker(&pool, "acct", "node").await;
+    let req = shared_action("deadline", &["node", "client"]);
+    let (owner, _) = db::submit_job(&pool, "acct", "client", req.clone())
+        .await
+        .expect("owner");
+    let lease = db::grant_lease_for_ready_shard(&pool, &owner.job_id, "s1", "node", 30)
+        .await
+        .expect("elect")
+        .expect("lease");
+    db::update_node_status(&pool, "node", NodeStatus::Offline)
+        .await
+        .expect("disconnect");
+    let (waiting, _) = db::submit_job(&pool, "acct", "client", req)
+        .await
+        .expect("waiting");
+    assert_eq!(waiting.state, JobState::WaitingForNode);
+    let (_, targets) = db::cancel_job(&pool, "acct", &owner.job_id)
+        .await
+        .expect("detach");
+    assert!(targets.is_empty());
+    sqlx::query("UPDATE jobs SET waiting_deadline_at = now() - interval '1 second' WHERE id = $1")
+        .bind(&waiting.job_id)
+        .execute(&pool)
+        .await
+        .expect("pass deadline");
+    db::sweep_waiting_deadlines(&pool)
+        .await
+        .expect("timeout last subscriber");
+    let result = db::sweep_expired_leases(&pool, Utc::now(), false)
+        .await
+        .expect("recover orphan");
+    assert_eq!(result.cancel_targets.len(), 1);
+    assert_eq!(result.cancel_targets[0].lease_id, lease.lease_id);
 }

@@ -38,6 +38,47 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
+    /// Publish checks from an approved workflow using a GitHub App.
+    Github(crate::github::Args),
+    /// Manage local Git-backed changes. Pass a JSON request with an op field.
+    Change {
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        request: String,
+    },
+    /// Verify an immutable candidate against its declared checks.
+    Verify {
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        candidate: String,
+        /// JSON map from check name to a container command, image and platform.
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        /// Return the subscription immediately after submitting remote checks.
+        #[arg(long, conflicts_with = "resume")]
+        detach: bool,
+        /// Resume a previous subscription against the same policy and candidate.
+        #[arg(long)]
+        resume: Option<String>,
+        #[arg(long, default_value_t = 300)]
+        timeout_secs: u64,
+    },
+    /// Inspect live task costs or choose a shard count from a JSON estimate.
+    #[command(visible_alias = "estimate")]
+    Optimize { estimate: String },
+    /// Explain where a job spent time and which results were reused.
+    Explain { job_id: String },
+    /// Wait for a Hub job, returning the latest status when the deadline expires.
+    Wait {
+        job_id: String,
+        #[arg(long, default_value_t = 300)]
+        timeout_secs: u64,
+    },
+    /// Summarize measured durations and reuse for recent jobs.
+    Efficiency {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
     /// Create a new Orbyn account via OPAQUE and register this compute device.
     Signup(SignupArgs),
     /// Verify your pending account email code (or resend a fresh code).
@@ -841,6 +882,24 @@ impl CliTestFramework {
 
 #[derive(Args, Debug)]
 pub struct TestArgs {
+    /// Configure affected Cargo input selection. Uses all files unless shadowing or explicitly hermetic.
+    #[arg(long, requires_all = ["affected", "image", "os", "arch", "no_warm_cache"], conflicts_with = "sparse")]
+    pub cargo_inputs: bool,
+    /// Run uncached sparse and full Cargo checks in pairs and compare their verified outputs.
+    #[arg(long, requires = "cargo_inputs")]
+    pub cargo_shadow: bool,
+    /// Assert commands only read inferred inputs, including at runtime. Enables sparse Cargo reuse.
+    #[arg(long, requires = "cargo_inputs", conflicts_with = "cargo_shadow")]
+    pub cargo_hermetic: bool,
+    /// Pin the Cargo input runner's operating system (e.g. linux).
+    #[arg(long, requires = "cargo_inputs", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    pub os: Option<String>,
+    /// Pin the Cargo input runner's architecture (e.g. x86_64).
+    #[arg(long, requires = "cargo_inputs", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    pub arch: Option<String>,
+    /// Choose fan-out from live capacity and a JSON estimate, or use auto for measured history.
+    #[arg(long, conflicts_with = "shards")]
+    pub optimize: Option<String>,
     /// Workspace directory to scan and shard (defaults to current working directory).
     #[arg(default_value = ".")]
     pub dir: PathBuf,
@@ -1906,6 +1965,41 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    #[test]
+    fn cargo_inputs_require_an_explicit_isolated_affected_run() {
+        let image = format!("rust@sha256:{}", "a".repeat(64));
+        let args = [
+            "orbyn-compute",
+            "test",
+            "--affected",
+            "--cargo-inputs",
+            "--cargo-shadow",
+            "--image",
+            image.as_str(),
+            "--os",
+            "linux",
+            "--arch",
+            "x86_64",
+            "--no-warm-cache",
+        ];
+        let cli = Cli::try_parse_from(args).expect("parse isolated Cargo input flags");
+        assert!(matches!(cli.command, Commands::Test(t) if t.cargo_inputs && t.cargo_shadow));
+        let full = args.into_iter().filter(|a| *a != "--cargo-shadow");
+        let default = Cli::try_parse_from(full.clone()).expect("full by default");
+        assert!(
+            matches!(default.command, Commands::Test(t) if !t.cargo_hermetic && !t.cargo_shadow)
+        );
+        let opted =
+            Cli::try_parse_from(full.chain(["--cargo-hermetic"])).expect("explicit contract");
+        assert!(matches!(opted.command, Commands::Test(t) if t.cargo_hermetic && !t.cargo_shadow));
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--cargo-hermetic"])).is_err());
+        assert!(Cli::try_parse_from(["orbyn-compute", "test", "--cargo-hermetic"]).is_err());
+        for required in ["--affected", "--cargo-inputs", "--no-warm-cache"] {
+            assert!(Cli::try_parse_from(args.into_iter().filter(|a| *a != required)).is_err());
+        }
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--sparse", "crate"])).is_err());
     }
 
     #[test]

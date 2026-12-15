@@ -374,6 +374,10 @@ pub struct SubmitJobResponse {
 #[serde(default)]
 #[ts(export)]
 pub struct ShardStatusView {
+    // Worker elapsed time. Absent on cache hits and legacy Hubs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub duration_ms: Option<u64>,
     pub shard_id: String,
     pub shard_index: u32,
     pub state: ShardState,

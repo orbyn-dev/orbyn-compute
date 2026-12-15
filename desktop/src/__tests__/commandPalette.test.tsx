@@ -1,7 +1,8 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
+import { NOTIFICATIONS_KEY, writeNotificationsEnabled } from "../lib/notifications";
 import { chooseTheme, DARK_KEY, THEME_KEY } from "../lib/theme";
 import type { JobStatusResponse, RegisteredNode } from "../lib/types";
 import { GIB, makeDaemonStatus, makeMockBridge } from "./fixtures";
@@ -358,13 +359,20 @@ describe("CommandPalette", () => {
     let resolveFleet!: (value: { nodes: RegisteredNode[] }) => void;
     let resolveJobs!: (value: JobStatusResponse[]) => void;
 
+    // Notification polling uses the same bridge methods on login and every five seconds.
+    const previous = localStorage.getItem(NOTIFICATIONS_KEY);
+    writeNotificationsEnabled(false);
     const bridgeApi = makeMockBridge(makeDaemonStatus());
-    render(<App bridgeApi={bridgeApi} />);
+    try {
+      render(<App bridgeApi={bridgeApi} />);
+    } finally {
+      if (previous === null) localStorage.removeItem(NOTIFICATIONS_KEY);
+      else localStorage.setItem(NOTIFICATIONS_KEY, previous);
+    }
     await screen.findByRole("heading", { level: 1, name: "This Machine" });
+    // The heading is also visible while the daemon and policy are still loading.
+    await waitFor(() => expect(screen.queryByText("Loading machine policy…")).not.toBeInTheDocument());
 
-    // Attach deferred mocks after initial mount effects settle.
-    vi.mocked(bridgeApi.listFleetNodes).mockClear();
-    vi.mocked(bridgeApi.listTrackedJobs).mockClear();
     vi.mocked(bridgeApi.listFleetNodes).mockImplementationOnce(
       () => new Promise((resolve) => { resolveFleet = resolve; }),
     );
@@ -378,17 +386,16 @@ describe("CommandPalette", () => {
     fireEvent.keyDown(dialog, { key: "Escape" });
     expect(screen.queryByRole("dialog", { name: "Quick jump palette" })).not.toBeInTheDocument();
 
-    // Resolve the stale promises after close; re-opening with empty responses should not show stale data.
-    resolveFleet({ nodes: [makeNode("dev_stale", "stale-node", "ready")] });
-    resolveJobs([makeJob("job_stale_99", "running")]);
-    await Promise.resolve();
-    await Promise.resolve();
+    // Flush the stale responses while closed, before the next request can replace them.
+    await act(async () => {
+      resolveFleet({ nodes: [makeNode("dev_stale", "stale-node", "ready")] });
+      resolveJobs([makeJob("job_stale_99", "running")]);
+    });
 
     fireEvent.keyDown(window, { key: "k", metaKey: true });
     const dialog2 = screen.getByRole("dialog", { name: "Quick jump palette" });
-    await waitFor(() => {
-      expect(bridgeApi.listFleetNodes).toHaveBeenCalledTimes(2);
-    });
+    expect(bridgeApi.listFleetNodes).toHaveBeenCalledTimes(2);
+    expect(bridgeApi.listTrackedJobs).toHaveBeenCalledTimes(2);
     expect(within(dialog2).queryByRole("option", { name: /stale-node/i })).not.toBeInTheDocument();
     expect(within(dialog2).queryByRole("option", { name: /job_stale_99/i })).not.toBeInTheDocument();
   });
